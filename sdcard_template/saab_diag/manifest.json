@@ -1,0 +1,1212 @@
+{
+  "schema_version": 3,
+  "vehicle_eras": [
+    {
+      "era_id": "OG93_KLINE",
+      "label": "Saab 9-3 (9400) K-Line",
+      "chassis": "9400",
+      "vin_pos4": [
+        "D"
+      ],
+      "model_years": [
+        1998,
+        1999,
+        2000,
+        2001,
+        2002,
+        2003
+      ],
+      "buses": [
+        "KLINE_PIN7",
+        "KLINE_PIN8"
+      ],
+      "notes": "ISO 14230 KWP2000 10.4 kbps on OBD Pin 7 (powertrain/ABS) and Pin 8 (body/interior).",
+      "module_count": 9,
+      "module_ids": [
+        "kline_t7_ecm",
+        "kline_dice",
+        "kline_twice",
+        "kline_miu",
+        "kline_sid",
+        "kline_acc",
+        "kline_srs",
+        "kline_abs_esp",
+        "kline_tcm"
+      ]
+    },
+    {
+      "era_id": "SAAB95_KLINE",
+      "label": "Saab 9-5 (9600) K-Line",
+      "chassis": "9600",
+      "vin_pos4": [
+        "E"
+      ],
+      "model_years": [
+        1998,
+        1999,
+        2000,
+        2001,
+        2002,
+        2003,
+        2004,
+        2005
+      ],
+      "buses": [
+        "KLINE_PIN7",
+        "KLINE_PIN8"
+      ],
+      "notes": "ISO 14230 KWP2000 10.4 kbps on OBD Pin 7 (Trionic 7/TCM/ESP) and Pin 8 (DICE/TWICE/ACC/MIU/SID/SRS).",
+      "module_count": 11,
+      "module_ids": [
+        "kline_t7_ecm",
+        "kline_dice",
+        "kline_twice",
+        "kline_miu",
+        "kline_sid",
+        "kline_acc",
+        "kline_srs",
+        "kline_abs_esp",
+        "kline_tcm",
+        "kline_ahl",
+        "kline_spa"
+      ]
+    },
+    {
+      "era_id": "SAAB95_CANDI",
+      "label": "Saab 9-5 (9600) CANdi + K-Line",
+      "chassis": "9600",
+      "vin_pos4": [
+        "E"
+      ],
+      "model_years": [
+        2006,
+        2007,
+        2008,
+        2009,
+        2010
+      ],
+      "buses": [
+        "PBUS_500K",
+        "KLINE_PIN7",
+        "KLINE_PIN8"
+      ],
+      "notes": "500 kbps HS-CAN P-Bus via CANdi (ECM/TCM/ESP/MIU) plus K-Line Pins 7/8 for legacy body ECUs.",
+      "module_count": 10,
+      "module_ids": [
+        "kline_dice",
+        "kline_twice",
+        "kline_sid",
+        "kline_acc",
+        "kline_srs",
+        "kline_ahl",
+        "kline_spa",
+        "gmlan_ecm_pbus_7e0",
+        "gmlan_tcm_pbus_7e1",
+        "gmlan_tcm_pbus_7e2"
+      ]
+    },
+    {
+      "era_id": "NG93_MOST_03_06",
+      "label": "Saab 9-3 Sport (9440) MOST",
+      "chassis": "9440",
+      "vin_pos4": [
+        "F"
+      ],
+      "model_years": [
+        2003,
+        2004,
+        2005,
+        2006
+      ],
+      "buses": [
+        "PBUS_500K",
+        "IBUS_33K3"
+      ],
+      "notes": "500 kbps HS-CAN P-Bus + 33.3 kbps SW-CAN I-Bus (Pin 1) with MOST fiber infotainment.",
+      "module_count": 34,
+      "module_ids": [
+        "gmlan_acc_ibus_245",
+        "gmlan_acm_ibus_257",
+        "gmlan_ahl_pbus_249",
+        "gmlan_ahm_ibus_25e",
+        "gmlan_bcm_ibus_242",
+        "gmlan_cim_ibus_241",
+        "gmlan_cim_pbus_245",
+        "gmlan_ddm_ibus_243",
+        "gmlan_dsm_ibus_244",
+        "gmlan_ecm_pbus_7e0",
+        "gmlan_ehps_pbus_244",
+        "gmlan_ehu_ibus_258",
+        "gmlan_icm_ibus_247",
+        "gmlan_icm_pbus_247",
+        "gmlan_miu_ibus_246",
+        "gmlan_onstar_ibus_24d",
+        "gmlan_onstar_ibus_25d",
+        "gmlan_pdm_ibus_248",
+        "gmlan_psm_ibus_25a",
+        "gmlan_rec_ibus_249",
+        "gmlan_rldm_ibus_24a",
+        "gmlan_rrdm_ibus_24b",
+        "gmlan_scm_pbus_7e3",
+        "gmlan_sdar_ibus_253",
+        "gmlan_sid_ibus_241",
+        "gmlan_slm_ibus_25c",
+        "gmlan_spa_ibus_25b",
+        "gmlan_srm_ibus_24d",
+        "gmlan_stc_ibus_24e",
+        "gmlan_tcm_pbus_7e1",
+        "gmlan_tcm_pbus_7e2",
+        "gmlan_tcs_pbus_243",
+        "gmlan_uec_ibus_24f",
+        "gmlan_uhp_ibus_259"
+      ]
+    },
+    {
+      "era_id": "NG93_TRANSITION_07",
+      "label": "Saab 9-3 Sport (9440) 2007 Transition",
+      "chassis": "9440",
+      "vin_pos4": [
+        "F"
+      ],
+      "model_years": [
+        2007
+      ],
+      "buses": [
+        "PBUS_500K",
+        "IBUS_33K3"
+      ],
+      "notes": "2007 refreshed interior with non-MOST GMLAN head unit and pre-facelift exterior electrical centers.",
+      "module_count": 34,
+      "module_ids": [
+        "gmlan_acc_ibus_245",
+        "gmlan_acm_ibus_257",
+        "gmlan_ahl_pbus_249",
+        "gmlan_ahm_ibus_25e",
+        "gmlan_bcm_ibus_242",
+        "gmlan_cim_ibus_241",
+        "gmlan_cim_pbus_245",
+        "gmlan_ddm_ibus_243",
+        "gmlan_dsm_ibus_244",
+        "gmlan_ecm_pbus_7e0",
+        "gmlan_ehps_pbus_244",
+        "gmlan_ehu_ibus_258",
+        "gmlan_icm_ibus_247",
+        "gmlan_icm_pbus_247",
+        "gmlan_miu_ibus_246",
+        "gmlan_onstar_ibus_24d",
+        "gmlan_onstar_ibus_25d",
+        "gmlan_pdm_ibus_248",
+        "gmlan_psm_ibus_25a",
+        "gmlan_rec_ibus_249",
+        "gmlan_rldm_ibus_24a",
+        "gmlan_rrdm_ibus_24b",
+        "gmlan_scm_pbus_7e3",
+        "gmlan_sdar_ibus_253",
+        "gmlan_sid_ibus_241",
+        "gmlan_slm_ibus_25c",
+        "gmlan_spa_ibus_25b",
+        "gmlan_srm_ibus_24d",
+        "gmlan_stc_ibus_24e",
+        "gmlan_tcm_pbus_7e1",
+        "gmlan_tcm_pbus_7e2",
+        "gmlan_tcs_pbus_243",
+        "gmlan_uec_ibus_24f",
+        "gmlan_uhp_ibus_259"
+      ]
+    },
+    {
+      "era_id": "NG93_FACELIFT_08_11",
+      "label": "Saab 9-3 Sport (9440) Facelift & XWD",
+      "chassis": "9440",
+      "vin_pos4": [
+        "F"
+      ],
+      "model_years": [
+        2008,
+        2009,
+        2010,
+        2011
+      ],
+      "buses": [
+        "PBUS_500K",
+        "IBUS_33K3"
+      ],
+      "notes": "2008-2011 facelift UEC/REC/AHL-AFL lighting, TPMM, and Haldex XWD (RDCM on P-Bus).",
+      "module_count": 36,
+      "module_ids": [
+        "gmlan_acc_ibus_245",
+        "gmlan_acm_ibus_257",
+        "gmlan_ahl_pbus_249",
+        "gmlan_ahm_ibus_25e",
+        "gmlan_bcm_ibus_242",
+        "gmlan_cim_ibus_241",
+        "gmlan_cim_pbus_245",
+        "gmlan_ddm_ibus_243",
+        "gmlan_dsm_ibus_244",
+        "gmlan_ecm_pbus_7e0",
+        "gmlan_ehps_pbus_244",
+        "gmlan_ehu_ibus_258",
+        "gmlan_icm_ibus_247",
+        "gmlan_icm_pbus_247",
+        "gmlan_miu_ibus_246",
+        "gmlan_onstar_ibus_24d",
+        "gmlan_onstar_ibus_25d",
+        "gmlan_pdm_ibus_248",
+        "gmlan_psm_ibus_25a",
+        "gmlan_rdcm_pbus_24f",
+        "gmlan_rec_ibus_249",
+        "gmlan_rldm_ibus_24a",
+        "gmlan_rrdm_ibus_24b",
+        "gmlan_scm_pbus_7e3",
+        "gmlan_sdar_ibus_253",
+        "gmlan_sid_ibus_241",
+        "gmlan_slm_ibus_25c",
+        "gmlan_spa_ibus_25b",
+        "gmlan_srm_ibus_24d",
+        "gmlan_stc_ibus_24e",
+        "gmlan_tcm_pbus_7e1",
+        "gmlan_tcm_pbus_7e2",
+        "gmlan_tcs_pbus_243",
+        "gmlan_tpmm_ibus_25f",
+        "gmlan_uec_ibus_24f",
+        "gmlan_uhp_ibus_259"
+      ]
+    }
+  ],
+  "dtc_profiles": [
+    {
+      "dtc_profile_id": "gmlan_body_dtc_a9_14",
+      "protocol": "GMLAN_ISOTP",
+      "description": "GMLAN Service $A9 subfunction $81 status-masked DTC read (UUDT/USDT) and $04 clear",
+      "read_request": {
+        "service": "0xA9",
+        "subfunction": "0x81",
+        "status_mask": "0xFF"
+      },
+      "response_format": "GMLAN_A9_4BYTE_TRIPLET",
+      "clear_request": {
+        "service": "0x04",
+        "payload_hex": "04"
+      }
+    },
+    {
+      "dtc_profile_id": "gmlan_powertrain_dtc_a9_14",
+      "protocol": "GMLAN_ISOTP",
+      "description": "GMLAN Powertrain (ECM/TCM) $A9/$81 extended DTC read with $03 OBD fallback and $04/$14 clear",
+      "read_request": {
+        "service": "0xA9",
+        "subfunction": "0x81",
+        "status_mask": "0xFF"
+      },
+      "fallback_obd_service": "0x03",
+      "response_format": "GMLAN_A9_4BYTE_TRIPLET",
+      "clear_request": {
+        "service": "0x04",
+        "payload_hex": "04"
+      }
+    },
+    {
+      "dtc_profile_id": "kwp_dtc_18_14",
+      "protocol": "ISO14230_KWP2000",
+      "description": "KWP2000 Service $18 subfunction $00/$02 group $FF00 DTC read and Service $14 $FF00 clear",
+      "read_request": {
+        "service": "0x18",
+        "subfunction": "0x00",
+        "group": "0xFF00"
+      },
+      "response_format": "KWP_18_3BYTE_TRIPLET",
+      "clear_request": {
+        "service": "0x14",
+        "payload_hex": "14FF00"
+      }
+    }
+  ],
+  "modules": [
+    {
+      "module_id": "kline_t7_ecm",
+      "code": "T7_ECM",
+      "name": "Trionic 7 Engine Control",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN7",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE"
+      ],
+      "shard_file": "/saab_diag/modules/kline_t7_ecm.json",
+      "counts": {
+        "live_data_pids": 16,
+        "actuator_tests": 3,
+        "configurations_3b": 0,
+        "procedures": 4
+      }
+    },
+    {
+      "module_id": "kline_dice",
+      "code": "DICE",
+      "name": "Dashboard Integrated Central Elec",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_dice.json",
+      "counts": {
+        "live_data_pids": 12,
+        "actuator_tests": 3,
+        "configurations_3b": 2,
+        "procedures": 4
+      }
+    },
+    {
+      "module_id": "kline_twice",
+      "code": "TWICE",
+      "name": "Theft Warning & Central Locking",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_twice.json",
+      "counts": {
+        "live_data_pids": 2,
+        "actuator_tests": 3,
+        "configurations_3b": 1,
+        "procedures": 4
+      }
+    },
+    {
+      "module_id": "kline_miu",
+      "code": "MIU_KL",
+      "name": "Main Instrument Unit (K-Line)",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE"
+      ],
+      "shard_file": "/saab_diag/modules/kline_miu.json",
+      "counts": {
+        "live_data_pids": 6,
+        "actuator_tests": 1,
+        "configurations_3b": 0,
+        "procedures": 2
+      }
+    },
+    {
+      "module_id": "kline_sid",
+      "code": "SID_KL",
+      "name": "Saab Information Display (K-Line)",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_sid.json",
+      "counts": {
+        "live_data_pids": 0,
+        "actuator_tests": 1,
+        "configurations_3b": 1,
+        "procedures": 2
+      }
+    },
+    {
+      "module_id": "kline_acc",
+      "code": "ACC_KL",
+      "name": "Automatic Climate Control (K-Line)",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_acc.json",
+      "counts": {
+        "live_data_pids": 10,
+        "actuator_tests": 2,
+        "configurations_3b": 1,
+        "procedures": 3
+      }
+    },
+    {
+      "module_id": "kline_srs",
+      "code": "SRS_KL",
+      "name": "Airbag / SRS Restraint Module",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_srs.json",
+      "counts": {
+        "live_data_pids": 5,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "kline_abs_esp",
+      "code": "ESP_KL",
+      "name": "ABS / TCS / ESP Brake Module",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN7",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE"
+      ],
+      "shard_file": "/saab_diag/modules/kline_abs_esp.json",
+      "counts": {
+        "live_data_pids": 4,
+        "actuator_tests": 1,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "kline_tcm",
+      "code": "TCM_KL",
+      "name": "Automatic Transmission (Aisin)",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN7",
+      "eras": [
+        "OG93_KLINE",
+        "SAAB95_KLINE"
+      ],
+      "shard_file": "/saab_diag/modules/kline_tcm.json",
+      "counts": {
+        "live_data_pids": 11,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "kline_ahl",
+      "code": "AHL_KL",
+      "name": "Automatic Xenon Headlamp Leveling",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN7",
+      "eras": [
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_ahl.json",
+      "counts": {
+        "live_data_pids": 0,
+        "actuator_tests": 1,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "kline_spa",
+      "code": "SPA_KL",
+      "name": "Saab Parking Assistance (K-Line)",
+      "protocol": "ISO14230_KWP2000",
+      "bus": "KLINE_PIN8",
+      "eras": [
+        "SAAB95_KLINE",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/kline_spa.json",
+      "counts": {
+        "live_data_pids": 0,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "gmlan_acc_ibus_245",
+      "code": "ACC",
+      "name": "Automatic Climate Control",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_acc_ibus_245.json",
+      "counts": {
+        "live_data_pids": 16,
+        "actuator_tests": 19,
+        "configurations_3b": 1,
+        "procedures": 21
+      }
+    },
+    {
+      "module_id": "gmlan_acm_ibus_257",
+      "code": "ACM",
+      "name": "Airbag Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_acm_ibus_257.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 0,
+        "configurations_3b": 52,
+        "procedures": 53
+      }
+    },
+    {
+      "module_id": "gmlan_ahl_pbus_249",
+      "code": "AHL",
+      "name": "AFL - Headlamp Level - Advanced Light",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_ahl_pbus_249.json",
+      "counts": {
+        "live_data_pids": 19,
+        "actuator_tests": 1,
+        "configurations_3b": 4,
+        "procedures": 6
+      }
+    },
+    {
+      "module_id": "gmlan_ahm_ibus_25e",
+      "code": "AHM",
+      "name": "PHM - Additional - Park Heater Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_ahm_ibus_25e.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "gmlan_bcm_ibus_242",
+      "code": "BCM",
+      "name": "Body Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_bcm_ibus_242.json",
+      "counts": {
+        "live_data_pids": 30,
+        "actuator_tests": 10,
+        "configurations_3b": 20,
+        "procedures": 31
+      }
+    },
+    {
+      "module_id": "gmlan_cim_ibus_241",
+      "code": "CIM",
+      "name": "Column Integration Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_cim_ibus_241.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 3,
+        "configurations_3b": 4,
+        "procedures": 8
+      }
+    },
+    {
+      "module_id": "gmlan_cim_pbus_245",
+      "code": "CIM",
+      "name": "Column Integration Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_cim_pbus_245.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 3,
+        "configurations_3b": 4,
+        "procedures": 8
+      }
+    },
+    {
+      "module_id": "gmlan_ddm_ibus_243",
+      "code": "DDM",
+      "name": "Driver Door Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_ddm_ibus_243.json",
+      "counts": {
+        "live_data_pids": 30,
+        "actuator_tests": 15,
+        "configurations_3b": 1,
+        "procedures": 17
+      }
+    },
+    {
+      "module_id": "gmlan_dsm_ibus_244",
+      "code": "DSM",
+      "name": "Driver Seat Memory",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_dsm_ibus_244.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 10,
+        "configurations_3b": 0,
+        "procedures": 11
+      }
+    },
+    {
+      "module_id": "gmlan_ecm_pbus_7e0",
+      "code": "ECM",
+      "name": "Engine Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_ecm_pbus_7e0.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 22,
+        "configurations_3b": 1,
+        "procedures": 24
+      }
+    },
+    {
+      "module_id": "gmlan_ehps_pbus_244",
+      "code": "EHPS",
+      "name": "Electro Hydraulic Power Steering",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_ehps_pbus_244.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "gmlan_ehu_ibus_258",
+      "code": "EHU",
+      "name": "Entertainment Head Unit",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_ehu_ibus_258.json",
+      "counts": {
+        "live_data_pids": 27,
+        "actuator_tests": 6,
+        "configurations_3b": 20,
+        "procedures": 27
+      }
+    },
+    {
+      "module_id": "gmlan_icm_ibus_247",
+      "code": "ICM",
+      "name": "Infotainment Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_icm_ibus_247.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 4,
+        "configurations_3b": 34,
+        "procedures": 39
+      }
+    },
+    {
+      "module_id": "gmlan_icm_pbus_247",
+      "code": "ICM",
+      "name": "Infotainment Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_icm_pbus_247.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 4,
+        "configurations_3b": 34,
+        "procedures": 39
+      }
+    },
+    {
+      "module_id": "gmlan_miu_ibus_246",
+      "code": "MIU",
+      "name": "Main Instrument Unit",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_miu_ibus_246.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 8,
+        "configurations_3b": 67,
+        "procedures": 76
+      }
+    },
+    {
+      "module_id": "gmlan_onstar_ibus_24d",
+      "code": "ONSTAR",
+      "name": "OnStar",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_onstar_ibus_24d.json",
+      "counts": {
+        "live_data_pids": 17,
+        "actuator_tests": 0,
+        "configurations_3b": 2,
+        "procedures": 3
+      }
+    },
+    {
+      "module_id": "gmlan_onstar_ibus_25d",
+      "code": "ONSTAR",
+      "name": "OnStar",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_onstar_ibus_25d.json",
+      "counts": {
+        "live_data_pids": 17,
+        "actuator_tests": 0,
+        "configurations_3b": 2,
+        "procedures": 3
+      }
+    },
+    {
+      "module_id": "gmlan_pdm_ibus_248",
+      "code": "PDM",
+      "name": "Passenger Door Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_pdm_ibus_248.json",
+      "counts": {
+        "live_data_pids": 30,
+        "actuator_tests": 15,
+        "configurations_3b": 1,
+        "procedures": 17
+      }
+    },
+    {
+      "module_id": "gmlan_psm_ibus_25a",
+      "code": "PSM",
+      "name": "Passenger Seat Memory",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_psm_ibus_25a.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 10,
+        "configurations_3b": 0,
+        "procedures": 11
+      }
+    },
+    {
+      "module_id": "gmlan_rdcm_pbus_24f",
+      "code": "RDCM",
+      "name": "Rear Drive Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_rdcm_pbus_24f.json",
+      "counts": {
+        "live_data_pids": 17,
+        "actuator_tests": 0,
+        "configurations_3b": 4,
+        "procedures": 5
+      }
+    },
+    {
+      "module_id": "gmlan_rec_ibus_249",
+      "code": "REC",
+      "name": "Rear Electrical Center",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_rec_ibus_249.json",
+      "counts": {
+        "live_data_pids": 30,
+        "actuator_tests": 22,
+        "configurations_3b": 4,
+        "procedures": 27
+      }
+    },
+    {
+      "module_id": "gmlan_rldm_ibus_24a",
+      "code": "RLDM",
+      "name": "Rear Left Door Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_rldm_ibus_24a.json",
+      "counts": {
+        "live_data_pids": 31,
+        "actuator_tests": 6,
+        "configurations_3b": 2,
+        "procedures": 9
+      }
+    },
+    {
+      "module_id": "gmlan_rrdm_ibus_24b",
+      "code": "RRDM",
+      "name": "Rear Right Door Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_rrdm_ibus_24b.json",
+      "counts": {
+        "live_data_pids": 30,
+        "actuator_tests": 6,
+        "configurations_3b": 1,
+        "procedures": 8
+      }
+    },
+    {
+      "module_id": "gmlan_scm_pbus_7e3",
+      "code": "SCM",
+      "name": "Signal Conversion Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_scm_pbus_7e3.json",
+      "counts": {
+        "live_data_pids": 17,
+        "actuator_tests": 0,
+        "configurations_3b": 3,
+        "procedures": 4
+      }
+    },
+    {
+      "module_id": "gmlan_sdar_ibus_253",
+      "code": "SDAR",
+      "name": "SDAR Digital Radio",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_sdar_ibus_253.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "gmlan_sid_ibus_241",
+      "code": "SID",
+      "name": "SID",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_sid_ibus_241.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    },
+    {
+      "module_id": "gmlan_slm_ibus_25c",
+      "code": "SLM",
+      "name": "Shift Lever Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_slm_ibus_25c.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 2,
+        "configurations_3b": 0,
+        "procedures": 3
+      }
+    },
+    {
+      "module_id": "gmlan_spa_ibus_25b",
+      "code": "SPA",
+      "name": "Saab Parking Assistance",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_spa_ibus_25b.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 2,
+        "configurations_3b": 0,
+        "procedures": 3
+      }
+    },
+    {
+      "module_id": "gmlan_srm_ibus_24d",
+      "code": "SRM",
+      "name": "Sun Roof Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_srm_ibus_24d.json",
+      "counts": {
+        "live_data_pids": 28,
+        "actuator_tests": 5,
+        "configurations_3b": 0,
+        "procedures": 6
+      }
+    },
+    {
+      "module_id": "gmlan_stc_ibus_24e",
+      "code": "STC",
+      "name": "Soft Top Control",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_stc_ibus_24e.json",
+      "counts": {
+        "live_data_pids": 20,
+        "actuator_tests": 2,
+        "configurations_3b": 7,
+        "procedures": 10
+      }
+    },
+    {
+      "module_id": "gmlan_tcm_pbus_7e1",
+      "code": "TCM",
+      "name": "Transmission Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_tcm_pbus_7e1.json",
+      "counts": {
+        "live_data_pids": 24,
+        "actuator_tests": 15,
+        "configurations_3b": 1,
+        "procedures": 17
+      }
+    },
+    {
+      "module_id": "gmlan_tcm_pbus_7e2",
+      "code": "TCM",
+      "name": "Transmission Control Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07",
+        "SAAB95_CANDI"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_tcm_pbus_7e2.json",
+      "counts": {
+        "live_data_pids": 24,
+        "actuator_tests": 15,
+        "configurations_3b": 1,
+        "procedures": 17
+      }
+    },
+    {
+      "module_id": "gmlan_tcs_pbus_243",
+      "code": "TCS",
+      "name": "ESP - Traction Control - Electronic",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "PBUS_500K",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_tcs_pbus_243.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 3,
+        "configurations_3b": 0,
+        "procedures": 4
+      }
+    },
+    {
+      "module_id": "gmlan_tpmm_ibus_25f",
+      "code": "TPMM",
+      "name": "Tire Pressure Monitoring Module",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_tpmm_ibus_25f.json",
+      "counts": {
+        "live_data_pids": 24,
+        "actuator_tests": 0,
+        "configurations_3b": 9,
+        "procedures": 10
+      }
+    },
+    {
+      "module_id": "gmlan_uec_ibus_24f",
+      "code": "UEC",
+      "name": "Underhood Electrical Center",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_uec_ibus_24f.json",
+      "counts": {
+        "live_data_pids": 36,
+        "actuator_tests": 20,
+        "configurations_3b": 13,
+        "procedures": 34
+      }
+    },
+    {
+      "module_id": "gmlan_uhp_ibus_259",
+      "code": "UHP",
+      "name": "Universal Handsfree Phone",
+      "protocol": "GMLAN_ISOTP",
+      "bus": "IBUS_33K3",
+      "eras": [
+        "NG93_FACELIFT_08_11",
+        "NG93_MOST_03_06",
+        "NG93_TRANSITION_07"
+      ],
+      "shard_file": "/saab_diag/modules/gmlan_uhp_ibus_259.json",
+      "counts": {
+        "live_data_pids": 15,
+        "actuator_tests": 0,
+        "configurations_3b": 0,
+        "procedures": 1
+      }
+    }
+  ]
+}

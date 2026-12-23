@@ -1,7 +1,4 @@
-# Private extensions, build outputs, OEM containers, and user-generated security vaults
-private_ext/
-dist_private/
-tools_private/
+# Build outputs, OEM containers, and user-generated security vaults
 build/
 .pio/
 *.bin
@@ -18,5 +15,6 @@ build/
 *148.bin
 tech2.bin
 sec_vault.bin
+sec_tables.bin
 .DS_Store
 Thumbs.db
