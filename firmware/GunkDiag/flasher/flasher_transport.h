@@ -143,6 +143,8 @@ public:
     void     requestAbort() { abort_ = true; }
     void     clearAbort() { abort_ = false; }
     uint8_t  lastNrc() const { return lastNrc_; }
+    // Record an NRC observed outside request() (e.g. BLKX windowed $36 stream on the GunkDong C6).
+    void     noteExternalNrc(uint8_t nrc) { lastNrc_ = nrc; }
     uint16_t lastPendingCount() const { return lastPending_; }
     uint8_t  lastRetryCount() const { return lastBusyRetries_; }
     uint32_t txFrames() const { return txFrames_; }
@@ -224,7 +226,7 @@ C6BridgeCanPort& flasherC6Port();
 // ---- ICM67 integration hooks (called from s3_master.ino / CLI) -----------------------------
 // "Pause non-essential S3 CAN polling" gate: while a session holds a bus, s3_master.ino sets the
 // heartbeat FLASH_SAFE flag (C6s stop ICM2 emulation TX, O-Bus responder, T8 Card-7 polling,
-// QDTC scanner, crank/windows) and blocks UI QDTC/window/crank commands + SLCAN injection.
+// GoCAN scanner, crank/windows) and blocks UI GoCAN/window/crank commands + SLCAN injection.
 bool flasherBusSessionActive();               // any flasher session holding a bus
 bool flasherBusStreamWanted(uint8_t busId);   // heartbeat STREAM_* request for that bus
 // Feed: call from pushCanRecord() (UART task) for every received CAN record.
@@ -237,5 +239,15 @@ void flasherServiceUart(IcmRouter& router);
 
 // Mock-ECU loopback self-test (no CAN / no SD). Prints a report, returns true on PASS.
 bool flasherRunTransportSelfTest(Print& out = Serial);
+
+// ---- Optional ISO-TP offload (GunkDong BLKX: C6-local ISO-TP over buffered BLE) ----------------
+// When registered and the callback returns true, IsoTpFlashTransport::request() does NOT tunnel
+// raw CAN frames; the dongle performs SF/FF/CF/FC + 0x78 handling locally and returns the final
+// response. Returning false falls back to the normal raw-frame path (USB-C / legacy bridge).
+using FlashIsoTpOffloadFn = bool (*)(const FlashTransportConfig& cfg, const uint8_t* req, size_t reqLen,
+                                     uint8_t* resp, size_t respCap, size_t& respLen,
+                                     uint32_t p2Ms, uint32_t p2StarMs,
+                                     uint8_t& outNrc, uint16_t& outPending, FlashReqResult& result);
+void flasherSetIsoTpOffload(FlashIsoTpOffloadFn fn);
 
 #endif // S3_MASTER_FLASHER_TRANSPORT_H

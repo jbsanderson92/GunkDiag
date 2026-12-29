@@ -1,16 +1,26 @@
 #include "usb_slcan_cli.h"
+#include "board_hal.h"
 #include "can_log_filter.h"
 #include "psram_ring.h"
 #include "err_notify.h"
 #include "tech2_mode.h"
+#include "sd_compat.h"
+#include "sec_nvs_provision.h"
+#include "gunk_boot_crc_guard.h"
 #include "flasher/flasher_pkg.h"
 #include "flasher/flasher_transport.h"
 #include <atomic>
 #include <esp_heap_caps.h>
+#include <mbedtls/sha256.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+extern "C" {
+void icm_game_io_lock(void);
+void icm_game_io_unlock(void);
+}
 
 namespace {
 
@@ -462,9 +472,307 @@ void runSelfTest() {
     Serial.println("=========================================================\n");
 }
 
+alignas(128) DRAM_ATTR static uint8_t s_gdSyncDmaBuf[4096];
+static File     s_gdSyncPartFile;
+static char     s_gdSyncTargetPath[192] = "";
+static char     s_gdSyncPartPath[200]   = "";
+static uint32_t s_gdSyncExpectedBytes   = 0U;
+static uint32_t s_gdSyncWrittenBytes    = 0U;
+static uint32_t s_gdSyncActiveBaud      = 115200U;
+
+bool gdSyncReadExactRaw(uint8_t* dst, size_t nBytes, uint32_t timeoutMs) {
+    size_t got = 0U;
+    const uint32_t t0 = millis();
+    while (got < nBytes && (millis() - t0) < timeoutMs) {
+        const int avail = Serial.available();
+        if (avail > 0) {
+            const size_t want = ((nBytes - got) < static_cast<size_t>(avail))
+                                    ? (nBytes - got)
+                                    : static_cast<size_t>(avail);
+            const size_t r = Serial.readBytes(reinterpret_cast<char*>(dst + got), want);
+            got += r;
+        } else {
+            vTaskDelay(1);
+        }
+    }
+    return got == nBytes;
+}
+
+bool gdSyncHashSdFile(const char* sdPath, uint32_t& outSize, uint32_t& outCrc32, char outShaHex[65]) {
+    outSize = 0U;
+    outCrc32 = 0U;
+    outShaHex[0] = '\0';
+    if (!boardHalEnsureSd() || SD_MMC.cardType() == CARD_NONE) return false;
+
+    icm_game_io_lock();
+    if (!SD_MMC.exists(sdPath)) {
+        icm_game_io_unlock();
+        return false;
+    }
+    File f = SD_MMC.open(sdPath, FILE_READ);
+    if (!f || f.isDirectory()) {
+        if (f) f.close();
+        icm_game_io_unlock();
+        return false;
+    }
+
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    uint32_t crc = 0xFFFFFFFFUL;
+    uint32_t total = 0U;
+
+    while (true) {
+        const int rd = f.read(s_gdSyncDmaBuf, sizeof(s_gdSyncDmaBuf));
+        if (rd <= 0) break;
+        total += static_cast<uint32_t>(rd);
+        mbedtls_sha256_update(&ctx, s_gdSyncDmaBuf, static_cast<size_t>(rd));
+        for (int i = 0; i < rd; ++i) {
+            crc ^= s_gdSyncDmaBuf[i];
+            for (uint8_t b = 0; b < 8U; ++b) {
+                crc = (crc >> 1) ^ (0xEDB88320UL & (-(static_cast<int32_t>(crc & 1U))));
+            }
+        }
+    }
+    f.close();
+    icm_game_io_unlock();
+
+    uint8_t sha[32]{};
+    mbedtls_sha256_finish(&ctx, sha);
+    mbedtls_sha256_free(&ctx);
+
+    for (int i = 0; i < 32; ++i) {
+        snprintf(&outShaHex[i * 2], 3, "%02x", sha[i]);
+    }
+    outShaHex[64] = '\0';
+    outSize  = total;
+    outCrc32 = ~crc;
+    return true;
+}
+
+void handleGdSyncCommand(const char* args) {
+    while (*args == ' ') args++;
+
+    if (strncasecmp(args, "PING", 4) == 0) {
+        const bool sdOk  = boardHalEnsureSd() && (SD_MMC.cardType() != CARD_NONE);
+        const bool secOk = secNvsHasStoredVault();
+        Serial.printf("GDSYNC_OK PONG SD=%u SEC=%u BAUD=%lu\n",
+                      sdOk ? 1U : 0U, secOk ? 1U : 0U, static_cast<unsigned long>(s_gdSyncActiveBaud));
+        return;
+    }
+
+    if (strncasecmp(args, "BAUD ", 5) == 0) {
+        const uint32_t newBaud = static_cast<uint32_t>(strtoul(args + 5, nullptr, 10));
+        if (newBaud == 115200UL || newBaud == 460800UL || newBaud == 921600UL) {
+            Serial.printf("GDSYNC_OK BAUD %lu\n", static_cast<unsigned long>(newBaud));
+            Serial.flush();
+            vTaskDelay(pdMS_TO_TICKS(15));
+            Serial.updateBaudRate(newBaud);
+            s_gdSyncActiveBaud = newBaud;
+        } else {
+            Serial.println("GDSYNC_ERR BAD_BAUD");
+        }
+        return;
+    }
+
+    if (strncasecmp(args, "MKDIRS", 6) == 0) {
+        if (!boardHalEnsureSd() || SD_MMC.cardType() == CARD_NONE) {
+            Serial.println("GDSYNC_ERR NO_SD");
+            return;
+        }
+        icm_game_io_lock();
+        static const char* const kDirs[] = {
+            "/GUNKYstuff", "/GUNKYstuff/FLASHER", "/GUNKYstuff/BACKUPS",
+            "/GUNKYstuff/SECURITY", "/GUNKYstuff/TECH2", "/GUNKYstuff/TCM_TUNES",
+            "/GUNKYstuff/DOOM", "/GUNKYstuff/ROMS"
+        };
+        for (size_t i = 0; i < sizeof(kDirs) / sizeof(kDirs[0]); ++i) {
+            if (!SD_MMC.exists(kDirs[i])) (void)SD_MMC.mkdir(kDirs[i]);
+        }
+        icm_game_io_unlock();
+        Serial.println("GDSYNC_OK MKDIRS");
+        return;
+    }
+
+    if (strncasecmp(args, "STAT ", 5) == 0) {
+        const char* p = args + 5;
+        while (*p == ' ') p++;
+        uint32_t sz = 0U, c32 = 0U;
+        char shaHex[65]{};
+        if (gdSyncHashSdFile(p, sz, c32, shaHex)) {
+            Serial.printf("GDSYNC_OK STAT %lu %08lX %s\n",
+                          static_cast<unsigned long>(sz),
+                          static_cast<unsigned long>(c32),
+                          shaHex);
+        } else {
+            Serial.println("GDSYNC_MISS");
+        }
+        return;
+    }
+
+    if (strncasecmp(args, "OPEN ", 5) == 0) {
+        char* endPtr = nullptr;
+        const uint32_t totalSz = static_cast<uint32_t>(strtoul(args + 5, &endPtr, 10));
+        if (!endPtr) { Serial.println("GDSYNC_ERR SYNTAX"); return; }
+        while (*endPtr == ' ') endPtr++;
+        if (*endPtr != '/') { Serial.println("GDSYNC_ERR PATH"); return; }
+        if (!boardHalEnsureSd() || SD_MMC.cardType() == CARD_NONE) {
+            Serial.println("GDSYNC_ERR NO_SD");
+            return;
+        }
+        icm_game_io_lock();
+        if (s_gdSyncPartFile) s_gdSyncPartFile.close();
+        strncpy(s_gdSyncTargetPath, endPtr, sizeof(s_gdSyncTargetPath) - 1U);
+        s_gdSyncTargetPath[sizeof(s_gdSyncTargetPath) - 1U] = '\0';
+        snprintf(s_gdSyncPartPath, sizeof(s_gdSyncPartPath), "%s.part", s_gdSyncTargetPath);
+        if (SD_MMC.exists(s_gdSyncPartPath)) (void)SD_MMC.remove(s_gdSyncPartPath);
+        s_gdSyncPartFile = SD_MMC.open(s_gdSyncPartPath, FILE_WRITE);
+        icm_game_io_unlock();
+        if (!s_gdSyncPartFile) {
+            Serial.println("GDSYNC_ERR OPEN_FAIL");
+            return;
+        }
+        s_gdSyncExpectedBytes = totalSz;
+        s_gdSyncWrittenBytes  = 0U;
+        Serial.println("GDSYNC_OK OPEN");
+        return;
+    }
+
+    if (strncasecmp(args, "PUT ", 4) == 0) {
+        unsigned int chunkLen = 0U;
+        unsigned int expCrc   = 0U;
+        if (sscanf(args + 4, "%u %x", &chunkLen, &expCrc) != 2 ||
+            chunkLen == 0U || chunkLen > sizeof(s_gdSyncDmaBuf)) {
+            Serial.println("GDSYNC_ERR PUT_ARGS");
+            return;
+        }
+        if (!gdSyncReadExactRaw(s_gdSyncDmaBuf, chunkLen, 3000U)) {
+            Serial.println("GDSYNC_ERR TIMEOUT");
+            return;
+        }
+        const uint32_t calcCrc = gd_studio::boot_guard::computeCrc32IeeeInd(s_gdSyncDmaBuf, chunkLen);
+        if (calcCrc != static_cast<uint32_t>(expCrc)) {
+            Serial.printf("GDSYNC_ERR CRC %08lX!=%08X\n",
+                          static_cast<unsigned long>(calcCrc), expCrc);
+            return;
+        }
+        if (!s_gdSyncPartFile) {
+            Serial.println("GDSYNC_ERR NO_OPEN_FILE");
+            return;
+        }
+        icm_game_io_lock();
+        const size_t wr = s_gdSyncPartFile.write(s_gdSyncDmaBuf, chunkLen);
+        icm_game_io_unlock();
+        if (wr != chunkLen) {
+            Serial.println("GDSYNC_ERR WRITE");
+            return;
+        }
+        s_gdSyncWrittenBytes += static_cast<uint32_t>(wr);
+        Serial.printf("GDSYNC_OK PUT %lu\n", static_cast<unsigned long>(s_gdSyncWrittenBytes));
+        return;
+    }
+
+    if (strncasecmp(args, "COMMIT ", 7) == 0) {
+        unsigned long expSz = 0UL;
+        char expSha[72]{};
+        if (sscanf(args + 7, "%lu %64s", &expSz, expSha) != 2) {
+            Serial.println("GDSYNC_ERR COMMIT_ARGS");
+            return;
+        }
+        icm_game_io_lock();
+        if (s_gdSyncPartFile) {
+            s_gdSyncPartFile.flush();
+            s_gdSyncPartFile.close();
+        }
+        icm_game_io_unlock();
+
+        uint32_t actualSz = 0U, actualCrc = 0U;
+        char actualSha[65]{};
+        if (!gdSyncHashSdFile(s_gdSyncPartPath, actualSz, actualCrc, actualSha) ||
+            actualSz != static_cast<uint32_t>(expSz) ||
+            strcasecmp(actualSha, expSha) != 0) {
+            icm_game_io_lock();
+            if (SD_MMC.exists(s_gdSyncPartPath)) (void)SD_MMC.remove(s_gdSyncPartPath);
+            icm_game_io_unlock();
+            Serial.printf("GDSYNC_ERR SHA_MISMATCH %lu %s\n",
+                          static_cast<unsigned long>(actualSz), actualSha);
+            return;
+        }
+
+        icm_game_io_lock();
+        if (SD_MMC.exists(s_gdSyncTargetPath)) (void)SD_MMC.remove(s_gdSyncTargetPath);
+        const bool renOk = SD_MMC.rename(s_gdSyncPartPath, s_gdSyncTargetPath);
+        icm_game_io_unlock();
+        if (!renOk) {
+            Serial.println("GDSYNC_ERR RENAME");
+            return;
+        }
+        Serial.printf("GDSYNC_OK COMMIT %lu %s\n",
+                      static_cast<unsigned long>(actualSz), actualSha);
+        return;
+    }
+
+    if (strncasecmp(args, "SEC_PROV ", 9) == 0) {
+        unsigned int blobLen = 0U;
+        unsigned int expCrc  = 0U;
+        if (sscanf(args + 9, "%u %x", &blobLen, &expCrc) != 2 ||
+            blobLen == 0U || blobLen > 65536U) {
+            Serial.println("GDSYNC_ERR SEC_ARGS");
+            return;
+        }
+        uint8_t* blob = static_cast<uint8_t*>(heap_caps_malloc(blobLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!blob) blob = static_cast<uint8_t*>(malloc(blobLen));
+        if (!blob) {
+            Serial.println("GDSYNC_ERR OOM");
+            return;
+        }
+        const bool rdOk = gdSyncReadExactRaw(blob, blobLen, 4000U);
+        const uint32_t calcCrc = rdOk ? gd_studio::boot_guard::computeCrc32IeeeInd(blob, blobLen) : 0U;
+        bool savedOk = false;
+        if (rdOk && calcCrc == static_cast<uint32_t>(expCrc)) {
+            savedOk = secNvsWriteVaultBlob(blob, blobLen);
+        }
+        memset(blob, 0, blobLen);
+        free(blob);
+        if (!rdOk || calcCrc != static_cast<uint32_t>(expCrc)) {
+            Serial.println("GDSYNC_ERR SEC_CRC");
+        } else if (!savedOk) {
+            Serial.println("GDSYNC_ERR SEC_WRITE");
+        } else {
+            Serial.printf("GDSYNC_OK SEC_PROV %u\n", blobLen);
+        }
+        return;
+    }
+
+    if (strncasecmp(args, "END", 3) == 0) {
+        icm_game_io_lock();
+        if (s_gdSyncPartFile) {
+            s_gdSyncPartFile.close();
+            if (s_gdSyncPartPath[0] && SD_MMC.exists(s_gdSyncPartPath)) {
+                (void)SD_MMC.remove(s_gdSyncPartPath);
+            }
+        }
+        icm_game_io_unlock();
+        Serial.println("GDSYNC_OK END");
+        Serial.flush();
+        if (s_gdSyncActiveBaud != 115200U) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+            Serial.updateBaudRate(115200U);
+            s_gdSyncActiveBaud = 115200U;
+        }
+        return;
+    }
+
+    Serial.println("GDSYNC_ERR UNKNOWN_CMD");
+}
+
 void handleLine(const char* s, size_t len, char term) {
     if (len == 0U) {
         if (term == '\r') Serial.write('\r');
+        return;
+    }
+    if (len >= 6U && strncasecmp(s, "GDSYNC", 6) == 0 && (len == 6U || s[6] == ' ')) {
+        handleGdSyncCommand(s + 6);
         return;
     }
 
@@ -549,13 +857,13 @@ void handleLine(const char* s, size_t len, char term) {
         Serial.println("  testcrc [n]             : Inject n simulated S3 UART CRC error(s) (default 1)");
         Serial.println("  testerr <text>          : Trigger ERR debug toast & log entry");
         Serial.println("  selftest                : Run full 3-MCU bench integration & watermark suite");
-        Serial.println("  tech2                   : Reboot S3 into ESP32 Tech 2 Mode (SD /tech2/)");
+        Serial.println("  tech2                   : Reboot into Gunk68K Virtual Machine (SD /tech2/)");
         Serial.println("  flasher [test|tptest|scan|verify <n>|run <mode> <n>|status|abort] : SD /FLASHER/ manager");
     } else if (strcasecmp(s, "flasher") == 0 || strncasecmp(s, "flasher ", 8) == 0) {
         flasherCliCommand(s + 7, Serial);
     } else if (strcasecmp(s, "tech2") == 0) {
         requestSdFlush();
-        Serial.println("[BOOT] Flushing SD & switching to ESP32 Tech 2 Mode...");
+        Serial.println("[BOOT] Flushing SD & switching to Gunk68K Virtual Machine...");
         delay(100);
         requestTech2Reboot();
     } else if (strcasecmp(s, "testmode") == 0) {
@@ -739,8 +1047,16 @@ bool isUsbIbusStreamWanted() {
     return (g_slcanOpen && g_slcanBus == ICM_BUS_IBUS) || g_humanSnoop;
 }
 
+namespace {
+std::atomic<bool> s_flashSafeOverride{false};
+} // namespace
+
+void setFlashSafeOverride(bool active) {
+    s_flashSafeOverride.store(active, std::memory_order_release);
+}
+
 bool isFlashSafeActive() {
-    return g_ptMode != PT_OFF;
+    return (g_ptMode != PT_OFF) || s_flashSafeOverride.load(std::memory_order_acquire);
 }
 
 void usbSlcanOnCanRecord(const CanLogRecord& rec) {
@@ -791,7 +1107,7 @@ void usbSlcanOnCanRecord(const CanLogRecord& rec) {
 
 void taskUsbSlcanCli(void* param) {
     (void)param;
-    char line[72];
+    char line[320];
     size_t idx = 0;
 
     while (true) {

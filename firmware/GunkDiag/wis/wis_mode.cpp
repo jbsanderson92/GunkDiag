@@ -1,5 +1,5 @@
 // =============================================================================
-// wis/wis_mode.cpp - Standalone packed multi-model SAAB WIS 3.0 (classic GUI)
+// wis/wis_mode.cpp - Standalone packed multi-model WIS viewer
 // =============================================================================
 #include "wis_mode.h"
 
@@ -133,6 +133,12 @@ uint32_t   s_toastMs   = 0;
 
 LGFX_Sprite* s_canvas  = nullptr;
 bool       s_dirty     = true;
+// [GUNK_WIS_TERMS_V2]
+bool       s_termsOpen  = false;
+uint32_t   s_termsDbSig = 0U;
+uint32_t   calcWisTermsSig();
+void       drawWisTermsOverlay(LGFX_Sprite& g);
+void       handleWisTermsTap(int16_t x, int16_t y);
 
 // Reader
 char*      s_doc       = nullptr;
@@ -177,6 +183,40 @@ void trimInPlace(char* s) {
     if (i) memmove(s, s + i, n - i + 1);
 }
 
+inline bool isBrandWord4(const char* p) {
+    return (p[0] == 'S' || p[0] == 's') &&
+           (p[1] == 'A' || p[1] == 'a') &&
+           (p[2] == 'A' || p[2] == 'a') &&
+           (p[3] == 'B' || p[3] == 'b');
+}
+
+uint32_t scrubBrandInPlace(char* s, bool preserveFigKeys = false) {
+    if (!s) return 0U;
+    size_t r = 0U;
+    size_t w = 0U;
+    while (s[r] != '\0') {
+        if (preserveFigKeys && strncmp(s + r, "[FIG:", 5) == 0) {
+            for (int k = 0; k < 5 && s[r] != '\0'; ++k) s[w++] = s[r++];
+            while (s[r] != '\0' && s[r] != '|' && s[r] != ']' && s[r] != '\n') {
+                s[w++] = s[r++];
+            }
+            continue;
+        }
+        if (isBrandWord4(s + r)) {
+            r += 4U;
+            if (s[r] == ' ') {
+                r += 1U;
+            } else if (w > 0U && s[w - 1U] == ' ' && (s[r] == '\0' || s[r] == '\t' || s[r] == '\r' || s[r] == '\n' || s[r] == ' ')) {
+                w--;
+            }
+            continue;
+        }
+        s[w++] = s[r++];
+    }
+    s[w] = '\0';
+    return static_cast<uint32_t>(w);
+}
+
 bool ciContains(const char* hay, const char* needle) {
     if (!needle || !needle[0]) return true;
     if (!hay) return false;
@@ -212,8 +252,9 @@ char* loadFile(const char* path, uint32_t& lenOut, uint32_t maxLen = 16UL * 1024
     if (!buf) { f.close(); return nullptr; }
     uint32_t got = 0;
     while (got < sz) {
-        const int r = f.read(reinterpret_cast<uint8_t*>(buf) + got, (sz - got) > 32768U ? 32768U : (sz - got));
-        if (r <= 0) break;
+        const size_t want = (sz - got) > 32768U ? 32768U : (sz - got);
+        const size_t r = boardHalSdReadChunked(f, reinterpret_cast<uint8_t*>(buf) + got, want);
+        if (r == 0U) break;
         got += static_cast<uint32_t>(r);
     }
     f.close();
@@ -299,15 +340,36 @@ int countLines(const char* b) {
     return n;
 }
 
+const char* wisRootDir() {
+    static const char* s_cached = nullptr;
+    if (s_cached) return s_cached;
+    Spi2Guard guard(true);
+    if (SD.exists("/GUNKYstuff/WIS/models.tsv")) {
+        s_cached = "/GUNKYstuff/WIS";
+    } else if (SD.exists("/wis/models.tsv")) {
+        s_cached = "/wis";
+    } else {
+        return "/GUNKYstuff/WIS";
+    }
+    return s_cached;
+}
+
+const char* wisBookmarksPath() {
+    static char s_bm[64];
+    snprintf(s_bm, sizeof(s_bm), "%s/bookmarks.txt", wisRootDir());
+    return s_bm;
+}
+
 void loadModelYear(int modelIdx, const char* year) {
     freeModelData();
     s_model = modelIdx;
     copyStr(s_year, sizeof(s_year), year);
     const char* code = curModel().code;
-    char path[64];
+    const char* wroot = wisRootDir();
+    char path[80];
     uint32_t len = 0;
 
-    snprintf(path, sizeof(path), "/wis/%s/ch_%s.tsv", code, s_year);
+    snprintf(path, sizeof(path), "%s/%s/ch_%s.tsv", wroot, code, s_year);
     char* chBuf = loadFile(path, len, 64U * 1024U);
     if (chBuf) {
         char* cur = chBuf;
@@ -319,15 +381,18 @@ void loadModelYear(int modelIdx, const char* year) {
             if (n < 2) continue;
             copyStr(s_ch[s_nCh].id, sizeof(s_ch[s_nCh].id), f[0]);
             copyStr(s_ch[s_nCh].name, sizeof(s_ch[s_nCh].name), f[1]);
+            (void)scrubBrandInPlace(s_ch[s_nCh].name, false);
+            trimInPlace(s_ch[s_nCh].name);
             s_ch[s_nCh].count = (n >= 3) ? static_cast<uint16_t>(atoi(f[2])) : 0U;
             s_nCh++;
         }
         heap_caps_free(chBuf);
     }
 
-    snprintf(path, sizeof(path), "/wis/%s/toc_%s.tsv", code, s_year);
+    snprintf(path, sizeof(path), "%s/%s/toc_%s.tsv", wroot, code, s_year);
     s_tocBuf = loadFile(path, len);
     if (s_tocBuf) {
+        len = scrubBrandInPlace(s_tocBuf, false);
         const int cap = countLines(s_tocBuf);
         s_toc  = static_cast<TocRow*>(heap_caps_calloc(cap, sizeof(TocRow), MALLOC_CAP_SPIRAM));
         s_list = static_cast<uint16_t*>(heap_caps_calloc(cap > 65535 ? 65535 : cap, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
@@ -344,9 +409,10 @@ void loadModelYear(int modelIdx, const char* year) {
         }
     }
 
-    snprintf(path, sizeof(path), "/wis/%s/dtc.tsv", code);
+    snprintf(path, sizeof(path), "%s/%s/dtc.tsv", wroot, code);
     s_dtcBuf = loadFile(path, len);
     if (s_dtcBuf) {
+        len = scrubBrandInPlace(s_dtcBuf, false);
         const int cap = countLines(s_dtcBuf);
         s_dtc = static_cast<DtcRow*>(heap_caps_calloc(cap, sizeof(DtcRow), MALLOC_CAP_SPIRAM));
         char* cur = s_dtcBuf;
@@ -361,9 +427,9 @@ void loadModelYear(int modelIdx, const char* year) {
         }
     }
 
-    snprintf(path, sizeof(path), "/wis/%s/docs.idx", code);
+    snprintf(path, sizeof(path), "%s/%s/docs.idx", wroot, code);
     s_docsIdx = loadWidx(path, s_nDocsIdx);
-    snprintf(path, sizeof(path), "/wis/%s/imgs.idx", code);
+    snprintf(path, sizeof(path), "%s/%s/imgs.idx", wroot, code);
     s_imgsIdx = loadWidx(path, s_nImgsIdx);
 
     Preferences prefs;
@@ -377,7 +443,9 @@ void loadModelYear(int modelIdx, const char* year) {
 
 bool loadModels() {
     uint32_t len = 0;
-    char* buf = loadFile("/wis/models.tsv", len, 64U * 1024U);
+    char mpath[64];
+    snprintf(mpath, sizeof(mpath), "%s/models.tsv", wisRootDir());
+    char* buf = loadFile(mpath, len, 64U * 1024U);
     if (!buf) return false;
     s_nModels = 0;
     char* cur = buf;
@@ -391,6 +459,8 @@ bool loadModels() {
         memset(&m, 0, sizeof(m));
         copyStr(m.code, sizeof(m.code), f[0]);
         copyStr(m.name, sizeof(m.name), f[1]);
+        (void)scrubBrandInPlace(m.name, false);
+        trimInPlace(m.name);
         char* y = f[2];
         while (y && *y && m.nYears < kMaxYears) {
             char* c = strchr(y, ',');
@@ -466,7 +536,7 @@ void loadBookmarks() {
     s_resKind = RES_STARS;
     if (!ensureRes()) return;
     uint32_t len = 0;
-    char* buf = loadFile("/wis/bookmarks.txt", len, 256U * 1024U);
+    char* buf = loadFile(wisBookmarksPath(), len, 256U * 1024U);
     if (!buf) return;
     char* cur = buf;
     char* line;
@@ -481,6 +551,8 @@ void loadBookmarks() {
         copyStr(r.year, sizeof(r.year), f[1]);
         copyStr(r.doc, sizeof(r.doc), f[2]);
         copyStr(r.title, sizeof(r.title), (n >= 4 && f[3][0]) ? f[3] : f[2]);
+        (void)scrubBrandInPlace(r.title, false);
+        trimInPlace(r.title);
         snprintf(r.sub, sizeof(r.sub), "%s  %s  %s", f[0], f[1], f[2]);
     }
     heap_caps_free(buf);
@@ -488,7 +560,7 @@ void loadBookmarks() {
 
 [[maybe_unused]] bool isStarred(const char* model, const char* year, const char* doc) {
     uint32_t len = 0;
-    char* buf = loadFile("/wis/bookmarks.txt", len, 256U * 1024U);
+    char* buf = loadFile(wisBookmarksPath(), len, 256U * 1024U);
     if (!buf) return false;
     bool found = false;
     char* cur = buf;
@@ -504,7 +576,7 @@ void loadBookmarks() {
 // Toggles a bookmark; returns true when it is now starred.
 bool toggleStar(const char* model, const char* year, const char* doc, const char* title) {
     uint32_t len = 0;
-    char* buf = loadFile("/wis/bookmarks.txt", len, 256U * 1024U);
+    char* buf = loadFile(wisBookmarksPath(), len, 256U * 1024U);
     String out;
     bool removed = false;
     if (buf) {
@@ -527,7 +599,7 @@ bool toggleStar(const char* model, const char* year, const char* doc, const char
         out += model; out += '\t'; out += year; out += '\t'; out += doc; out += '\t'; out += title; out += '\n';
     }
     Spi2Guard guard(true);
-    File f = SD.open("/wis/bookmarks.txt", FILE_WRITE);
+    File f = SD.open(wisBookmarksPath(), FILE_WRITE);
     if (f) {
         f.print(out);
         f.flush();
@@ -624,7 +696,7 @@ void drawChrome() {
     g.setFont(icm2UiFont24());
     g.setTextDatum(ML_DATUM);
     g.setTextColor(s_icmPal.primary);
-    g.drawString("SAAB WIS", 10, kTitleY + kTitleH / 2);
+    g.drawString("WIS", 10, kTitleY + kTitleH / 2);
     char lbl[40];
     if (s_nModels > 0) {
         snprintf(lbl, sizeof(lbl), "%s", curModel().name[0] ? curModel().name : curModel().code);
@@ -1213,8 +1285,8 @@ void openDoc(const char* docId, Screen returnTo) {
     copyStr(s_docTitle, sizeof(s_docTitle), tr ? tr->title : docId);
     uint32_t off = 0, len = 0;
     if (widxFind(s_docsIdx, s_nDocsIdx, docId, off, len) && len > 0 && len < 8UL * 1024UL * 1024UL) {
-        char path[48];
-        snprintf(path, sizeof(path), "/wis/%s/docs.dat", curModel().code);
+        char path[80];
+        snprintf(path, sizeof(path), "%s/%s/docs.dat", wisRootDir(), curModel().code);
         Spi2Guard guard(true);
         File f = SD.open(path, FILE_READ);
         if (f && f.seek(off)) {
@@ -1222,12 +1294,13 @@ void openDoc(const char* docId, Screen returnTo) {
             if (s_doc) {
                 uint32_t got = 0;
                 while (got < len) {
-                    const int r = f.read(reinterpret_cast<uint8_t*>(s_doc) + got, (len - got) > 32768U ? 32768U : (len - got));
-                    if (r <= 0) break;
+                    const size_t want = (len - got) > 32768U ? 32768U : (len - got);
+                    const size_t r = boardHalSdReadChunked(f, reinterpret_cast<uint8_t*>(s_doc) + got, want);
+                    if (r == 0U) break;
                     got += static_cast<uint32_t>(r);
                 }
                 s_doc[got] = '\0';
-                s_docLen = got;
+                s_docLen = scrubBrandInPlace(s_doc, true);
             }
         }
         if (f) f.close();
@@ -1244,6 +1317,8 @@ void openDoc(const char* docId, Screen returnTo) {
             copyStr(s_docTitle, sizeof(s_docTitle), tmp);
         }
     }
+    (void)scrubBrandInPlace(s_docTitle, false);
+    trimInPlace(s_docTitle);
     s_readScroll   = 0;
     s_readerReturn = returnTo;
     s_scr          = SCR_READER;
@@ -1303,6 +1378,8 @@ void openFig(uint32_t keyOff, uint16_t keyLen, uint16_t lblLen) {
     memcpy(key, s_doc + keyOff, kl); key[kl] = '\0';
     const uint32_t ll = lblLen < sizeof(s_figLabel) - 1 ? lblLen : sizeof(s_figLabel) - 1;
     memcpy(s_figLabel, s_doc + keyOff + keyLen + 1, ll); s_figLabel[ll] = '\0';
+    (void)scrubBrandInPlace(s_figLabel, false);
+    trimInPlace(s_figLabel);
     if (!ll) copyStr(s_figLabel, sizeof(s_figLabel), key);
     uint32_t off = 0, len = 0;
     if (!widxFind(s_imgsIdx, s_nImgsIdx, key, off, len) || len == 0 || len > 6UL * 1024UL * 1024UL) {
@@ -1313,14 +1390,15 @@ void openFig(uint32_t keyOff, uint16_t keyLen, uint16_t lblLen) {
     if (!jpg) { toast("Out of PSRAM"); return; }
     uint32_t got = 0;
     {
-        char path[48];
-        snprintf(path, sizeof(path), "/wis/%s/imgs.dat", curModel().code);
+        char path[80];
+        snprintf(path, sizeof(path), "%s/%s/imgs.dat", wisRootDir(), curModel().code);
         Spi2Guard guard(true);
         File f = SD.open(path, FILE_READ);
         if (f && f.seek(off)) {
             while (got < len) {
-                const int r = f.read(jpg + got, (len - got) > 32768U ? 32768U : (len - got));
-                if (r <= 0) break;
+                const size_t want = (len - got) > 32768U ? 32768U : (len - got);
+                const size_t r = boardHalSdReadChunked(f, jpg + got, want);
+                if (r == 0U) break;
                 got += static_cast<uint32_t>(r);
             }
         }
@@ -1672,7 +1750,7 @@ void handleDrag(const Ev& e) {
 }
 
 void render() {
-    if (s_scr == SCR_VIEWER) {
+    if (!s_termsOpen && s_scr == SCR_VIEWER) {
         drawViewer();
     } else {
         switch (s_scr) {
@@ -1689,6 +1767,7 @@ void render() {
         drawChrome();
     }
     drawToast();
+    if (s_termsOpen && s_canvas) { drawWisTermsOverlay(*s_canvas); }
     present();
 }
 
@@ -1706,14 +1785,14 @@ void noWisDialog() {
             g.setFont(icm2UiFont30());
             g.setTextDatum(MC_DATUM);
             g.setTextColor(s_icmPal.primary);
-            g.drawString("SAAB WIS 3.0", 240, 96);
+            g.drawString("WIS", 240, 96);
             g.drawFastHLine(72, 116, 336, s_icmPal.line);
             g.setFont(&fonts::Font2);
             g.setTextColor(uiSubtleTextCol(s_icmPal));
-            g.drawString(sa::sdReady() ? "/wis/models.tsv not found on SD card" : "No microSD card detected", 240, 138);
+            g.drawString(sa::sdReady() ? "/GUNKYstuff/WIS/models.tsv not found" : "No microSD card detected", 240, 138);
             g.setFont(icm2UiFont24());
             g.setTextColor(s_icmPal.bright);
-            g.drawString("Copy /wis/ database to SD", 240, 166);
+            g.drawString("Copy WIS database to /GUNKYstuff/WIS/", 240, 166);
             sa::drawButton(g, 130, 198, 220, 46, "Exit to GunkDiag", s_icmPal.primary, s_icmPal.onPrimary);
         }
         if (g_displayHw.isRevealPending()) {
@@ -1728,6 +1807,89 @@ void noWisDialog() {
     }
 }
 
+uint32_t calcWisTermsSig() {
+    uint32_t sig = 0x57495332UL ^ (static_cast<uint32_t>(s_nModels) << 24);
+    if (s_nModels > 0) {
+        char p[80];
+        snprintf(p, sizeof(p), "%s/%s/docs.idx", wisRootDir(), s_models[0].code);
+        Spi2Guard guard(true);
+        File f = SD.open(p, FILE_READ);
+        if (f) {
+            sig ^= static_cast<uint32_t>(f.size());
+            f.close();
+        }
+    }
+    return (sig != 0U) ? sig : 1U;
+}
+
+void drawWisTermsOverlay(LGFX_Sprite& g) {
+    const auto prevDatum = g.getTextDatum();
+    g.fillSprite(P->paper);
+
+    g.fillRect(0, kTitleY, kW, kTitleH, P->headBand);
+    g.drawFastHLine(0, kTitleY + kTitleH - 1, kW, P->rowLine);
+    g.setTextDatum(lgfx::textdatum_t::middle_left);
+    g.setFont(&fonts::DejaVu18);
+    g.setTextColor(P->head);
+    g.drawString("WIS - NOTICE & TERMS", 12, kTitleY + kTitleH / 2);
+
+    g.setTextDatum(lgfx::textdatum_t::top_left);
+    g.setFont(&fonts::DejaVu12);
+    int16_t y = kTitleY + kTitleH + 6;
+
+    g.setTextColor(P->head);
+    g.drawString("1. INDEPENDENT DOCUMENT VIEWER", 14, y);
+    g.setTextColor(P->text);
+    g.drawString("GunkDiag is an independent reader and is not affiliated", 14, y + 14);
+    g.drawString("with any vehicle OEM, parts distributor, or licensor.", 14, y + 27);
+
+    y += 45;
+    g.setTextColor(P->head);
+    g.drawString("2. USER-SUPPLIED /WIS/ ARCHIVES", 14, y);
+    g.setTextColor(P->text);
+    g.drawString("Shipped cards include clean-room reference specs only.", 14, y + 14);
+    g.drawString("Full /wis/ manuals must come from your own PC license.", 14, y + 27);
+
+    y += 45;
+    g.fillRoundRect(10, y - 2, kW - 20, 44, 4, P->warnBg);
+    g.fillRect(10, y - 2, 4, 44, P->warnBar);
+    g.setTextColor(P->warnBar);
+    g.drawString("3. AS-IS AUTOMOTIVE SERVICE RISK", 20, y);
+    g.setTextColor(P->text);
+    g.drawString("Vehicle repair & electrical testing carry risk of injury", 20, y + 14);
+    g.drawString("or damage. Verify all specs; user assumes full liability.", 20, y + 27);
+
+    const int16_t btnY = kH - 42;
+    const int16_t btnH = 34;
+    g.fillRoundRect(12, btnY, 214, btnH, 6, P->dangerBg);
+    g.drawRoundRect(12, btnY, 214, btnH, 6, P->dangerBar);
+    g.fillRoundRect(254, btnY, 214, btnH, 6, P->btnBg);
+    g.drawRoundRect(254, btnY, 214, btnH, 6, P->head);
+
+    g.setTextDatum(lgfx::textdatum_t::middle_center);
+    g.setTextColor(P->text);
+    g.drawString("< DECLINE / EXIT", 119, btnY + btnH / 2);
+    g.setTextColor(P->btnText);
+    g.drawString("I ACCEPT & OPEN", 361, btnY + btnH / 2);
+    g.setTextDatum(prevDatum);
+}
+
+void handleWisTermsTap(int16_t x, int16_t y) {
+    if (y < (kH - 46)) return;
+    if (x >= 10 && x <= 230) {
+        sa::waitRelease();
+        sa::exitToIcm67();
+    } else if (x >= 250 && x <= (kW - 10)) {
+        Preferences prefs;
+        if (prefs.begin("icm2_wis", false)) {
+            prefs.putUInt("terms_sig", s_termsDbSig);
+            prefs.end();
+        }
+        s_termsOpen = false;
+        s_dirty     = true;
+    }
+}
+
 void wisTask(void* arg) {
     (void)arg;
     syncWisIcmPalette();
@@ -1738,7 +1900,7 @@ void wisTask(void* arg) {
     s_canvas = new LGFX_Sprite(&sa::tft());
     s_canvas->setPsram(true);
     s_canvas->setColorDepth(16);
-    if (!s_canvas->createSprite(kW, kH)) sa::fatalMessage("SAAB WIS", "Out of PSRAM (canvas)");
+    if (!s_canvas->createSprite(kW, kH)) sa::fatalMessage("WIS", "Out of PSRAM (canvas)");
 
     // Model / year: handoff jump (Quick DTC WIS FAULT TRACE) > NVS > default 9440 / 2006
     const IcmBootHandoff& ho = icmHandoffCurrent();
@@ -1761,6 +1923,19 @@ void wisTask(void* arg) {
     if (mi < 0) mi = 0;
     if (!modelHasYear(mi, year)) copyStr(year, sizeof(year), s_models[mi].defYear);
     loadModelYear(mi, year);
+    {
+        s_termsDbSig = calcWisTermsSig();
+        uint32_t savedSig = 0U;
+        Preferences prefs;
+        if (prefs.begin("icm2_wis", true)) {
+            savedSig = prefs.getUInt("terms_sig", 0U);
+            prefs.end();
+        }
+        if (savedSig != s_termsDbSig) {
+            s_termsOpen = true;
+            s_dirty     = true;
+        }
+    }
     if (strncmp(jumpDoc, "DTC:", 4) == 0 && jumpDoc[4] != '\0') {
         s_inputMode = SCR_DTC;
         copyStr(s_input, sizeof(s_input), jumpDoc + 4);
@@ -1797,9 +1972,11 @@ void wisTask(void* arg) {
         const uint32_t now = millis();
         const Ev e = pollEv();
         if (e.t == EV_DRAG) {
-            handleDrag(e);
+            if (!s_termsOpen) handleDrag(e);
         } else if (e.t == EV_TAP) {
-            if (s_scr == SCR_VIEWER) {
+            if (s_termsOpen) {
+                handleWisTermsTap(e.x, e.y);
+            } else if (s_scr == SCR_VIEWER) {
                 if (s_vToolbar && e.y >= kVBarY) {
                     const int b = (e.x - 8) / 118;
                     if (b == 0) { s_vzoom = 0; clampView(); }
@@ -1843,8 +2020,8 @@ void wisStandaloneRun() {
 
 bool wisLookupDtcDoc(const char* model, const char* dtcCode, char* docIdOut, size_t docIdCap) {
     if (!model || !dtcCode || !dtcCode[0] || !docIdOut || docIdCap == 0) return false;
-    char path[40];
-    snprintf(path, sizeof(path), "/wis/%s/dtc.tsv", model);
+    char path[80];
+    snprintf(path, sizeof(path), "%s/%s/dtc.tsv", wis::wisRootDir(), model);
     File f = SD.open(path, FILE_READ);
     if (!f) return false;
     bool found = false;

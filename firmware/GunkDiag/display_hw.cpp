@@ -456,12 +456,24 @@ bool DisplayHw::init() {
         static_cast<size_t>(ICM_LCD_WIDTH) * static_cast<size_t>(kDmaBounceRows) * sizeof(lgfx::swap565_t);
     for (int i = 0; i < 2; ++i) {
         if (!dmaBuf_[i]) {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+            // On ESP32-P4, BoardHalLgfxPanel copies strip pixels into PSRAM _fb and pushes
+            // via hal_ws_p4_35.cpp's dedicated s_dmaChunk, so keeping strip buffers in PSRAM
+            // preserves >30 KB of contiguous internal DMA heap for SD_MMC & esp_hosted.
+            dmaBuf_[i] = static_cast<lgfx::swap565_t*>(
+                heap_caps_malloc(kBufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!dmaBuf_[i]) {
+                dmaBuf_[i] = static_cast<lgfx::swap565_t*>(
+                    heap_caps_malloc(kBufBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+            }
+#else
             dmaBuf_[i] = static_cast<lgfx::swap565_t*>(
                 heap_caps_malloc(kBufBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
             if (!dmaBuf_[i]) {
                 dmaBuf_[i] = static_cast<lgfx::swap565_t*>(
                     heap_caps_malloc(kBufBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
             }
+#endif
         }
         if (dmaBuf_[i]) {
             stripSprite_[i].setPsram(false);
@@ -562,11 +574,17 @@ bool DisplayHw::renderDirtyStrips(uint32_t dirtyMask, StripDrawCallback drawCb, 
     StripRegion bounceList[kMaxBounceChunks]{};
     uint8_t nBounce = 0U;
 
+    const int16_t kTopBarEnd = static_cast<int16_t>(TOP_CROP_PIXELS + kTopSubHeaderH); // TOP_BAR_H (43 px)
     uint8_t idx = 0U;
     while (idx < nDirty) {
         int16_t yStart = strips_[dirtyList[idx]].y;
         int16_t yEnd   = static_cast<int16_t>(yStart + strips_[dirtyList[idx]].h);
         while ((idx + 1U) < nDirty && strips_[dirtyList[idx + 1U]].y == yEnd) {
+            // NEVER merge dirty strips across TOP_BAR_H or pageTransY0_/Y1_ so bounce chunks never straddle the top bar!
+            if (yEnd == kTopBarEnd ||
+                (pageTransPending_ && (yEnd == pageTransY0_ || yEnd == pageTransY1_))) {
+                break;
+            }
             idx++;
             yEnd = static_cast<int16_t>(strips_[dirtyList[idx]].y + strips_[dirtyList[idx]].h);
         }
@@ -574,7 +592,15 @@ bool DisplayHw::renderDirtyStrips(uint32_t dirtyMask, StripDrawCallback drawCb, 
 
         int16_t y = yStart;
         while (y < yEnd && nBounce < kMaxBounceChunks) {
-            const int16_t h = static_cast<int16_t>(min<int>(kDmaBounceRows, yEnd - y));
+            int16_t maxH = kDmaBounceRows;
+            if (y < kTopBarEnd && (y + maxH) > kTopBarEnd) {
+                maxH = static_cast<int16_t>(kTopBarEnd - y);
+            }
+            if (pageTransPending_) {
+                if (y < pageTransY0_ && (y + maxH) > pageTransY0_) maxH = static_cast<int16_t>(pageTransY0_ - y);
+                if (y < pageTransY1_ && (y + maxH) > pageTransY1_) maxH = static_cast<int16_t>(pageTransY1_ - y);
+            }
+            const int16_t h = static_cast<int16_t>(min<int>(maxH, yEnd - y));
             bounceList[nBounce].y = y;
             bounceList[nBounce].h = h;
             nBounce++;
@@ -833,7 +859,9 @@ void DisplayHw::setAutoRevealOnFirstFrame(bool enable) {
     if (revealTimer_) {
         esp_timer_stop(static_cast<esp_timer_handle_t>(revealTimer_));
     }
-    if (!enable || !revealPending_ || !initialized_) return;
+    if (!revealPending_ || !initialized_) return;
+    // Always arm the 1200 ms backlight reveal failsafe (even when autoReveal_ == false and the UI
+    // task drives revealAfterFirstFrame()), guaranteeing post-flash / USB / JTAG boots never stay dark.
     if (!revealTimer_) {
         esp_timer_create_args_t args{};
         args.callback = &DisplayHw::revealTimerCb;
@@ -849,8 +877,12 @@ void DisplayHw::setAutoRevealOnFirstFrame(bool enable) {
 
 void DisplayHw::revealTimerCb(void* arg) {
     DisplayHw* self = static_cast<DisplayHw*>(arg);
-    if (self && self->revealPending_ && self->autoReveal_) {
-        xTaskCreate(&DisplayHw::revealTaskFn, "bl_reveal", 2560, self, 3, nullptr);
+    if (self && self->revealPending_) {
+        if (xTaskCreate(&DisplayHw::revealTaskFn, "bl_reveal", 4096, self, 3, nullptr) != pdPASS) {
+            const uint8_t tgt = (self->revealTarget_ != 0U) ? self->revealTarget_ : 200U;
+            self->cancelReveal();
+            self->setBacklight(tgt);
+        }
     }
 }
 
@@ -896,7 +928,8 @@ void DisplayHw::armTurnOnAfterRender() {
 
 void DisplayHw::armPageTransition(int8_t dir, int16_t yTop, int16_t yBot, uint8_t style, uint32_t accentRgb) {
     if (!initialized_ || panelSleeping_ || revealPending_ || wakeFramePending_) return;
-    if (yTop < 0) yTop = 0;
+    const int16_t kMinBodyTop = static_cast<int16_t>(TOP_CROP_PIXELS + kTopSubHeaderH); // TOP_BAR_H (43 px)
+    if (yTop < kMinBodyTop) yTop = kMinBodyTop; // Strictly clip transitions to y >= TOP_BAR_H (zero top nav ghosting)
     if (yBot > ICM_LCD_HEIGHT) yBot = ICM_LCD_HEIGHT;
     if (yBot <= yTop + 16) return;
     pageTransDir_     = dir;
@@ -1362,8 +1395,9 @@ void DisplayHw::runPageTransitionNow() {
         freeTransSnap();
         return;
     }
-    const int16_t y0 = pageTransY0_;
-    const int16_t y1 = pageTransY1_;
+    const int16_t kMinBodyTop = static_cast<int16_t>(TOP_CROP_PIXELS + kTopSubHeaderH); // TOP_BAR_H (43 px)
+    const int16_t y0 = max<int16_t>(pageTransY0_, kMinBodyTop);
+    const int16_t y1 = min<int16_t>(pageTransY1_, static_cast<int16_t>(ICM_LCD_HEIGHT));
     const int16_t h  = static_cast<int16_t>(y1 - y0);
     if (h <= 0) {
         freeTransSnap();

@@ -23,6 +23,8 @@ void icm2UiMarkAllDirty();
 void icm2UiSetBootAsleep(bool asleep);
 // Warm return from standalone reboot app: restore exact menu branch, scroll offset, and selection.
 void icm2UiRestoreReturnMenu(uint16_t screenRaw, int16_t scrollPx, int16_t selIdx);
+// Cold-boot power-loss intercept: enter SCR_POWERLOSS_RECOVERY directly before SCR_HOME.
+void icm2UiEnterPowerlossRecovery();
 
 // ---- Standalone shell host (SD FLASHER / SAAB DIAG soft-reboot apps) ------------------------
 // The renderer runs the app's screens with the shared ICM67 chrome (header, top-left EXIT,

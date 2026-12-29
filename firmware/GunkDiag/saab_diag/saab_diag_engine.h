@@ -17,6 +17,8 @@
 
 #include "../psram_ring.h"     // CanLogRecord + shared_protocol.h
 #include "../shared_state.h"
+#include "../cim_12842079_cal_patch.h"
+#include "../cim_nvm_93lc66.h"
 #include "SaabDiagVM.h"
 #include "cim_reman_config.h"
 
@@ -46,6 +48,109 @@ enum SaabDiagAddCimChainStage : uint8_t {
     SD_CIM_CHAIN_DONE
 };
 
+enum SaabDiagCimFwWizStage : uint8_t {
+    SD_CIM_FW_STEP1_CONNECT  = 1,
+    SD_CIM_FW_STEP2_DOWNLOAD = 2,
+    SD_CIM_FW_STEP3_PATCH    = 3,
+    SD_CIM_FW_STEP4_FLASH    = 4,
+    SD_CIM_FW_DONE           = 5,
+    SD_CIM_FW_ERROR          = 6
+};
+
+struct SaabDiagCimFwWizardView {
+    SaabDiagCimFwWizStage stage;
+    bool                  running;
+    bool                  usbWiredOk;
+    bool                  compatOk;
+    bool                  psramAllocated;
+    bool                  bankCrcsOk;
+    bool                  targetApplyMod;
+    uint8_t               detectedState;   // cim_fw_patch_state_t
+    uint8_t               percent;         // 0..100
+    uint16_t              winDone;
+    uint16_t              winTotal;
+    uint16_t              winRetries;
+    uint32_t              bytesDone;
+    uint32_t              bytesTotal;
+    uint16_t              storedBankCrcs[3];
+    uint16_t              calcBankCrcs[3];
+    uint32_t              appCrc32;
+    uint16_t              vbatMv;
+    char                  endModelPn[20];
+    char                  swCalPn[20];
+    char                  vin[18];
+    char                  headline[64];
+    char                  detail[72];
+};
+
+enum SaabDiagCimSvcWizKind : uint8_t {
+    SD_CIM_SVC_SAS_CAL       = 1,
+    SD_CIM_SVC_PAIR_ECM      = 2,
+    SD_CIM_SVC_MARRY_CIM     = 3,
+    SD_CIM_SVC_DIVORCE_CIM   = 4,
+    SD_CIM_SVC_PAIR_SCL      = 5,
+    SD_CIM_SVC_WRITE_MASKS   = 6,
+    SD_CIM_SVC_SYNC_VINS     = 7,
+    SD_CIM_SVC_SYNC_KEYS_T8  = 8,
+    SD_CIM_SVC_ERASE_KEYS    = 9,
+    SD_CIM_SVC_VERIFY_PIN    = 10,
+    SD_CIM_SVC_WRITE_PIN_EEP = 11
+};
+
+enum SaabDiagCimNvmFieldId : uint8_t {
+    SD_CIM_NVM_PIN_B0       = 0,
+    SD_CIM_NVM_PIN_B1       = 1,
+    SD_CIM_NVM_PIN_B2       = 2,
+    SD_CIM_NVM_PIN_B3       = 3,
+    SD_CIM_NVM_SCL_ENABLE   = 4,
+    SD_CIM_NVM_HEAL_MIRRORS = 5,
+    SD_CIM_NVM_VIRGIN_RESET = 6,
+    SD_CIM_NVM_KEEP_VIN     = 7,
+    SD_CIM_NVM_KEEP_SCL     = 8,
+    SD_CIM_NVM_MASK_BIT_BASE= 16 // 16..39 -> 24 bus module bits across 4A/4B/4C
+};
+
+struct SaabDiagCimPageWizView {
+    // Shared Page 1 Pre-Flight Gate
+    bool     pfRunning;
+    bool     pfDone;
+    bool     pfAllPass;
+    bool     pfWithAutoEep;
+    uint8_t  pfStepState[4];   // 0=IDLE, 1=RUNNING, 2=PASS, 3=FAIL
+    char     pfStepLabel[4][34];
+    char     pfStepDetail[4][64];
+    char     pfVin[18];
+    char     pfPartNum[20];
+    uint16_t pfVbatMv;
+    bool     pfIsBle;
+
+    // Shared Console & Progress State
+    bool     opRunning;
+    bool     opWriteActive;    // true ONLY while CAN flash or EEPROM write is actively transmitting
+    bool     opDone;
+    bool     opSuccess;
+    bool     fastPathMatched;
+    uint8_t  opPercent;
+    bool     opIndeterminate;
+    uint8_t  logCount;
+    char     logLines[8][72];
+    char     lastBackupPath[96];
+    bool     lastBackupWasDup;
+
+    // Live EEPROM Staged Adjustment Fields (Row 2 Page 3)
+    bool     nvmEditReady;
+    bool     nvmEditDirty;
+    uint8_t  nvmEditPin4[4];
+    uint8_t  nvmEdit4A;
+    uint8_t  nvmEdit4B;
+    uint8_t  nvmEdit4C;
+    bool     nvmEditSclEn;
+    bool     nvmEditHealCrc;
+    bool     nvmEditVirginReset;
+    bool     nvmEditKeepVin;
+    bool     nvmEditKeepScl;
+};
+
 struct SaabDiagVinSyncTargetInfo {
     char              code[8];
     char              name[28];
@@ -55,7 +160,7 @@ struct SaabDiagVinSyncTargetInfo {
     uint16_t          respId;
 };
 
-struct SaabDiagNvmBlockView {
+struct SaabDiag93Lc66BlockView {
     uint8_t  blockId;
     uint8_t  len;
     uint16_t ramAddr;
@@ -119,7 +224,7 @@ struct SaabDiagSecurityView {
     uint8_t              lastNrc;
     char                 keyPrompt[72];
 
-    // Workflow 4: Offline CIM NVM (512-byte) CIM EEPROM Inspector & Provisioner
+    // Workflow 4: Offline 93LC66 (512-byte) CIM EEPROM Inspector & Provisioner
     uint8_t                  eepFileCount;
     char                     eepFiles[SAAB_DIAG_MAX_EEP_FILES][40];
     bool                     eepLoaded;
@@ -132,14 +237,22 @@ struct SaabDiagSecurityView {
     uint8_t                  eepKeyCount;
     uint8_t                  eepKeyIds[5][4];
     uint8_t                  eepCrcOkCount;
-    SaabDiagNvmBlockView  blocks[16];
+    SaabDiag93Lc66BlockView  blocks[16];
     char                     lastVirginSavedPath[56];
 
-    // Public Mode: In-Vehicle Key-Authenticated CIM Backup & Release
+    // Public Mode: In-Vehicle Live 93LC66A PSRAM Session & Internal-NVS Rollback
     bool                     inCarKeyAuthed04E5;
     bool                     inCarBackupVerified;
+    bool                     nvsSnapshotValid;
+    uint16_t                 nvmLastChangedBytes;
     char                     inCarBackupPath[56];
     char                     inCarReleaseStatus[64];
+
+    // Option 3: 4-Step In-PSRAM Guided Firmware Wizard (Zero SD Card Files)
+    SaabDiagCimFwWizardView  fwWiz;
+
+    // Unified Page-by-Page Tech 2 CIM Adjustments Wizard View
+    SaabDiagCimPageWizView   pageWiz;
 
 };
 
@@ -317,6 +430,7 @@ void saabDiagServiceUart(IcmRouter& router);
 // ---- UI Session & Command API (called from Core 1 UI task) ------------------
 bool saabDiagEnterSession(const char* hintVin, bool autoScanModules = true);
 void saabDiagExitSession();
+void saabDiagExitSessionAndFreePsram();
 void saabDiagRequestLoadManifest(const char* hintVin);
 void saabDiagSetEraFilter(uint8_t eraFilter);
 void saabDiagRequestAutoDetectVin();
@@ -331,7 +445,7 @@ void saabDiagRequestReleaseActuator();
 void saabDiagRequestReadCfg3B(uint8_t cfgIdx);
 void saabDiagRequestWriteCfg3B(uint8_t cfgIdx, uint8_t optIdx, bool forcePreview);
 
-// ---- Security / Marriage / Keys / CIM NVM Wizard API (non-blocking) --------
+// ---- Security / Marriage / Keys / 93LC66 Wizard API (non-blocking) --------
 void   saabDiagCopySecurityView(SaabDiagSecurityView& out);
 size_t saabDiagVinSyncTargetCount();
 bool   saabDiagGetVinSyncTarget(size_t idx, SaabDiagVinSyncTargetInfo& out);
@@ -362,7 +476,7 @@ bool saabDiagRequestKeyWizNextKey();
 bool saabDiagRequestKeyWizFinish();
 bool saabDiagRequestSyncKeysToT8();
 
-// Workflow 4: CIM NVM Backup, In-Vehicle Release & Offline CIM NVM Codec
+// Workflow 4: CIM Live 93LC66A PSRAM Applets & Internal-NVS 544B Rollback
 bool saabDiagRequestScanCimEepromDir();
 bool saabDiagRequestLoadCimEepromFile(uint8_t fileIdx);
 bool saabDiagRequestDumpCimShadow23();
@@ -370,6 +484,31 @@ bool saabDiagRequestSaveVirginCimEeprom();
 bool saabDiagRequestProvisionSdCimEeprom(bool keepVin, bool keepScl);
 bool saabDiagRequestInCarCimBackup23();
 bool saabDiagRequestInCarCimRelease(bool keepScl);
+bool saabDiagRequestCimAppletReadNvm();
+bool saabDiagRequestCimAppletHealNvm();
+bool saabDiagRequestCimAppletRollbackNvs();
+bool saabDiagRequestCimAppletWritePin(const uint8_t pin4[4]);
+
+// Option 3: 4-Step In-PSRAM Guided CIM Firmware Wizard (Zero SD Card Files)
+bool saabDiagCimFwWizardReset(bool freePsram = true);
+bool saabDiagRequestCimFwWizStep1Connect();
+bool saabDiagRequestCimFwWizStep2Download();
+bool saabDiagRequestCimFwWizStep3Patch(bool applyMod);
+bool saabDiagRequestCimFwWizStep4Flash();
+
+// Unified Page-by-Page Tech 2 CIM Wizards API
+void saabDiagCimPageWizClearOpLog();
+bool saabDiagCimIsWriteTransmitting();
+bool saabDiagGetLiveSteeringAngleDeg(float& outDeg);
+bool saabDiagRequestCimWizPreflight(bool withAutoEepromBackup);
+bool saabDiagRequestCimMasterBackup();
+bool saabDiagRequestCimFwWizStep2Smart(bool forceFullRead);
+bool saabDiagRequestCimLiveEepromRead();
+void saabDiagStageCimNvmAdjustment(uint8_t fieldId, int deltaOrVal);
+bool saabDiagRequestCimLiveEepromCommit();
+bool saabDiagRequestCimServiceExec(uint8_t svcKind, uint32_t maskArg, const uint8_t bytes4[4], bool boolFlag);
+bool saabDiagRequestCimRestoreVerify(const char* path, bool isFlash179k);
+bool saabDiagRequestCimRestoreExecute(const char* path, bool isFlash179k);
 
 
 // ---- Fast Thread-Safe View Readers (PSRAM-backed, non-blocking) -------------

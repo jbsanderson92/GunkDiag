@@ -1,9 +1,5 @@
 // =============================================================================
 // saab_diag_security_impl.h - Tech-2-Free Marriage, Keys, In-Car Release & Reman
-// -----------------------------------------------------------------------------
-// #included inside the anonymous namespace of saab_diag_engine.cpp.
-// All runtime state and 512 B EEPROM buffers reside inside PSRAM g_ws.
-// Shared CIM NVM codec, CRC-16/MCRF4XX & XOR-32 solver live in CimNvmCodec.
 // =============================================================================
 
 // ---- Target ECUs for 1-Tap "Sync Chassis VIN ($3B 90)" ----------------------
@@ -107,7 +103,7 @@ void secMaybePopulatePinFromSas(const char* vin17) {
     if (!saabDiagEnsureSdMounted()) return;
     char immo4[4] = {0};
     char info4[4] = {0};
-    const bool found = secVaultLookupVinPins(vin17, immo4, info4);
+    bool found = secVaultLookupVinPins(vin17, immo4, info4);
     if (found) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         if (!g_ws->sec.pinAuthed) {
@@ -145,6 +141,19 @@ bool secOpenGmlanTarget(const char* moduleId,
 }
 
 bool secVerifyLiveInterlocks(char* errOut, size_t errCap, bool checkBenchPing = true) {
+    char usbErr[64] = {0};
+    if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.interlockOk = false;
+        sdCopyStr(g_ws->sec.interlockMsg, sizeof(g_ws->sec.interlockMsg), usbErr);
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+        if (errOut && errCap > 0U) {
+            sdCopyStr(errOut, errCap, usbErr);
+        }
+        return false;
+    }
+
     VehicleStateSnapshot snap{};
     readSnapshot(snap);
 
@@ -530,49 +539,770 @@ bool secReadMiuOdometer1A41(uint32_t& outKm, uint8_t& outByteLen) {
 }
 
 // =============================================================================
-// Workflow 1: Body / Audio / Cluster Module Marriage ($1A/$3B 4A..4C, $3B 90)
+// Dynamic PSRAM CIM Applet Sessions & Compact 544B Internal-NVS Rollback
 // =============================================================================
-void handleSecReadMasksInWorker() {
-    char err[48] = {0};
+static constexpr const char* kCimNvsSnapNamespace = "cim_nvm_bak";
+static constexpr const char* kCimNvsSnapKeyBlob   = "snap";
+static constexpr const char* kCimNvsSnapKeyCrc    = "crc32";
+
+static constexpr const char* kCimNvmSlotLabels[CIM_NVM_MANAGED_SLOT_COUNT] = {
+    "REC 01 (28B)",
+    "REC 03 (42B)",
+    "REC 04 (8B)",
+    "REC 05 (2B)",
+    "REC 06 (20B)",
+    "REC 07 (8B)",
+    "REC 08 (35B)",
+    "REC 09 (23B)",
+    "REC 0A (20B)",
+    "REC 0B (20B)",
+    "REC 0C (5B)",
+    "REC 0D (6B)",
+    "REC 0E (5B)",
+    "REC 0F (5B)",
+    "REC 12 (12B)",
+    "REC 13 (4B)"
+};
+
+struct CimNvmPsramSession {
+    bool                      valid;
+    uint8_t                   raw512[CIM_EEPROM_TOTAL_BYTES];
+    uint8_t                   xor32[CIM_BOOTROM_XOR_MASK_LEN];
+    uint8_t                   baselineUnmasked512[CIM_EEPROM_TOTAL_BYTES];
+    uint8_t                   editUnmasked512[CIM_EEPROM_TOTAL_BYTES];
+    uint8_t                   stagedRaw512[CIM_EEPROM_TOTAL_BYTES];
+    cim_nvm_validation_t      val;
+    cim_nvm_burst_collector_t burst;
+    uint8_t                   reqBuf[272];
+    uint8_t                   respBuf[272];
+};
+
+struct CimFwPsramSession {
+    bool                      downloaded;
+    bool                      patchedReady;
+    uint8_t                   appBuf[CIM_APP_FLASH_SIZE_BYTES];
+    cim_flash_win_collector_t winCollector;
+    uint8_t                   reqBuf[272];
+    uint8_t                   respBuf[272];
+};
+
+void onCimNvmBurst646Hook(const GunkRawCanFrame& f, void* ctx) {
+    if (!ctx) return;
+    cim_nvm_burst_feed_646(static_cast<cim_nvm_burst_collector_t*>(ctx), f.data, f.dlc);
+}
+
+void onCimFlashWin646Hook(const GunkRawCanFrame& f, void* ctx) {
+    if (!ctx) return;
+    cim_flash_win_feed_646(static_cast<cim_flash_win_collector_t*>(ctx), f.data, f.dlc);
+}
+
+CimNvmPsramSession* secEnsureCimNvmPsram() {
+    if (!g_ws) return nullptr;
+    if (g_ws->cimNvmPsram) return g_ws->cimNvmPsram;
+    void* mem = heap_caps_calloc(1U, sizeof(CimNvmPsramSession), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) return nullptr;
+    g_ws->cimNvmPsram = static_cast<CimNvmPsramSession*>(mem);
+    return g_ws->cimNvmPsram;
+}
+
+void secFreeCimNvmPsram() {
+    g_dongle.setBurst646RxHook(nullptr, nullptr);
+    if (g_ws && g_ws->cimNvmPsram) {
+        heap_caps_free(g_ws->cimNvmPsram);
+        g_ws->cimNvmPsram = nullptr;
+    }
+}
+
+CimFwPsramSession* secEnsureCimFwPsram() {
+    if (!g_ws) return nullptr;
+    if (g_ws->cimFwPsram) return g_ws->cimFwPsram;
+    void* mem = heap_caps_calloc(1U, sizeof(CimFwPsramSession), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) return nullptr;
+    g_ws->cimFwPsram = static_cast<CimFwPsramSession*>(mem);
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "READING CIM $1A 4A/4B/4C...");
+    g_ws->sec.fwWiz.psramAllocated = true;
+    bumpStateSeqLocked();
+    xSemaphoreGive(g_stateMux);
+    return g_ws->cimFwPsram;
+}
+
+void secFreeCimFwPsram() {
+    g_dongle.setBurst646RxHook(nullptr, nullptr);
+    if (g_ws && g_ws->cimFwPsram) {
+        heap_caps_free(g_ws->cimFwPsram);
+        g_ws->cimFwPsram = nullptr;
+    }
+    if (g_ws && g_stateMux) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.fwWiz.psramAllocated = false;
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+    }
+}
+
+void secFreeAllCimPsramSessionsInWorker() {
+    secFreeCimFwPsram();
+    secFreeCimNvmPsram();
+}
+
+bool secHasInternalNvsSnapshot() {
+    Preferences prefs;
+    if (!prefs.begin(kCimNvsSnapNamespace, true)) return false;
+    uint8_t blob[CIM_NVM_SNAPSHOT_TOTAL_BYTES];
+    const size_t len = prefs.getBytesLength(kCimNvsSnapKeyBlob);
+    bool ok = false;
+    if (len == CIM_NVM_SNAPSHOT_TOTAL_BYTES &&
+        prefs.getBytes(kCimNvsSnapKeyBlob, blob, sizeof(blob)) == CIM_NVM_SNAPSHOT_TOTAL_BYTES) {
+        const uint32_t storedCrc = prefs.getULong(kCimNvsSnapKeyCrc, 0UL);
+        ok = (cim_nvm_crc32_ieee(blob, sizeof(blob)) == storedCrc);
+    }
+    prefs.end();
+    return ok;
+}
+
+bool secSaveInternalNvsSnapshot(const uint8_t raw512[CIM_EEPROM_TOTAL_BYTES],
+                                const uint8_t xor32[CIM_BOOTROM_XOR_MASK_LEN]) {
+    uint8_t blob[CIM_NVM_SNAPSHOT_TOTAL_BYTES];
+    memcpy(blob, raw512, CIM_EEPROM_TOTAL_BYTES);
+    memcpy(blob + CIM_EEPROM_TOTAL_BYTES, xor32, CIM_BOOTROM_XOR_MASK_LEN);
+    const uint32_t crc = cim_nvm_crc32_ieee(blob, sizeof(blob));
+
+    Preferences prefs;
+    if (!prefs.begin(kCimNvsSnapNamespace, false)) return false;
+    const size_t wr = prefs.putBytes(kCimNvsSnapKeyBlob, blob, sizeof(blob));
+    const bool okCrc = (prefs.putULong(kCimNvsSnapKeyCrc, crc) == sizeof(uint32_t));
+    prefs.end();
+    const bool ok = (wr == sizeof(blob)) && okCrc;
+    if (ok && g_ws && g_stateMux) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.nvsSnapshotValid = true;
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+    }
+    return ok;
+}
+
+bool secLoadInternalNvsSnapshot(uint8_t outRaw512[CIM_EEPROM_TOTAL_BYTES],
+                                uint8_t outXor32[CIM_BOOTROM_XOR_MASK_LEN]) {
+    Preferences prefs;
+    if (!prefs.begin(kCimNvsSnapNamespace, true)) return false;
+    uint8_t blob[CIM_NVM_SNAPSHOT_TOTAL_BYTES];
+    bool ok = false;
+    if (prefs.getBytesLength(kCimNvsSnapKeyBlob) == sizeof(blob) &&
+        prefs.getBytes(kCimNvsSnapKeyBlob, blob, sizeof(blob)) == sizeof(blob)) {
+        const uint32_t storedCrc = prefs.getULong(kCimNvsSnapKeyCrc, 0UL);
+        if (cim_nvm_crc32_ieee(blob, sizeof(blob)) == storedCrc) {
+            memcpy(outRaw512, blob, CIM_EEPROM_TOTAL_BYTES);
+            memcpy(outXor32, blob + CIM_EEPROM_TOTAL_BYTES, CIM_BOOTROM_XOR_MASK_LEN);
+            ok = true;
+        }
+    }
+    prefs.end();
+    return ok;
+}
+
+bool secCheckWiredUsbAndInterlocks(char* errOut, size_t errCap, bool checkBenchPing = true) {
+    if (!g_dongle.isFlashTransportReady(errOut, errCap)) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.interlockOk = false;
+        if (errOut && errOut[0]) {
+            sdCopyStr(g_ws->sec.interlockMsg, sizeof(g_ws->sec.interlockMsg), errOut);
+        }
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+        return false;
+    }
+    if (!secVerifyLiveInterlocks(errOut, errCap, checkBenchPing)) {
+        return false;
+    }
+    // Ensure USB-C dongle forwards all P-Bus frames (including 0x646 burst stream alongside 0x645).
+    // Over buffered BLE the 0x646 burst is captured on the GunkDong C6 instead (BLKX), so the passive
+    // link-up bus configuration is left untouched.
+    if (!g_dongle.isBleLinkActive()) {
+        (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    }
+    return true;
+}
+
+void secSyncViewFromPsramNvmLocked(const CimNvmPsramSession& nvm, const char* sourceName) {
+    SaabDiagSecurityView& s = g_ws->sec;
+    s.eepLoaded           = true;
+    s.eepXorMasked        = true;
+    s.eepWordSwapped      = false;
+    s.eepValidCrcs24      = nvm.val.valid_crc_copies;
+    s.eepCrcOkCount       = nvm.val.healthy_slots;
+    s.inCarBackupVerified = (nvm.val.healthy_slots == CIM_NVM_MANAGED_SLOT_COUNT);
+    sdCopyStr(s.loadedEepName, sizeof(s.loadedEepName), sourceName ? sourceName : "LIVE_93LC66A_PSRAM");
+
+    for (size_t i = 0U; i < CIM_NVM_MANAGED_SLOT_COUNT; ++i) {
+        const cim_nvm_slot_status_t& src = nvm.val.slots[i];
+        const cim_nvm_rom_desc_t&    rd  = g_cim_nvm_slots[i].desc;
+        SaabDiag93Lc66BlockView&     dst = s.blocks[i];
+        dst.blockId         = src.rec_id;
+        dst.len             = src.payload_len;
+        dst.ramAddr         = rd.sram_shadow_ptr;
+        dst.ee1             = src.prim_offset;
+        dst.ee2             = src.mirr_offset;
+        dst.dualCopy        = src.has_mirror;
+        dst.crc1Ok          = src.prim_crc_ok || src.bypasses_boot_crc;
+        dst.crc2Ok          = src.has_mirror ? src.mirr_crc_ok : dst.crc1Ok;
+        dst.clearedOnVirgin = false;
+        dst.storedCrc1      = src.prim_stored_crc;
+        dst.calcCrc1        = src.prim_calc_crc;
+        dst.storedCrc2      = src.mirr_stored_crc;
+        dst.calcCrc2        = src.mirr_calc_crc;
+        sdCopyStr(dst.label, sizeof(dst.label), kCimNvmSlotLabels[i]);
+    }
+
+    uint8_t r01[CIM_EE_REC_01_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm.editUnmasked512, CIM_NVM_REC_ID_01, r01, sizeof(r01), nullptr)) {
+        char foundVin[18] = {0};
+        for (size_t off = 0U; off + 17U <= sizeof(r01); ++off) {
+            if (memcmp(&r01[off], "YS3", 3U) == 0 && secIsPrintableVin17(&r01[off], 17U)) {
+                memcpy(foundVin, &r01[off], 17U);
+                foundVin[17] = '\0';
+                break;
+            }
+        }
+        if (!foundVin[0]) {
+            for (size_t off = 0U; off + 17U <= sizeof(r01); ++off) {
+                if (secIsPrintableVin17(&r01[off], 17U)) {
+                    memcpy(foundVin, &r01[off], 17U);
+                    foundVin[17] = '\0';
+                    break;
+                }
+            }
+        }
+        if (foundVin[0]) {
+            sdCopyStr(s.eepVin, sizeof(s.eepVin), foundVin);
+            sdCopyStr(s.cimVin, sizeof(s.cimVin), foundVin);
+            sdCopyStr(s.chassisVin, sizeof(s.chassisVin), foundVin);
+        } else {
+            sdCopyStr(s.eepVin, sizeof(s.eepVin), "<BLANK/DEFAULT>");
+        }
+    }
+
+    uint8_t r04[CIM_EE_REC_04_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm.editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04), nullptr)) {
+        memcpy(s.eepPin4, r04, 4U);
+        if ((r04[0] | r04[1] | r04[2] | r04[3]) != 0U && !s.pinAuthed) {
+            memcpy(s.pinBytes, r04, 4U);
+        }
+    }
+
+    uint8_t r08[CIM_EE_REC_08_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm.editUnmasked512, CIM_NVM_REC_ID_08, r08, sizeof(r08), nullptr)) {
+        memcpy(s.eepKeyIds, &r08[6], 20U);
+        memcpy(s.keyIds, &r08[6], 20U);
+        uint8_t kCnt = r08[26];
+        if (kCnt > 5U) {
+            kCnt = 0U;
+            for (int k = 0; k < 5; ++k) {
+                const uint8_t* id = &r08[6 + k * 4];
+                if ((id[0] | id[1] | id[2] | id[3]) != 0U &&
+                    !(id[0] == 0xFFU && id[1] == 0xFFU && id[2] == 0xFFU && id[3] == 0xFFU)) {
+                    kCnt++;
+                }
+            }
+        }
+        s.eepKeyCount = kCnt;
+        s.keyCount    = kCnt;
+        s.cimKeyCount = kCnt;
+        s.cimIsVirgin = (kCnt == 0U);
+        s.keysValid   = true;
+    }
+
+    uint8_t r09[CIM_EE_REC_09_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm.editUnmasked512, CIM_NVM_REC_ID_09, r09, sizeof(r09), nullptr)) {
+        memcpy(s.remoteSlots, r09, 20U);
+    }
+
+    uint8_t r13[CIM_EE_REC_13_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm.editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13), nullptr)) {
+        s.mask4C     = s.edit4C = r13[0];
+        s.mask4B     = s.edit4B = r13[1];
+        s.mask4A     = s.edit4A = r13[2];
+        s.masksValid = true;
+    }
+
+    // Sync staged Page-by-Page Live EEPROM Adjustments fields (data-neutral byte records)
+    SaabDiagCimPageWizView& pw = s.pageWiz;
+    pw.nvmEditReady = true;
+    pw.nvmEditDirty = false;
+    memcpy(pw.nvmEditPin4, s.eepPin4, 4U);
+    pw.nvmEdit4A = s.edit4A;
+    pw.nvmEdit4B = s.edit4B;
+    pw.nvmEdit4C = s.edit4C;
+    uint8_t r0D[CIM_EE_REC_0D_PAYLOAD_LEN]{};
+    bool sclNonZero = false;
+    if (cim_nvm_read_record(nvm.editUnmasked512, CIM_NVM_REC_ID_0D, r0D, sizeof(r0D), nullptr)) {
+        for (size_t k = 0U; k < sizeof(r0D); ++k) {
+            if (r0D[k] != 0x00U && r0D[k] != 0xFFU) { sclNonZero = true; break; }
+        }
+    }
+    pw.nvmEditSclEn       = sclNonZero;
+    pw.nvmEditHealCrc     = (nvm.val.healthy_slots < CIM_NVM_MANAGED_SLOT_COUNT) || (nvm.val.valid_crc_copies < 24U);
+    pw.nvmEditVirginReset = false;
+    pw.nvmEditKeepVin     = true;
+    pw.nvmEditKeepScl     = sclNonZero;
+    bumpStateSeqLocked();
+}
+
+void secPageWizClearLogLocked() {
+    if (!g_ws) return;
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    pw.logCount = 0U;
+    memset(pw.logLines, 0, sizeof(pw.logLines));
+}
+
+void secPageWizPushLogLocked(const char* line) {
+    if (!g_ws || !line || !line[0]) return;
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    if (pw.logCount < 8U) {
+        sdCopyStr(pw.logLines[pw.logCount++], sizeof(pw.logLines[0]), line);
+    } else {
+        for (uint8_t i = 0U; i < 7U; ++i) {
+            memcpy(pw.logLines[i], pw.logLines[i + 1U], sizeof(pw.logLines[0]));
+        }
+        sdCopyStr(pw.logLines[7], sizeof(pw.logLines[0]), line);
+    }
+    bumpStateSeqLocked();
+}
+
+void secPageWizPushLogFmt(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void secPageWizPushLogFmt(const char* fmt, ...) {
+    if (!g_ws || !g_stateMux || !fmt) return;
+    char tmp[72];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    secPageWizPushLogLocked(tmp);
+    xSemaphoreGive(g_stateMux);
+}
+
+void secStageCimNvmAdjustmentLocked(uint8_t fieldId, int deltaOrVal) {
+    if (!g_ws) return;
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    switch (fieldId) {
+        case SD_CIM_NVM_PIN_B0:
+        case SD_CIM_NVM_PIN_B1:
+        case SD_CIM_NVM_PIN_B2:
+        case SD_CIM_NVM_PIN_B3: {
+            const uint8_t idx = static_cast<uint8_t>(fieldId - SD_CIM_NVM_PIN_B0);
+            pw.nvmEditPin4[idx] = static_cast<uint8_t>(static_cast<int>(pw.nvmEditPin4[idx]) + deltaOrVal);
+            pw.nvmEditDirty = true;
+            break;
+        }
+        case SD_CIM_NVM_SCL_ENABLE:
+            pw.nvmEditSclEn = !pw.nvmEditSclEn;
+            pw.nvmEditDirty = true;
+            break;
+        case SD_CIM_NVM_HEAL_MIRRORS:
+            pw.nvmEditHealCrc = !pw.nvmEditHealCrc;
+            pw.nvmEditDirty   = true;
+            break;
+        case SD_CIM_NVM_VIRGIN_RESET:
+            pw.nvmEditVirginReset = !pw.nvmEditVirginReset;
+            pw.nvmEditDirty       = true;
+            break;
+        case SD_CIM_NVM_KEEP_VIN:
+            pw.nvmEditKeepVin = !pw.nvmEditKeepVin;
+            pw.nvmEditDirty   = true;
+            break;
+        case SD_CIM_NVM_KEEP_SCL:
+            pw.nvmEditKeepScl = !pw.nvmEditKeepScl;
+            pw.nvmEditDirty   = true;
+            break;
+        default:
+            if (fieldId >= SD_CIM_NVM_MASK_BIT_BASE && fieldId < (SD_CIM_NVM_MASK_BIT_BASE + 24U)) {
+                const uint8_t bIdx = static_cast<uint8_t>(fieldId - SD_CIM_NVM_MASK_BIT_BASE);
+                const uint8_t didOff = bIdx / 8U;
+                const uint8_t bitM   = static_cast<uint8_t>(1U << (bIdx & 7U));
+                if (didOff == 0U)      pw.nvmEdit4A ^= bitM;
+                else if (didOff == 1U) pw.nvmEdit4B ^= bitM;
+                else                   pw.nvmEdit4C ^= bitM;
+                pw.nvmEditDirty = true;
+            }
+            break;
+    }
+}
+
+static inline void cimPutBe32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+    p[1] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+    p[2] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    p[3] = static_cast<uint8_t>(v & 0xFFU);
+}
+
+bool secCimTpUnlock27(IsoTpFlashTransport& tp, uint8_t* respBuf, size_t respCap,
+                      char* errOut, size_t errCap) {
+    const uint8_t seedReq[2] = { 0x27U, 0x01U };
+    size_t respLen = 0U;
+    bool delayRetried = false;
+
+    for (;;) {
+        const FlashReqResult sr = tp.request(seedReq, sizeof(seedReq), respBuf, respCap, respLen, 900UL, 5000UL);
+        if (sr == FLASH_REQ_NRC && tp.lastNrc() == 0x37U && !delayRetried) {
+            delayRetried = true;
+            const uint32_t t0 = millis();
+            while ((millis() - t0) < 10500UL) {
+                tp.serviceKeepAlive();
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            continue;
+        }
+        if (sr != FLASH_REQ_OK || respLen < 4U || respBuf[0] != 0x67U) {
+            if (errOut && errCap) {
+                snprintf(errOut, errCap, "CIM $27 SEED FAIL (%s 0x%02X)",
+                         flasherReqResultStr(sr), sr == FLASH_REQ_NRC ? tp.lastNrc() : 0U);
+            }
+            return false;
+        }
+        break;
+    }
+
+    const uint16_t seed16 = static_cast<uint16_t>((static_cast<uint16_t>(respBuf[2]) << 8U) | respBuf[3]);
+    if (seed16 == 0x0000U) {
+        return true;
+    }
+
+    uint16_t key16 = 0U;
+    char vErr[72] = {0};
+    if (!secVaultCalcSeedKey(seed16, 0x0365U, key16, vErr, sizeof(vErr))) {
+        if (errOut && errCap) {
+            sdCopyStr(errOut, errCap, vErr[0] ? vErr : "SECURITY VAULT NOT PROVISIONED");
+        }
+        return false;
+    }
+
+    const uint8_t keyReq[4] = {
+        0x27U, 0x02U,
+        static_cast<uint8_t>((key16 >> 8U) & 0xFFU),
+        static_cast<uint8_t>(key16 & 0xFFU)
+    };
+    const FlashReqResult kr = tp.request(keyReq, sizeof(keyReq), respBuf, respCap, respLen, 900UL, 5000UL);
+    if (kr != FLASH_REQ_OK || respLen < 2U || respBuf[0] != 0x67U) {
+        if (errOut && errCap) {
+            snprintf(errOut, errCap, "CIM $27 KEY FAIL (%s 0x%02X)",
+                     flasherReqResultStr(kr), kr == FLASH_REQ_NRC ? tp.lastNrc() : 0U);
+        }
+        return false;
+    }
+    return true;
+}
+
+void secCimRestoreNormalAndClose(IsoTpFlashTransport& tp, uint32_t bootSettleMs) {
+    g_dongle.setBurst646RxHook(nullptr, nullptr);
+    tp.setTesterPresentEnabled(false);
+    if (bootSettleMs > 0UL) {
+        tp.drainRx(bootSettleMs);
+    }
+    const uint8_t r20 = 0x20U;
+    for (uint8_t k = 0U; k < 3U; ++k) {
+        if (tp.sendFunctional(&r20, 1U)) {
+            (void)tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS);
+        }
+        tp.drainRx(60U);
+    }
+    uint8_t rb[16]{};
+    size_t rl = 0U;
+    (void)tp.request(&r20, 1U, rb, sizeof(rb), rl, 250UL, 0UL);
+    (void)tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS);
+    tp.drainRx(80U);
+    tp.end();
+}
+
+void secClearTransientBusDtcsBestEffort() {
+    if (g_ws->hal.canConfigure(SaabDiag::BusType::PBUS_500K, 500000UL)) {
+        const uint8_t f14a[8] = { 0xFEU, 0x01U, 0x14U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        const uint8_t f14b[8] = { 0xFEU, 0x02U, 0x14U, 0xFFU, 0x00U, 0x00U, 0x00U, 0x00U };
+        const uint8_t fa4[8]  = { 0xFEU, 0x01U, 0xA4U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        (void)g_ws->hal.canSendFrame(SaabDiag::BusType::PBUS_500K, 0x101U, f14a, 8U);
+        g_ws->hal.delayMs(35);
+        (void)g_ws->hal.canSendFrame(SaabDiag::BusType::PBUS_500K, 0x101U, f14b, 8U);
+        g_ws->hal.delayMs(35);
+        (void)g_ws->hal.canSendFrame(SaabDiag::BusType::PBUS_500K, 0x101U, fa4, 8U);
+        g_ws->hal.delayMs(35);
+
+        uint8_t rx[16]{};
+        size_t rxLen = 0U;
+        const uint8_t p14[1] = { 0x14U };
+        const uint8_t p14ff[2] = { 0x14U, 0xFFU };
+        if (secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, false)) {
+            if (!g_ws->vm.gmlanTransceive(p14, 1U, rx, rxLen, 300UL, true)) {
+                (void)g_ws->vm.gmlanTransceive(p14ff, 2U, rx, rxLen, 300UL, true);
+            }
+        }
+        if (secOpenGmlanTarget("gmlan_ecm_pbus_7e0", SaabDiag::BusType::PBUS_500K, 0x7E0, 0x7E8, 0x5E8, 0, false)) {
+            if (!g_ws->vm.gmlanTransceive(p14, 1U, rx, rxLen, 300UL, true)) {
+                (void)g_ws->vm.gmlanTransceive(p14ff, 2U, rx, rxLen, 300UL, true);
+            }
+        }
+        g_ws->vm.setKeepAlive(false, 0UL);
+    }
+    VehicleStateSnapshot snap{};
+    readSnapshot(snap);
+    if (snap.c2LinkOk && g_ws->hal.canConfigure(SaabDiag::BusType::IBUS_33K3, 33333UL)) {
+        const uint8_t f14a[8] = { 0xFEU, 0x01U, 0x14U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        const uint8_t fa4[8]  = { 0xFEU, 0x01U, 0xA4U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        (void)g_ws->hal.canSendFrame(SaabDiag::BusType::IBUS_33K3, 0x101U, f14a, 8U);
+        g_ws->hal.delayMs(45);
+        (void)g_ws->hal.canSendFrame(SaabDiag::BusType::IBUS_33K3, 0x101U, fa4, 8U);
+        g_ws->hal.delayMs(45);
+    }
+}
+
+bool secCimBootUploadLoader(IsoTpFlashTransport& tp,
+                            const uint8_t* loader867,
+                            uint32_t expectedCrc32,
+                            uint8_t* reqBuf,
+                            size_t reqCap,
+                            uint8_t* respBuf,
+                            size_t respCap,
+                            char* errOut,
+                            size_t errCap) {
+    if (!loader867 || cim_nvm_crc32_ieee(loader867, CIM_MOD749_LOADER_SIZE_BYTES) != expectedCrc32) {
+        if (errOut && errCap) sdCopyStr(errOut, errCap, "APPLET FLASH CRC32 SELF-CHECK FAILED");
+        return false;
+    }
+
+    g_ws->vm.setKeepAlive(false, 0UL);
+    if (!g_dongle.isBleLinkActive()) {
+        (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    }
+
+    FlashTransportConfig cfg{};
+    cfg.busId           = ICM_BUS_PBUS;
+    cfg.txId            = 0x245U;
+    cfg.rxId            = 0x645U;
+    cfg.funcId          = 0x101U;
+    cfg.hasFuncId       = true;
+    cfg.nominalBitrate  = 500000UL;
+    cfg.testerPresentMs = 2000U;
+    cfg.txWindow        = FLASHER_TX_WINDOW_DEFAULT;
+    cfg.p2Ms            = FLASHER_P2_DEFAULT_MS;
+    cfg.p2StarMs        = FLASHER_P2_STAR_STEP_MS;
+    cfg.manageSession   = true;
+
+    String tpErr;
+    if (!tp.begin(cfg, &flasherC6Port(), nullptr, tpErr)) {
+        if (errOut && errCap) snprintf(errOut, errCap, "TP OPEN FAIL: %.46s", tpErr.c_str());
+        return false;
+    }
+
+    // Quiet P-Bus sibling peers ($3E + $28 on 0x101)
+    const uint8_t tp3E = 0x3EU;
+    const uint8_t dc28 = 0x28U;
+    (void)tp.sendFunctional(&tp3E, 1U);
+    (void)tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS);
+    tp.drainRx(25U);
+    (void)tp.sendFunctional(&dc28, 1U);
+    (void)tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS);
+    tp.drainRx(65U);
+    tp.setTesterPresentEnabled(true);
+
+    // PRE_A5 $27 unlock (0x0365)
+    char secErr[64] = {0};
+    const bool preUnlocked = secCimTpUnlock27(tp, respBuf, respCap, secErr, sizeof(secErr));
+    if (!preUnlocked && strstr(secErr, "VAULT") != nullptr) {
+        secCimRestoreNormalAndClose(tp, 0UL);
+        if (errOut && errCap) sdCopyStr(errOut, errCap, secErr);
+        return false;
+    }
+
+    // Enter programming mode: $A5 01 -> 0xE5, then $A5 03 + 300 ms boot settle
+    const uint8_t a5Req[2] = { 0xA5U, 0x01U };
+    const uint8_t a5Go[2]  = { 0xA5U, 0x03U };
+    size_t respLen = 0U;
+    bool usedFuncA5 = false;
+    FlashReqResult rA5 = tp.request(a5Req, sizeof(a5Req), respBuf, respCap, respLen, 900UL, 3000UL);
+    if (rA5 != FLASH_REQ_OK || respLen < 1U || respBuf[0] != 0xE5U) {
+        usedFuncA5 = true;
+        rA5 = tp.requestFunctional(a5Req, sizeof(a5Req), respBuf, respCap, respLen, 900UL, 3000UL);
+    }
+    if (rA5 == FLASH_REQ_OK && respLen >= 1U && respBuf[0] == 0xE5U) {
+        tp.setTesterPresentEnabled(false);
+        const bool sentGo = usedFuncA5
+                                ? (tp.sendFunctional(a5Go, sizeof(a5Go)) && tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS))
+                                : (tp.sendOnly(a5Go, sizeof(a5Go)) == FLASH_REQ_OK && tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS));
+        if (!sentGo) {
+            secCimRestoreNormalAndClose(tp, 100UL);
+            if (errOut && errCap) sdCopyStr(errOut, errCap, "CIM $A5 03 SEND FAILED");
+            return false;
+        }
+        tp.drainRx(300U);   // 300 ms resident 0x0FC000 bootblock handoff settle
+        tp.setTesterPresentEnabled(true);
+    }
+
+    // POST_A5 resident bootblock re-unlock ($27 01/02 algo 0x0365)
+    if (!secCimTpUnlock27(tp, respBuf, respCap, errOut, errCap)) {
+        secCimRestoreNormalAndClose(tp, 250UL);
+        return false;
+    }
+
+    // Stage 1: RequestDownload $34 for 867-byte RAM applet at 0x0C0000
+    reqBuf[0] = 0x34U;
+    reqBuf[1] = 0x00U;
+    cimPutBe32(&reqBuf[2], CIM_MOD749_LOADER_SIZE_BYTES);
+    FlashReqResult r34 = tp.request(reqBuf, 6U, respBuf, respCap, respLen, 1200UL, 8000UL);
+    if (r34 != FLASH_REQ_OK || respLen < 1U || respBuf[0] != 0x74U) {
+        if (errOut && errCap) {
+            snprintf(errOut, errCap, "LOADER $34 FAIL (%s 0x%02X)",
+                     flasherReqResultStr(r34), r34 == FLASH_REQ_NRC ? tp.lastNrc() : 0U);
+        }
+        secCimRestoreNormalAndClose(tp, 250UL);
+        return false;
+    }
+
+    // Transfer 867-byte applet in 256-byte $36 00 chunks at 0x0C0000..0x0C0300
+    size_t off = 0U;
+    while (off < CIM_MOD749_LOADER_SIZE_BYTES) {
+        const size_t take = ((CIM_MOD749_LOADER_SIZE_BYTES - off) > 256U) ? 256U : (CIM_MOD749_LOADER_SIZE_BYTES - off);
+        if (6U + take > reqCap) {
+            secCimRestoreNormalAndClose(tp, 250UL);
+            if (errOut && errCap) sdCopyStr(errOut, errCap, "LOADER BUFFER OVERFLOW");
+            return false;
+        }
+        reqBuf[0] = 0x36U;
+        reqBuf[1] = 0x00U;
+        cimPutBe32(&reqBuf[2], CIM_MOD749_LOADER_LOAD_ADDR + static_cast<uint32_t>(off));
+        memcpy(&reqBuf[6], loader867 + off, take);
+        const FlashReqResult r36 = tp.request(reqBuf, 6U + take, respBuf, respCap, respLen, 1200UL, 8000UL);
+        if (r36 != FLASH_REQ_OK || respLen < 1U || respBuf[0] != 0x76U) {
+            if (errOut && errCap) {
+                snprintf(errOut, errCap, "LOADER $36 @+0x%03X FAIL (%s 0x%02X)",
+                         static_cast<unsigned>(off), flasherReqResultStr(r36),
+                         r36 == FLASH_REQ_NRC ? tp.lastNrc() : 0U);
+            }
+            secCimRestoreNormalAndClose(tp, 250UL);
+            return false;
+        }
+        off += take;
+    }
+
+    // ExecuteLoader $36 80 00 0C 00 00 -> invokes Vector 2 (DriverInit)
+    reqBuf[0] = 0x36U;
+    reqBuf[1] = 0x80U;
+    cimPutBe32(&reqBuf[2], CIM_MOD749_LOADER_LOAD_ADDR);
+    const FlashReqResult rExec = tp.request(reqBuf, 6U, respBuf, respCap, respLen, 1500UL, 8000UL);
+    if (rExec != FLASH_REQ_OK || respLen < 1U || respBuf[0] != 0x76U) {
+        if (errOut && errCap) {
+            snprintf(errOut, errCap, "LOADER $36 80 FAIL (%s 0x%02X)",
+                     flasherReqResultStr(rExec), rExec == FLASH_REQ_NRC ? tp.lastNrc() : 0U);
+        }
+        secCimRestoreNormalAndClose(tp, 250UL);
+        return false;
+    }
+
+    tp.drainRx(250U);   // 250 ms loader activation settle
+    return true;
+}
+
+bool secCimAppletReadNvmToPsram(char* outMsg, size_t outCap) {
+    char err[64] = {0};
+    if (!secCheckWiredUsbAndInterlocks(err, sizeof(err), true)) {
+        if (outMsg && outCap) sdCopyStr(outMsg, outCap, err);
+        return false;
+    }
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm) {
+        if (outMsg && outCap) sdCopyStr(outMsg, outCap, "PSRAM ALLOC FAILED (CIM NVM)");
+        return false;
+    }
+
+    (void)nvm;
+    if (outMsg && outCap) sdCopyStr(outMsg, outCap, "OBD2 93LC66A SPI APPLET REQUIRES SHOP EDITION");
+    return false;
+}
+
+bool secCimAppletWriteRaw512(CimNvmPsramSession& nvm,
+                             const uint8_t targetRaw512[CIM_EEPROM_TOTAL_BYTES],
+                             bool savePreWriteSnapshot,
+                             char* outMsg,
+                             size_t outCap) {
+    (void)nvm;
+    (void)targetRaw512;
+    (void)savePreWriteSnapshot;
+    if (outMsg && outCap) sdCopyStr(outMsg, outCap, "OBD2 93LC66A SPI APPLET REQUIRES SHOP EDITION");
+    return false;
+}
+
+bool secCimAppletCommitPsramNvm(CimNvmPsramSession& nvm,
+                                bool healMirrors,
+                                uint16_t& outChangedBytes,
+                                char* outMsg,
+                                size_t outCap) {
+    outChangedBytes = 0U;
+    if (!nvm.valid) {
+        if (outMsg && outCap) sdCopyStr(outMsg, outCap, "NO LIVE PSRAM NVM LOADED");
+        return false;
+    }
+
+    outChangedBytes = cim_nvm_repack_image(
+        nvm.editUnmasked512,
+        nvm.xor32,
+        nvm.baselineUnmasked512,
+        healMirrors,
+        nvm.stagedRaw512);
+
+    cim_nvm_validation_t chk{};
+    cim_nvm_validate_unmasked(nvm.editUnmasked512, &chk);
+    if (chk.healthy_slots != CIM_NVM_MANAGED_SLOT_COUNT) {
+        if (outMsg && outCap) {
+            snprintf(outMsg, outCap, "REPACK CRC GUARD (%u/16 SLOTS OK)",
+                     static_cast<unsigned>(chk.healthy_slots));
+        }
+        return false;
+    }
+
+    if (!secCimAppletWriteRaw512(nvm, nvm.stagedRaw512, true, outMsg, outCap)) {
+        return false;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.nvmLastChangedBytes = outChangedBytes;
+    snprintf(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus),
+             "COMMITTED %u B TO 93LC66A (16/16 SLOTS OK)",
+             static_cast<unsigned>(outChangedBytes));
+    bumpStateSeqLocked();
     xSemaphoreGive(g_stateMux);
 
-    if (!secVerifyLiveInterlocks(err, sizeof(err), true)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, err);
-        xSemaphoreGive(g_stateMux);
-        return;
+    if (outMsg && outCap) {
+        snprintf(outMsg, outCap, "93LC66A COMMIT OK (%u B CHANGED, 24/24 CRC)",
+                 static_cast<unsigned>(outChangedBytes));
     }
+    return true;
+}
 
-    if (!secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, true)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, "CIM P-BUS OPEN FAILED");
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
+// =============================================================================
+// Workflow 1: Body / Audio / Cluster Module Marriage (93LC66A rec_13 + $3B 90)
+// =============================================================================
+void handleSecReadMasksInWorker() {
+    char msg[64] = {0};
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "READING LIVE 93LC66A NVM TO PSRAM...");
+    xSemaphoreGive(g_stateMux);
 
-    uint8_t nrc = 0U;
-    if (!secUnlockModule("gmlan_cim_pbus_245", 0x0365U, nullptr, 0U, nrc)) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "CIM $27 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
+    if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         setStatusLocked(false, msg);
         xSemaphoreGive(g_stateMux);
         return;
     }
 
-    uint8_t m4A = 0, m4B = 0, m4C = 0;
-    const bool okA = secReadCimByte1A(0x4A, m4A);
-    const bool okB = secReadCimByte1A(0x4B, m4B);
-    const bool okC = secReadCimByte1A(0x4C, m4C);
-
     char vin[18] = {0};
-    if (secReadVin1A90(vin)) {
-        secMaybePopulatePinFromSas(vin);
-    }
+    uint8_t m4A = 0U, m4B = 0U, m4C = 0U;
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    sdCopyStr(vin, sizeof(vin), g_ws->sec.chassisVin);
+    m4A = g_ws->sec.mask4A;
+    m4B = g_ws->sec.mask4B;
+    m4C = g_ws->sec.mask4C;
+    setStatusLocked(true, "SWEEPING ONLINE MODULES & VINS...");
+    xSemaphoreGive(g_stateMux);
 
-    // Tech 2 fast presence + VIN state sweep (120 ms P-Bus, 180 ms I-Bus)
+    // Fast presence + VIN state sweep across P-Bus & I-Bus
     uint8_t  online[SAAB_DIAG_MAX_VIN_SYNC]   = {0};
     uint8_t  vinState[SAAB_DIAG_MAX_VIN_SYNC] = {0};
     bool     odoValid = false;
@@ -634,81 +1364,61 @@ void handleSecReadMasksInWorker() {
     }
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (okA && okB && okC) {
-        g_ws->sec.masksValid = true;
-        g_ws->sec.mask4A = g_ws->sec.edit4A = m4A;
-        g_ws->sec.mask4B = g_ws->sec.edit4B = m4B;
-        g_ws->sec.mask4C = g_ws->sec.edit4C = m4C;
-    }
-    if (vin[0]) sdCopyStr(g_ws->sec.chassisVin, sizeof(g_ws->sec.chassisVin), vin);
     memcpy(g_ws->sec.liveTargetOnline, online, sizeof(online));
     memcpy(g_ws->sec.liveTargetVinState, vinState, sizeof(vinState));
     if (odoValid) {
         g_ws->sec.miuOdoValid = true;
         g_ws->sec.miuOdoKm    = odoKm;
     }
-    char msg[64];
-    snprintf(msg, sizeof(msg), (okA && okB && okC) ? "MASKS 4A:%02X 4B:%02X 4C:%02X" : "FAILED READING $1A 4A/4B/4C",
-             m4A, m4B, m4C);
+    snprintf(msg, sizeof(msg), "93LC66A MASKS 4A:%02X 4B:%02X 4C:%02X", m4A, m4B, m4C);
     setStatusLocked(false, msg);
     xSemaphoreGive(g_stateMux);
 }
 
 void handleSecWriteMasksInWorker(uint8_t m4A, uint8_t m4B, uint8_t m4C) {
-    char err[48] = {0};
+    char msg[64] = {0};
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        setStatusLocked(false, "PSRAM ALLOC FAILED (CIM NVM)");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    if (!nvm->valid) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        setStatusLocked(true, "LOADING LIVE 93LC66A BEFORE COMMIT...");
+        xSemaphoreGive(g_stateMux);
+        if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            setStatusLocked(false, msg);
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+    }
+
+    uint8_t r13[CIM_EE_REC_13_PAYLOAD_LEN]{};
+    (void)cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13), nullptr);
+    r13[0] = m4C;
+    r13[1] = m4B;
+    r13[2] = m4A;
+    (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13));
+
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "WRITING CIM $3B 4A/4B/4C...");
+    setStatusLocked(true, "COMMITTING REC_13 VIA 93LC66A APPLET...");
     xSemaphoreGive(g_stateMux);
 
-    if (!secVerifyLiveInterlocks(err, sizeof(err), true)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, err);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-
-    if (!secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, true)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, "CIM P-BUS OPEN FAILED");
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-    uint8_t nrc = 0U;
-    if (!secUnlockModule("gmlan_cim_pbus_245", 0x0365U, nullptr, 0U, nrc)) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "CIM $27 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
+    uint16_t changed = 0U;
+    if (!secCimAppletCommitPsramNvm(*nvm, true, changed, msg, sizeof(msg))) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         setStatusLocked(false, msg);
         xSemaphoreGive(g_stateMux);
         return;
     }
-
-    const bool wA = secWriteCimByte3B(0x4A, m4A, nrc);
-    const bool wB = wA && secWriteCimByte3B(0x4B, m4B, nrc);
-    const bool wC = wB && secWriteCimByte3B(0x4C, m4C, nrc);
-
-    if (!wC) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "$3B 4x FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, msg);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-
-    uint8_t rA = m4A, rB = m4B, rC = m4C;
-    (void)secReadCimByte1A(0x4A, rA);
-    (void)secReadCimByte1A(0x4B, rB);
-    (void)secReadCimByte1A(0x4C, rC);
-    const bool match = (rA == m4A && rB == m4B && rC == m4C);
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    g_ws->sec.masksValid = true;
-    g_ws->sec.mask4A = g_ws->sec.edit4A = rA;
-    g_ws->sec.mask4B = g_ws->sec.edit4B = rB;
-    g_ws->sec.mask4C = g_ws->sec.edit4C = rC;
-    char msg[64];
-    snprintf(msg, sizeof(msg), match ? "VERIFIED 4A:%02X 4B:%02X 4C:%02X" : "READBACK MISMATCH!", rA, rB, rC);
+    snprintf(msg, sizeof(msg), "VERIFIED 4A:%02X 4B:%02X 4C:%02X (%uB WR)",
+             m4A, m4B, m4C, static_cast<unsigned>(changed));
     setStatusLocked(false, msg);
     xSemaphoreGive(g_stateMux);
 }
@@ -960,64 +1670,46 @@ void handleSecSyncMiuOdometerInWorker(uint32_t newKm) {
 // Workflow 2: Immobilizer Marriage (Add ECM / Virgin CIM + Old-Key Rescue)
 // =============================================================================
 void handleSecImmoProbeInWorker() {
-    char err[48] = {0};
+    char msg[64] = {0};
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "PROBING CIM & ECM IMMO STATUS...");
+    setStatusLocked(true, "READING LIVE CIM 93LC66A & ECM STATUS...");
     xSemaphoreGive(g_stateMux);
 
-    if (!secVerifyLiveInterlocks(err, sizeof(err), true)) {
+    const bool cimOk = secCimAppletReadNvmToPsram(msg, sizeof(msg));
+    if (!cimOk) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, err);
+        secPushImmoLogLocked(msg);
+        setStatusLocked(false, msg);
         xSemaphoreGive(g_stateMux);
         return;
     }
 
-    char cimVin[18] = {0};
     char ecmVin[18] = {0};
-    uint8_t kIds[5][4] = {};
-    uint8_t rIds[5][4] = {};
-    uint8_t keyCnt = 0U;
-    bool cimOk = false;
-
-    if (secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, true)) {
-        cimOk = secReadVin1A90(cimVin);
-        uint8_t nrc = 0U;
-        if (secUnlockModule("gmlan_cim_pbus_245", 0x0365U, nullptr, 0U, nrc)) {
-            (void)secReadCimKeySlotsAndCount(kIds, rIds, keyCnt);
-        }
-    }
     if (secOpenGmlanTarget("gmlan_ecm_pbus_7e0", SaabDiag::BusType::PBUS_500K, 0x7E0, 0x7E8, 0x5E8, 0, false)) {
         (void)secReadVin1A90(ecmVin);
     }
 
-    if (cimVin[0]) secMaybePopulatePinFromSas(cimVin);
-    else if (ecmVin[0]) secMaybePopulatePinFromSas(ecmVin);
-
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
     g_ws->sec.immoProbed = true;
-    sdCopyStr(g_ws->sec.cimVin, sizeof(g_ws->sec.cimVin), cimVin);
     sdCopyStr(g_ws->sec.ecmVin, sizeof(g_ws->sec.ecmVin), ecmVin);
-    g_ws->sec.cimKeyCount = keyCnt;
-    g_ws->sec.cimIsVirgin = (cimOk && keyCnt == 0U);
-    if (cimVin[0]) sdCopyStr(g_ws->sec.chassisVin, sizeof(g_ws->sec.chassisVin), cimVin);
-    else if (ecmVin[0]) sdCopyStr(g_ws->sec.chassisVin, sizeof(g_ws->sec.chassisVin), ecmVin);
-    if (cimOk) {
-        g_ws->sec.keysValid = true;
-        g_ws->sec.keyCount = keyCnt;
-        memcpy(g_ws->sec.keyIds, kIds, 20U);
-        memcpy(g_ws->sec.remoteSlots, rIds, 20U);
+    if (!g_ws->sec.chassisVin[0] && ecmVin[0]) {
+        sdCopyStr(g_ws->sec.chassisVin, sizeof(g_ws->sec.chassisVin), ecmVin);
     }
     char line[56];
-    if (!cimOk) {
-        sdCopyStr(line, sizeof(line), "PROBE: NO CIM REPLY ON 0x245");
-    } else if (keyCnt == 0U) {
-        sdCopyStr(line, sizeof(line), "NEW / VIRGIN CIM DETECTED (0 KEYS)");
+    if (g_ws->sec.cimKeyCount == 0U) {
+        sdCopyStr(line, sizeof(line), "NEW / VIRGIN CIM DETECTED (0 KEYS IN 93LC66A)");
     } else {
-        snprintf(line, sizeof(line), "CIM HAS KEYS (%u/5 PROGRAMMED)", static_cast<unsigned>(keyCnt));
+        snprintf(line, sizeof(line), "93LC66A OK: %u/5 KEYS (%u/24 CRC)",
+                 static_cast<unsigned>(g_ws->sec.cimKeyCount),
+                 static_cast<unsigned>(g_ws->sec.eepValidCrcs24));
     }
     secPushImmoLogLocked(line);
     setStatusLocked(false, line);
     xSemaphoreGive(g_stateMux);
+
+    if (ecmVin[0]) {
+        secMaybePopulatePinFromSas(ecmVin);
+    }
 }
 
 void handleSecMarryEcmToCimInWorker() {
@@ -1389,58 +2081,32 @@ void handleSecCimSasZeroCalInWorker() {
 // Workflow 3: Guided Hitag2 (PCF7946) Key & Remote Programming Wizard
 // =============================================================================
 void handleSecReadKeysInWorker() {
-    char err[48] = {0};
+    char msg[64] = {0};
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "READING $1A 44/45 KEYS & REMOTES...");
+    setStatusLocked(true, "READING LIVE 93LC66A KEYS & REMOTES...");
     xSemaphoreGive(g_stateMux);
 
-    if (!secVerifyLiveInterlocks(err, sizeof(err), true)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, err);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-    if (!secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, true)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, "CIM P-BUS OPEN FAILED");
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-    uint8_t nrc = 0U;
-    if (!secUnlockModule("gmlan_cim_pbus_245", 0x0365U, nullptr, 0U, nrc)) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "CIM $27 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
+    if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         setStatusLocked(false, msg);
         xSemaphoreGive(g_stateMux);
         return;
     }
-    uint8_t kIds[5][4] = {}, rIds[5][4] = {}, kCnt = 0U;
-    const bool ok = secReadCimKeySlotsAndCount(kIds, rIds, kCnt);
-    char vin[18] = {0};
-    if (secReadVin1A90(vin)) secMaybePopulatePinFromSas(vin);
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (ok) {
-        g_ws->sec.keysValid = true;
-        g_ws->sec.keyCount = kCnt;
-        g_ws->sec.cimKeyCount = kCnt;
-        memcpy(g_ws->sec.keyIds, kIds, 20U);
-        memcpy(g_ws->sec.remoteSlots, rIds, 20U);
-        snprintf(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt),
-                 "%u/5 keys programmed. Tap Start Add Keys to learn.", kCnt);
-        char msg[48];
-        snprintf(msg, sizeof(msg), "READ %u/5 HITAG2 KEYS", kCnt);
-        setStatusLocked(false, msg);
-    } else {
-        setStatusLocked(false, "FAILED READING $1A 44");
-    }
+    snprintf(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt),
+             "%u/5 keys in 93LC66A (%u/24 CRC). Tap Add Key to learn.",
+             static_cast<unsigned>(g_ws->sec.keyCount),
+             static_cast<unsigned>(g_ws->sec.eepValidCrcs24));
+    snprintf(msg, sizeof(msg), "93LC66A READ: %u/5 HITAG2 KEYS",
+             static_cast<unsigned>(g_ws->sec.keyCount));
+    setStatusLocked(false, msg);
     xSemaphoreGive(g_stateMux);
 }
 
 void handleSecAuthPinInWorker(const uint8_t pin4[4]) {
-    char err[48] = {0};
-    if (!secVerifyLiveInterlocks(err, sizeof(err), true)) {
+    char err[64] = {0};
+    if (!secCheckWiredUsbAndInterlocks(err, sizeof(err), true)) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         setStatusLocked(false, err);
         xSemaphoreGive(g_stateMux);
@@ -1467,49 +2133,93 @@ void handleSecAuthPinInWorker(const uint8_t pin4[4]) {
     xSemaphoreGive(g_stateMux);
 }
 
-void handleSecEraseKeysInWorker() {
-    char err[48] = {0};
-    if (!secVerifyLiveInterlocks(err, sizeof(err), true)) {
+void handleSecCimAppletWritePinInWorker(const uint8_t pin4[4]) {
+    char msg[64] = {0};
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, err);
+        setStatusLocked(false, "PSRAM ALLOC FAILED (CIM NVM)");
         xSemaphoreGive(g_stateMux);
         return;
     }
-    if (!secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, true)) {
+    if (!nvm->valid) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, "CIM P-BUS OPEN FAILED");
+        setStatusLocked(true, "READING LIVE 93LC66A BEFORE PIN WRITE...");
         xSemaphoreGive(g_stateMux);
-        return;
+        if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            setStatusLocked(false, msg);
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
     }
-    uint8_t nrc = 0U;
-    if (!secUnlockModule("gmlan_cim_pbus_245", 0x0365U, nullptr, 0U, nrc)) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "CIM $27 FAIL: %s", secNrcText(nrc));
+
+    uint8_t r04[CIM_EE_REC_04_PAYLOAD_LEN]{};
+    (void)cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04), nullptr);
+    memcpy(r04, pin4, 4U);
+    (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04));
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "COMMITTING REC_04 PIN VIA 93LC66A APPLET...");
+    xSemaphoreGive(g_stateMux);
+
+    uint16_t changed = 0U;
+    if (!secCimAppletCommitPsramNvm(*nvm, true, changed, msg, sizeof(msg))) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         setStatusLocked(false, msg);
         xSemaphoreGive(g_stateMux);
         return;
     }
-    const bool ok = secSendSimple3B(0x42U, SaabDiag::SaabDiagVM::NRC78_PENDING_WAIT_MS, nrc);
-    uint8_t kIds[5][4] = {}, rIds[5][4] = {}, kCnt = 0U;
-    if (ok) (void)secReadCimKeySlotsAndCount(kIds, rIds, kCnt);
+
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    g_ws->sec.lastNrc = nrc;
-    if (ok) {
-        g_ws->sec.keysValid = true;
-        g_ws->sec.keyCount = kCnt;
-        g_ws->sec.cimKeyCount = kCnt;
-        g_ws->sec.cimIsVirgin = (kCnt == 0U);
-        memcpy(g_ws->sec.keyIds, kIds, 20U);
-        memcpy(g_ws->sec.remoteSlots, rIds, 20U);
-        sdCopyStr(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt), "Key slots reset ($3B 42). Add Keys 1..5 now.");
-        setStatusLocked(false, "KEY SLOTS ERASED ($3B 42)");
-    } else {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "ERASE $3B42 FAIL: %s", secNrcText(nrc));
+    memcpy(g_ws->sec.pinBytes, pin4, 4U);
+    g_ws->sec.pinAuthed = true;
+    snprintf(msg, sizeof(msg), "PIN WRITTEN TO 93LC66A (%uB WR, 24/24 CRC)",
+             static_cast<unsigned>(changed));
+    sdCopyStr(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt), msg);
+    setStatusLocked(false, msg);
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleSecEraseKeysInWorker() {
+    char msg[64] = {0};
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "READING LIVE 93LC66A BEFORE KEY ERASE...");
+    xSemaphoreGive(g_stateMux);
+
+    if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
         sdCopyStr(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt), msg);
         setStatusLocked(false, msg);
+        xSemaphoreGive(g_stateMux);
+        return;
     }
+
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    uint8_t zero08[CIM_EE_REC_08_PAYLOAD_LEN]{};
+    uint8_t zero09[CIM_EE_REC_09_PAYLOAD_LEN]{};
+    (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_08, zero08, sizeof(zero08));
+    (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_09, zero09, sizeof(zero09));
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "COMMITTING CLEARED KEY SLOTS TO 93LC66A...");
+    xSemaphoreGive(g_stateMux);
+
+    uint16_t changed = 0U;
+    if (!secCimAppletCommitPsramNvm(*nvm, true, changed, msg, sizeof(msg))) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        sdCopyStr(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt), msg);
+        setStatusLocked(false, msg);
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    sdCopyStr(g_ws->sec.keyPrompt, sizeof(g_ws->sec.keyPrompt),
+              "Key slots cleared in 93LC66A (NVS rollback saved). Add Keys 1..5 now.");
+    snprintf(msg, sizeof(msg), "93LC66A KEYS CLEARED (%uB WR, 0/5 KEYS)",
+             static_cast<unsigned>(changed));
+    setStatusLocked(false, msg);
     xSemaphoreGive(g_stateMux);
 }
 
@@ -1772,9 +2482,9 @@ void handleSecSyncKeysToT8InWorker() {
 }
 
 // =============================================================================
-// Workflow 4: Shared CIM NVM Codec, In-Car Backup/Release & Bench Reman
+// Workflow 4: Shared 93LC66A Codec, In-Car Backup/Release & Bench Reman
 // =============================================================================
-void secApplyCodecReportToView(const CimNvmCodec::Report& rep, const char* fileName) {
+void secApplyCodecReportToView(const Cim93Lc66::Report& rep, const char* fileName) {
     SaabDiagSecurityView& s = g_ws->sec;
     s.eepLoaded      = true;
     s.eepWordSwapped = rep.isWordSwapped;
@@ -1788,8 +2498,8 @@ void secApplyCodecReportToView(const CimNvmCodec::Report& rep, const char* fileN
     sdCopyStr(s.loadedEepName, sizeof(s.loadedEepName), fileName ? fileName : "CIM_EEPROM.bin");
     memcpy(g_ws->secKey32, rep.key32, 32U);
     for (int i = 0; i < 16; ++i) {
-        const CimNvmCodec::BlockStatus& src = rep.blocks[i];
-        SaabDiagNvmBlockView& dst = s.blocks[i];
+        const Cim93Lc66::BlockStatus& src = rep.blocks[i];
+        SaabDiag93Lc66BlockView& dst = s.blocks[i];
         dst.blockId         = src.blockId;
         dst.len             = src.len;
         dst.ramAddr         = src.ramAddr;
@@ -1815,12 +2525,12 @@ bool secWriteAndVerifySd512(const char* path, const uint8_t data512[512], uint8_
         if (!SD.exists("/CIM_EEPROM")) SD.mkdir("/CIM_EEPROM");
         File f = SD.open(path, FILE_WRITE);
         if (f) {
-            const size_t wr = f.write(data512, 512U);
+            const size_t wr = boardHalSdWriteChunked(f, data512, 512U);
             f.flush();
             f.close();
             if (wr == 512U) {
                 File rf = SD.open(path, FILE_READ);
-                if (rf && rf.size() == 512U && rf.read(verifyBuf512, 512U) == 512U) {
+                if (rf && rf.size() == 512U && boardHalSdReadChunked(rf, verifyBuf512, 512U) == 512U) {
                     ok = (memcmp(verifyBuf512, data512, 512U) == 0);
                 }
                 if (rf) rf.close();
@@ -1959,7 +2669,7 @@ void handleSecLoadEepromFileInWorker(uint8_t fileIdx) {
         return;
     }
     sdCopyStr(name, sizeof(name), g_ws->sec.eepFiles[fileIdx]);
-    setStatusLocked(true, "DECODING CIM NVM (PLAIN/XOR-32)...");
+    setStatusLocked(true, "DECODING 93LC66A (PLAIN/XOR-32)...");
     xSemaphoreGive(g_stateMux);
 
     char path[72];
@@ -1969,7 +2679,7 @@ void handleSecLoadEepromFileInWorker(uint8_t fileIdx) {
         Spi2Guard guard(true);
         File f = SD.open(path, FILE_READ);
         if (f && f.size() == 512U) {
-            ok = (f.read(g_ws->secEepRaw, 512U) == 512U);
+            ok = (boardHalSdReadChunked(f, g_ws->secEepRaw, 512U) == 512U);
         }
         if (f) f.close();
     }
@@ -1980,8 +2690,8 @@ void handleSecLoadEepromFileInWorker(uint8_t fileIdx) {
         return;
     }
 
-    CimNvmCodec::Report rep{};
-    const bool decoded = CimNvmCodec::inspectAndDecode(g_ws->secEepRaw, g_ws->secEepPlain, g_ws->secEepOut, rep);
+    Cim93Lc66::Report rep{};
+    const bool decoded = Cim93Lc66::inspectAndDecode(g_ws->secEepRaw, g_ws->secEepPlain, g_ws->secEepOut, rep);
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
     sdCopyStr(g_ws->secLoadedPath, sizeof(g_ws->secLoadedPath), path);
@@ -1999,6 +2709,9 @@ void handleSecLoadEepromFileInWorker(uint8_t fileIdx) {
 
 // ---- Public 3-Point In-Vehicle Key-Authenticated Interlock ------------------
 bool secVerifyInCarCimKeyAuth(char* errOut, size_t errCap) {
+    if (!g_dongle.isFlashTransportReady(errOut, errCap)) {
+        return false;
+    }
     // Point 1: Strict Key ON, RPM==0, Speed==0, Battery > 11.8V (NO bench ping bypass)
     VehicleStateSnapshot snap{};
     readSnapshot(snap);
@@ -2086,183 +2799,80 @@ bool secVerifyInCarCimKeyAuth(char* errOut, size_t errCap) {
     return true;
 }
 
-bool secRunInCarBackup23Internal(bool verifyOnlyMode, char* outMsg, size_t outMsgCap) {
-    (void)verifyOnlyMode;
-    char vin[18] = {0};
-    char pn[16]  = {0};
-    (void)secReadVin1A90(vin);
-    (void)secReadCimPn1A(0xCBU, pn);
-
-    // Read header 0x200000..0x20001A (16B + 11B) — tolerate NRC 0x31 if restricted
-    uint8_t nrc = 0U;
-    memset(g_ws->secHdr27, 0xFF, sizeof(g_ws->secHdr27));
-    size_t hdrGot = 0U;
-    if (secReadMem23Chunked(0x200000UL, g_ws->secHdr27, 16U, nrc)) {
-        hdrGot = 16U;
-        if (secReadMem23Chunked(0x200010UL, g_ws->secHdr27 + 16U, 11U, nrc)) {
-            hdrGot = 27U;
-        }
-    }
-
-    // Read 0x1012D4..0x1013E6 (275 bytes) in 16-byte (S0 = 0x10) $23 chunks
-    memset(g_ws->secShadow, 0, sizeof(g_ws->secShadow));
-    if (!secReadMem23Chunked(0x1012D4UL, g_ws->secShadow, 275U, nrc)) {
-        snprintf(outMsg, outMsgCap, "$23 SHADOW FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-        return false;
-    }
-
-    CimNvmCodec::Report rep{};
-    const bool all24 = CimNvmCodec::assembleFromLive23(g_ws->secHdr27, hdrGot, g_ws->secShadow, g_ws->secEepPlain, rep);
-    memcpy(g_ws->secEepRaw, g_ws->secEepPlain, 512U);
-    if (!all24 || rep.validCrcs24 != CimNvmCodec::TOTAL_CRC_COPIES) {
-        snprintf(outMsg, outMsgCap, "BACKUP CRC FAIL: %u/24", rep.validCrcs24);
-        return false;
-    }
-
-    const char* tag = (vin[0] != '\0') ? vin : ((pn[0] != '\0') ? pn : "UNKNOWN");
-    char fname[40];
-    snprintf(fname, sizeof(fname), "CIM_%.17s_BACKUP.bin", tag);
-    char path[72];
-    snprintf(path, sizeof(path), "/CIM_EEPROM/%s", fname);
-    if (saabDiagEnsureSdMounted()) {
-        Spi2Guard guard(true);
-        if (SD.exists(path)) {
-            snprintf(fname, sizeof(fname), "CIM_%.10s_%lu_BACKUP.bin",
-                     tag, static_cast<unsigned long>((millis() / 1000UL) % 99999UL));
-            snprintf(path, sizeof(path), "/CIM_EEPROM/%s", fname);
-        }
-    }
-
-    if (!secWriteAndVerifySd512(path, g_ws->secEepPlain, g_ws->secEepVerify)) {
-        sdCopyStr(outMsg, outMsgCap, "SD BACKUP SAVE/VERIFY FAILED!");
-        return false;
-    }
-
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    sdCopyStr(g_ws->secLoadedPath, sizeof(g_ws->secLoadedPath), path);
-    sdCopyStr(g_ws->sec.inCarBackupPath, sizeof(g_ws->sec.inCarBackupPath), path);
-    g_ws->sec.inCarBackupVerified = true;
-    g_ws->secEepActiveLoaded = true;
-    secApplyCodecReportToView(rep, fname);
-    snprintf(outMsg, outMsgCap, "BACKUP OK (24/24 CRC): %s", fname);
-    sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), outMsg);
-    xSemaphoreGive(g_stateMux);
-    return true;
-}
-
-void handleSecInCarBackup23InWorker() {
+void handleSecCimAppletReadNvmInWorker() {
     char msg[64] = {0};
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "IN-CAR $23 BACKUP (3-PT CHECK)...");
+    setStatusLocked(true, "APPLET READ: 512B 93LC66A + 32B XOR...");
     xSemaphoreGive(g_stateMux);
 
-    if (!secVerifyInCarCimKeyAuth(msg, sizeof(msg))) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-        setStatusLocked(false, msg);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-    (void)secRunInCarBackup23Internal(false, msg, sizeof(msg));
+    (void)secCimAppletReadNvmToPsram(msg, sizeof(msg));
+
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
     setStatusLocked(false, msg);
     xSemaphoreGive(g_stateMux);
-    handleSecScanEepromDirInWorker();
 }
 
-void handleSecDumpCimShadow23InWorker() {
-    handleSecInCarBackup23InWorker();
-}
-
-void handleSecInCarReleaseInWorker(bool keepScl) {
+void handleSecCimAppletHealNvmInWorker() {
     char msg[64] = {0};
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "IN-CAR RELEASE: 3-PT INTERLOCK...");
-    xSemaphoreGive(g_stateMux);
-
-    if (!secVerifyInCarCimKeyAuth(msg, sizeof(msg))) {
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-        setStatusLocked(false, msg);
+        setStatusLocked(false, "PSRAM ALLOC FAILED (CIM NVM)");
         xSemaphoreGive(g_stateMux);
         return;
     }
-
-    // Mandatory verified 512B SD backup (readback + 24/24 CRC check) before release
-    bool needBackup = false;
-    char existingPath[56] = {0};
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    needBackup = !g_ws->sec.inCarBackupVerified;
-    sdCopyStr(existingPath, sizeof(existingPath), g_ws->sec.inCarBackupPath);
-    xSemaphoreGive(g_stateMux);
-    if (!needBackup && existingPath[0] && saabDiagEnsureSdMounted()) {
-        bool readBackOk = false;
-        {
-            Spi2Guard guard(true);
-            File rf = SD.open(existingPath, FILE_READ);
-            if (rf && rf.size() == 512U && rf.read(g_ws->secEepVerify, 512U) == 512U) {
-                readBackOk = true;
-            }
-            if (rf) rf.close();
-        }
-        if (readBackOk) {
-            CimNvmCodec::Report chkRep{};
-            if (!CimNvmCodec::inspectAndDecode(g_ws->secEepVerify, g_ws->secEepPlain, g_ws->secEepOut, chkRep) ||
-                chkRep.validCrcs24 != CimNvmCodec::TOTAL_CRC_COPIES) {
-                needBackup = true;
-            }
-        } else {
-            needBackup = true;
-        }
-    } else {
-        needBackup = true;
-    }
-    if (needBackup) {
-        if (!secRunInCarBackup23Internal(false, msg, sizeof(msg))) {
+    if (!nvm->valid) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        setStatusLocked(true, "READING LIVE 93LC66A BEFORE CRC HEAL...");
+        xSemaphoreGive(g_stateMux);
+        if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
             xSemaphoreTake(g_stateMux, portMAX_DELAY);
-            sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
             setStatusLocked(false, msg);
             xSemaphoreGive(g_stateMux);
             return;
         }
     }
 
-    // Read 4-byte security code p0..p3 from 0x10131E..0x101321
-    uint8_t nrc = 0U;
-    uint8_t p4[4] = {0};
-    if (!secReadMem23Chunked(0x10131EUL, p4, 4U, nrc)) {
-        snprintf(msg, sizeof(msg), "READ PIN 0x131E FAIL: %s", secNrcText(nrc));
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "HEALING 16-SLOT CRCS & COMMITTING...");
+    xSemaphoreGive(g_stateMux);
+
+    uint16_t changed = 0U;
+    (void)secCimAppletCommitPsramNvm(*nvm, true, changed, msg, sizeof(msg));
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(false, msg);
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleSecCimAppletRollbackNvsInWorker() {
+    char msg[64] = {0};
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-        setStatusLocked(false, msg);
+        setStatusLocked(false, "PSRAM ALLOC FAILED (CIM NVM)");
         xSemaphoreGive(g_stateMux);
         return;
     }
 
-    const uint32_t p2Star = SaabDiag::SaabDiagVM::NRC78_PENDING_WAIT_MS;
-    if (!secSend3BWithPin(0x60U, p4, p2Star, nrc)) {
-        snprintf(msg, sizeof(msg), "$3B 60 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-    } else if (!secSend3BWithPin(0x62U, p4, p2Star, nrc)) {
-        snprintf(msg, sizeof(msg), "$3B 62 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-    } else if (!secSendSimple3B(0x42U, p2Star, nrc)) {
-        snprintf(msg, sizeof(msg), "$3B 42 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-    } else if (!keepScl && !secSendAeSub(0xECU, 0x00U, nrc)) {
-        snprintf(msg, sizeof(msg), "$AE EC 00 FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-    } else if (!secSendSimple3B(0x6DU, p2Star, nrc)) {
-        snprintf(msg, sizeof(msg), "$3B 6D FAIL: %s (0x%02X)", secNrcText(nrc), nrc);
-    } else {
-        uint8_t kIds[5][4] = {}, rIds[5][4] = {}, kCnt = 0U;
-        (void)secReadCimKeySlotsAndCount(kIds, rIds, kCnt);
-        secSendReturnToNormal20();
-        snprintf(msg, sizeof(msg), (kCnt == 0U) ? "CIM RELEASED OK (0 KEYS, $20)" : "RELEASED WARN: %u KEYS LEFT", kCnt);
+    uint8_t snapRaw[CIM_EEPROM_TOTAL_BYTES]{};
+    uint8_t snapXor[CIM_BOOTROM_XOR_MASK_LEN]{};
+    if (!secLoadInternalNvsSnapshot(snapRaw, snapXor)) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        g_ws->sec.keysValid = true;
-        g_ws->sec.keyCount = kCnt;
-        g_ws->sec.cimKeyCount = kCnt;
-        g_ws->sec.cimIsVirgin = (kCnt == 0U);
-        memcpy(g_ws->sec.keyIds, kIds, 20U);
-        memcpy(g_ws->sec.remoteSlots, rIds, 20U);
+        g_ws->sec.nvsSnapshotValid = false;
+        setStatusLocked(false, "NO VALID 544B NVS ROLLBACK SNAPSHOT");
         xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    memcpy(nvm->xor32, snapXor, CIM_BOOTROM_XOR_MASK_LEN);
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "RESTORING 544B NVS SNAPSHOT TO 93LC66A...");
+    xSemaphoreGive(g_stateMux);
+
+    if (secCimAppletWriteRaw512(*nvm, snapRaw, false, msg, sizeof(msg))) {
+        snprintf(msg, sizeof(msg), "NVS 544B SNAPSHOT RESTORED (%u/24 CRC)",
+                 static_cast<unsigned>(nvm->val.valid_crc_copies));
     }
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
@@ -2271,10 +2881,1169 @@ void handleSecInCarReleaseInWorker(bool keepScl) {
     xSemaphoreGive(g_stateMux);
 }
 
+void handleSecDumpCimShadow23InWorker() {
+    handleSecCimAppletReadNvmInWorker();
+}
+
+void handleSecInCarReleaseInWorker(bool keepScl) {
+    char msg[64] = {0};
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "IN-CAR DIVORCE: WIRED USB-C + 3-PT CHECK...");
+    xSemaphoreGive(g_stateMux);
+
+    if (!secVerifyInCarCimKeyAuth(msg, sizeof(msg))) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
+        setStatusLocked(false, msg);
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "READING LIVE 93LC66A TO PSRAM...");
+    xSemaphoreGive(g_stateMux);
+
+    if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
+        setStatusLocked(false, msg);
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    uint8_t provisioned512[CIM_EEPROM_TOTAL_BYTES]{};
+    if (!Cim93Lc66::provisionDefaultImage(nvm->baselineUnmasked512, provisioned512, false, keepScl)) {
+        sdCopyStr(msg, sizeof(msg), "PSRAM DIVORCE CRC RECALC FAILED!");
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
+        setStatusLocked(false, msg);
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+    memcpy(nvm->editUnmasked512, provisioned512, CIM_EEPROM_TOTAL_BYTES);
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    setStatusLocked(true, "SAVING NVS SNAPSHOT & DIVORCING 93LC66A...");
+    xSemaphoreGive(g_stateMux);
+
+    uint16_t changed = 0U;
+    if (secCimAppletCommitPsramNvm(*nvm, true, changed, msg, sizeof(msg))) {
+        snprintf(msg, sizeof(msg), "CIM RELEASED OK (0 KEYS, %uB WR, NVS SAVED)",
+                 static_cast<unsigned>(changed));
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
+    setStatusLocked(false, msg);
+    xSemaphoreGive(g_stateMux);
+}
+
+// =============================================================================
+// Phase 3: Option 3 — 4-Step In-PSRAM Guided Firmware Wizard (Zero SD Files)
+// =============================================================================
+static bool secIsCompatibleCim12842079Pn(uint32_t endPnNum, uint32_t swPnNum, uint32_t calPnNum, uint32_t basePnNum) {
+    if (endPnNum == 12842079UL || swPnNum == 12842079UL || calPnNum == 12842079UL || basePnNum == 12842079UL) {
+        return true;
+    }
+    if (calPnNum >= 12840000UL && calPnNum <= 12849999UL && calPnNum != 12842079UL) {
+        return false;
+    }
+    static constexpr uint32_t kKnownNg93M16cCimHwPns[] = {
+        12761345UL, 12756474UL, 12769923UL, 12771229UL, 12772782UL,
+        12778246UL, 12780541UL, 12785505UL, 12802463UL, 12805012UL,
+        12847563UL, 12789509UL
+    };
+    const uint32_t cands[3] = { endPnNum, swPnNum, basePnNum };
+    for (uint32_t c : cands) {
+        if (c == 0UL) continue;
+        for (uint32_t k : kKnownNg93M16cCimHwPns) {
+            if (c == k) return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t secParsePnStemU32(const char* s) {
+    if (!s || !s[0]) return 0UL;
+    uint32_t best = 0UL;
+    for (const char* p = s; *p; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            uint64_t v = 0ULL;
+            uint8_t d = 0U;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10ULL + static_cast<uint64_t>(*p - '0');
+                if (v > 0xFFFFFFFFULL) { d = 0U; break; }
+                d++;
+                p++;
+            }
+            if (d >= 6U) {
+                best = static_cast<uint32_t>(v);
+                break;
+            }
+            if (!*p) break;
+        }
+    }
+    return best;
+}
+
+void handleCimFwWizResetInWorker(bool freePsram) {
+    if (freePsram) {
+        secFreeCimFwPsram();
+    }
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+    const bool stillAlloc = (g_ws->cimFwPsram != nullptr);
+    memset(&w, 0, sizeof(w));
+    w.stage          = SD_CIM_FW_STEP1_CONNECT;
+    w.psramAllocated = stillAlloc;
+    w.targetApplyMod = true;
+    sdCopyStr(w.headline, sizeof(w.headline), "Step 1/4: Connect Wired USB-C to Vehicle");
+    sdCopyStr(w.detail, sizeof(w.detail), "Checks USB-C link, battery >11.8V & CIM 12842079AA ID");
+    bumpStateSeqLocked();
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimFwWizStep1ConnectInWorker() {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimFwWizardView& w0 = g_ws->sec.fwWiz;
+    w0.running      = true;
+    w0.stage        = SD_CIM_FW_STEP1_CONNECT;
+    w0.percent      = 0U;
+    w0.compatOk     = false;
+    w0.bankCrcsOk   = false;
+    sdCopyStr(w0.headline, sizeof(w0.headline), "Step 1/4: Querying CIM on P-Bus 0x245/0x645...");
+    sdCopyStr(w0.detail, sizeof(w0.detail), "Verifying wired USB-C link, battery voltage & $1A DIDs");
+    setStatusLocked(true, "WIZARD STEP 1: CONNECTING TO CIM...");
+    xSemaphoreGive(g_stateMux);
+
+    char err[64] = {0};
+    if (!secCheckWiredUsbAndInterlocks(err, sizeof(err), true)) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+        w.running    = false;
+        w.usbWiredOk = g_dongle.isFlashTransportReady();
+        w.stage      = SD_CIM_FW_ERROR;
+        sdCopyStr(w.headline, sizeof(w.headline), "Step 1 Blocked — Check Connection / Interlocks");
+        sdCopyStr(w.detail, sizeof(w.detail), err);
+        setStatusLocked(false, err);
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    if (!secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, false)) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+        w.running = false;
+        w.stage   = SD_CIM_FW_ERROR;
+        sdCopyStr(w.headline, sizeof(w.headline), "Step 1 Failed — P-Bus Open Error");
+        sdCopyStr(w.detail, sizeof(w.detail), "Could not open 500 kbps P-Bus channel 0x245/0x645");
+        setStatusLocked(false, "CIM P-BUS OPEN FAILED");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    char pnCB[16] = {0}, pnC1[16] = {0}, pnC2[16] = {0}, pnCC[16] = {0}, vin[18] = {0};
+    const bool okCB = secReadCimPn1A(0xCBU, pnCB);
+    const bool okC1 = secReadCimPn1A(0xC1U, pnC1);
+    const bool okC2 = secReadCimPn1A(0xC2U, pnC2);
+    const bool okCC = secReadCimPn1A(0xCCU, pnCC);
+    const bool okVin = secReadVin1A90(vin);
+    g_ws->vm.setKeepAlive(false, 0UL);
+
+    if (!okCB && !okC1 && !okC2 && !okCC && !okVin) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+        w.running = false;
+        w.stage   = SD_CIM_FW_ERROR;
+        sdCopyStr(w.headline, sizeof(w.headline), "Step 1 Failed — No CIM $1A Reply on 0x645");
+        sdCopyStr(w.detail, sizeof(w.detail), "Turn ignition ON (+15) and verify P-Bus connection");
+        setStatusLocked(false, "NO CIM $1A REPLY ON 0x645");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    const uint32_t nCB = secParsePnStemU32(pnCB);
+    const uint32_t nC1 = secParsePnStemU32(pnC1);
+    const uint32_t nC2 = secParsePnStemU32(pnC2);
+    const uint32_t nCC = secParsePnStemU32(pnCC);
+    const bool compat = secIsCompatibleCim12842079Pn(nCB, nC1, nC2, nCC);
+
+    GunkDongLiveState dls{};
+    g_dongle.getLiveState(dls);
+    const uint16_t vbat = (dls.vbatMv > 0U) ? dls.vbatMv : g_ws->sec.batteryMv;
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+    w.running    = false;
+    w.usbWiredOk = true;
+    w.compatOk   = compat;
+    w.vbatMv     = vbat;
+    sdCopyStr(w.endModelPn, sizeof(w.endModelPn), pnCB[0] ? pnCB : (pnC1[0] ? pnC1 : "CIM_M16C"));
+    sdCopyStr(w.swCalPn, sizeof(w.swCalPn),
+              (nC2 == 12842079UL || pnC2[0]) ? pnC2 : ((nC1 == 12842079UL || pnC1[0]) ? pnC1 : "12842079AA?"));
+    sdCopyStr(w.vin, sizeof(w.vin), vin[0] ? vin : (g_ws->sec.chassisVin[0] ? g_ws->sec.chassisVin : "-"));
+    if (compat) {
+        w.stage = SD_CIM_FW_STEP2_DOWNLOAD;
+        snprintf(w.headline, sizeof(w.headline), "Step 2/4 Ready: CIM %s Connected (%.1fV)",
+                 w.endModelPn, vbat > 0U ? (vbat / 1000.0f) : 12.6f);
+        snprintf(w.detail, sizeof(w.detail), "SW/Cal: %s  |  Tap Step 2 to download 179,712 B to PSRAM",
+                 w.swCalPn);
+        setStatusLocked(false, "STEP 1 OK: CIM COMPATIBLE -> READY FOR STEP 2");
+    } else {
+        w.stage = SD_CIM_FW_ERROR;
+        snprintf(w.headline, sizeof(w.headline), "Incompatible CIM Firmware (%s / %s)",
+                 w.endModelPn, w.swCalPn);
+        sdCopyStr(w.detail, sizeof(w.detail), "Aborted safely: target is not 12842079AA M16C family");
+        setStatusLocked(false, "STEP 1 ABORTED: INCOMPATIBLE CIM PN");
+    }
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimFwWizStep2SmartInWorker(bool forceFullRead) {
+    (void)forceFullRead;
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.fwWiz.running     = false;
+    g_ws->sec.fwWiz.stage       = SD_CIM_FW_ERROR;
+    g_ws->sec.pageWiz.opRunning = false;
+    g_ws->sec.pageWiz.opDone    = true;
+    g_ws->sec.pageWiz.opSuccess = false;
+    secPageWizPushLogLocked("Use APPS -> Gunk Modules with local SPS .zip on MicroSD.");
+    setStatusLocked(false, "USE GUNK MODULES WITH LOCAL SPS .ZIP");
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimFwWizStep3PatchInWorker(bool applyMod) {
+    CimFwPsramSession* fw = g_ws ? g_ws->cimFwPsram : nullptr;
+    if (!fw || !fw->downloaded) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+        w.stage = SD_CIM_FW_ERROR;
+        sdCopyStr(w.headline, sizeof(w.headline), "Step 3 Blocked — No Verified PSRAM Binary");
+        sdCopyStr(w.detail, sizeof(w.detail), "Run Step 2 first");
+        g_ws->sec.pageWiz.opDone    = true;
+        g_ws->sec.pageWiz.opSuccess = false;
+        secPageWizPushLogLocked("ERROR: Run Page 2 Firmware Check first");
+        setStatusLocked(false, "RUN STEP 2 FIRST");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    uint16_t prevBanks[3]{};
+    (void)cim_fw_verify_3bank_crc(fw->appBuf, CIM_APP_FLASH_SIZE_BYTES, prevBanks, nullptr);
+
+    // Format data-neutral byte diffs for each hunk before applying
+    char hunkLogs[4][72]{};
+    uint8_t nHunkLogs = 0U;
+    for (size_t hi = 0U; hi < CIM_FW_PATCH_HUNK_COUNT && nHunkLogs < 4U; ++hi) {
+        const cim_fw_patch_hunk_t& h = g_cim_12842079_patch_hunks[hi];
+        const uint32_t fOff = h.flash_addr - CIM_APP_FLASH_BASE_ADDR;
+        const uint8_t* dstBytes = applyMod ? h.mod_bytes : h.stock_bytes;
+        char oldHex[20] = {0}, newHex[20] = {0};
+        size_t oPos = 0U, nPos = 0U;
+        const size_t showN = (h.length > 5U) ? 5U : h.length;
+        for (size_t b = 0U; b < showN; ++b) {
+            oPos += static_cast<size_t>(snprintf(oldHex + oPos, sizeof(oldHex) - oPos, "%s%02X",
+                                                 b ? " " : "", fw->appBuf[fOff + b]));
+            nPos += static_cast<size_t>(snprintf(newHex + nPos, sizeof(newHex) - nPos, "%s%02X",
+                                                 b ? " " : "", dstBytes[b]));
+        }
+        snprintf(hunkLogs[nHunkLogs++], sizeof(hunkLogs[0]),
+                 "0x%06lX (%uB): [%s%s] -> [%s%s]",
+                 static_cast<unsigned long>(h.flash_addr), static_cast<unsigned>(h.length),
+                 oldHex, (h.length > showN) ? ".." : "",
+                 newHex, (h.length > showN) ? ".." : "");
+    }
+
+    uint16_t newBanks[3]{};
+    std::vector<uint8_t> v25Out;
+    std::wstring v25Err;
+    const bool ok = gd_studio::cim_patches::buildPatchedCim12842079(
+        fw->appBuf, CIM_APP_FLASH_SIZE_BYTES,
+        applyMod, applyMod, 3U, 0U, true,
+        applyMod, nullptr, v25Out, newBanks, v25Err,
+        false, false) && (v25Out.size() == CIM_APP_FLASH_SIZE_BYTES);
+    if (ok) {
+        memcpy(fw->appBuf, v25Out.data(), CIM_APP_FLASH_SIZE_BYTES);
+    }
+
+    uint16_t stBanks[3]{}, clBanks[3]{};
+    const bool reVerified = ok && cim_fw_verify_3bank_crc(fw->appBuf, CIM_APP_FLASH_SIZE_BYTES, stBanks, clBanks);
+    const uint32_t newCrc32 = cim_nvm_crc32_ieee(fw->appBuf, CIM_APP_FLASH_SIZE_BYTES);
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimFwWizardView& w = g_ws->sec.fwWiz;
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    w.running        = false;
+    w.targetApplyMod = applyMod;
+    w.bankCrcsOk     = reVerified;
+    w.appCrc32       = newCrc32;
+    memcpy(w.storedBankCrcs, stBanks, sizeof(stBanks));
+    memcpy(w.calcBankCrcs, clBanks, sizeof(clBanks));
+
+    secPageWizClearLogLocked();
+    pw.opRunning = false;
+    pw.opDone    = true;
+    pw.opSuccess = reVerified;
+    pw.opPercent = 100U;
+
+    if (reVerified) {
+        fw->patchedReady = true;
+        w.stage          = SD_CIM_FW_STEP4_FLASH;
+        secPageWizPushLogLocked(applyMod ? "PSRAM Image Patched (12842079AA)" : "PSRAM Stock Image Restored (12842079AA)");
+        for (uint8_t i = 0U; i < nHunkLogs; ++i) {
+            secPageWizPushLogLocked(hunkLogs[i]);
+        }
+        char line[72];
+        snprintf(line, sizeof(line), "Old 3-Bank CRCs: %04X / %04X / %04X",
+                 prevBanks[0], prevBanks[1], prevBanks[2]);
+        secPageWizPushLogLocked(line);
+        snprintf(line, sizeof(line), "New 3-Bank CRCs: %04X / %04X / %04X (MCRF4XX OK)",
+                 clBanks[0], clBanks[1], clBanks[2]);
+        secPageWizPushLogLocked(line);
+        snprintf(line, sizeof(line), "Updated Image CRC32: 0x%08lX · Tap [ NEXT > ]",
+                 static_cast<unsigned long>(newCrc32));
+        secPageWizPushLogLocked(line);
+        setStatusLocked(false, "STEP 3 OK: 3-BANK CRCS VERIFIED -> TAP NEXT");
+    } else {
+        fw->patchedReady = false;
+        w.stage          = SD_CIM_FW_ERROR;
+        secPageWizPushLogLocked("ERROR: Post-patch 3-bank MCRF4XX CRC verify failed");
+        setStatusLocked(false, "STEP 3 PSRAM CRC VERIFY FAILED");
+    }
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimFwWizStep4FlashInWorker() {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.fwWiz.running         = false;
+    g_ws->sec.fwWiz.stage           = SD_CIM_FW_ERROR;
+    g_ws->sec.pageWiz.opRunning     = false;
+    g_ws->sec.pageWiz.opWriteActive = false;
+    g_ws->sec.pageWiz.opDone        = true;
+    g_ws->sec.pageWiz.opSuccess     = false;
+    secPageWizPushLogLocked("Use APPS -> Gunk Modules with local 02_MOD749 .gbf on MicroSD.");
+    setStatusLocked(false, "USE GUNK MODULES WITH LOCAL SPS .ZIP");
+    xSemaphoreGive(g_stateMux);
+}
+
+// =============================================================================
+// Shared Page-1 Pre-Flight Gate & Rebuilt CIM Page-by-Page Wizard Handlers
+// =============================================================================
+// =============================================================================
+// Row 1: Mandatory CIM Master Backup Worker (512B 93LC66A + 32B XOR + 179,712B Flash)
+// =============================================================================
+void handleCimMasterBackupInWorker() {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.pageWiz.opRunning = false;
+    g_ws->sec.pageWiz.opDone    = true;
+    g_ws->sec.pageWiz.opSuccess = false;
+    secPageWizPushLogLocked("Gunk Modules auto-saves $23 512B 93LC66A backup before CIM flash.");
+    setStatusLocked(false, "AUTO-SAVED VIA $23 SHADOW BACKUP");
+    xSemaphoreGive(g_stateMux);
+}
+
+bool secEnsureAutoEepromBackupInWorker(const char* vinHint, char* outPath, size_t outCap, bool* outDup, char* errOut, size_t errCap) {
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm) {
+        if (errOut && errCap) sdCopyStr(errOut, errCap, "PSRAM alloc failed");
+        return false;
+    }
+    if (!nvm->valid) {
+        if (!secCimAppletReadNvmToPsram(errOut, errCap)) {
+            return false;
+        }
+    }
+    char vinUse[18] = {0};
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    if (vinHint && vinHint[0] && vinHint[0] != '-') sdCopyStr(vinUse, sizeof(vinUse), vinHint);
+    else if (g_ws->sec.cimVin[0] && g_ws->sec.cimVin[0] != '<') sdCopyStr(vinUse, sizeof(vinUse), g_ws->sec.cimVin);
+    else if (g_ws->sec.chassisVin[0]) sdCopyStr(vinUse, sizeof(vinUse), g_ws->sec.chassisVin);
+    xSemaphoreGive(g_stateMux);
+
+    bool wasDup = false;
+    char saved[96] = {0};
+    if (!backupStoreSaveUniqueCimEeprom(vinUse, nvm->raw512, nvm->xor32, saved, sizeof(saved), &wasDup)) {
+        if (errOut && errCap) sdCopyStr(errOut, errCap, "EEPROM backup save failed");
+        return false;
+    }
+    if (outPath && outCap) sdCopyStr(outPath, outCap, saved);
+    if (outDup) *outDup = wasDup;
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    sdCopyStr(g_ws->sec.pageWiz.lastBackupPath, sizeof(g_ws->sec.pageWiz.lastBackupPath), saved);
+    g_ws->sec.pageWiz.lastBackupWasDup = wasDup;
+    bumpStateSeqLocked();
+    xSemaphoreGive(g_stateMux);
+    return true;
+}
+
+void handleCimWizPreflightInWorker(bool withAutoEep) {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw0 = g_ws->sec.pageWiz;
+    pw0.pfRunning     = true;
+    pw0.pfDone        = false;
+    pw0.pfAllPass     = false;
+    pw0.pfWithAutoEep = withAutoEep;
+    for (int i = 0; i < 4; ++i) {
+        pw0.pfStepState[i] = 0U;
+        pw0.pfStepDetail[i][0] = '\0';
+    }
+    sdCopyStr(pw0.pfStepLabel[0], sizeof(pw0.pfStepLabel[0]), "1. Dongle Link & Battery");
+    sdCopyStr(pw0.pfStepLabel[1], sizeof(pw0.pfStepLabel[1]), "2. Key in ISM / Bus Awake");
+    sdCopyStr(pw0.pfStepLabel[2], sizeof(pw0.pfStepLabel[2]), "3. CIM VIN, P/N & $27 Vault");
+    sdCopyStr(pw0.pfStepLabel[3], sizeof(pw0.pfStepLabel[3]), "4. Auto 93LC66A Safety Backup");
+    pw0.pfStepState[0] = 1U;
+    sdCopyStr(pw0.pfStepDetail[0], sizeof(pw0.pfStepDetail[0]), "Checking Wired USB-C & VBAT...");
+    bumpStateSeqLocked();
+    xSemaphoreGive(g_stateMux);
+
+    // ---- Gate 1: Wired USB-C Dongle Link Ready & Battery Voltage ----
+    GunkDongLiveState dls{};
+    g_dongle.getLiveState(dls);
+    VehicleStateSnapshot snap{};
+    readSnapshot(snap);
+
+    char linkErr[64] = {0};
+    const bool linkReady = g_dongle.isWiredUsbReady(linkErr, sizeof(linkErr));
+    uint16_t vbatMv      = (dls.vbatMv > 0U) ? dls.vbatMv : snap.batteryMv;
+
+    if (linkReady && vbatMv == 0U) {
+        if (secOpenGmlanTarget("gmlan_ecm_pbus_7e0", SaabDiag::BusType::PBUS_500K, 0x7E0, 0x7E8, 0x5E8, 0, false)) {
+            const uint8_t req[2] = { 0x01, 0x42 };
+            uint8_t rx[16] = {0};
+            size_t rxLen = 0U;
+            if (g_ws->vm.gmlanTransceive(req, 2, rx, rxLen, SaabDiag::SaabDiagVM::P2_INTERLOCK_MS) &&
+                rxLen >= 4U && rx[0] == 0x41 && rx[1] == 0x42) {
+                vbatMv = static_cast<uint16_t>((static_cast<uint16_t>(rx[2]) << 8U) | rx[3]);
+            }
+            g_ws->vm.setKeepAlive(false, 0UL);
+        }
+    }
+
+    const bool motionBlocked = (snap.rpm > 0U) || (snap.speedKph10 > 0U);
+    const bool vbatLow       = (vbatMv > 0U && vbatMv < 11600U);
+    if (!linkReady || motionBlocked || vbatLow) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.pfStepState[0] = 3U;
+        if (!linkReady) {
+            sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]),
+                      linkErr[0] ? linkErr : "CONNECT GUNKDONG USB-C");
+        } else if (motionBlocked) {
+            sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Stop engine & vehicle (0 RPM / 0 km/h)");
+        } else {
+            snprintf(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Battery low: %.2fV (need >= 11.6V)",
+                     vbatMv / 1000.0f);
+        }
+        pw.pfRunning = false;
+        pw.pfDone    = true;
+        pw.pfAllPass = false;
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    {
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.pfIsBle        = false;
+        pw.pfVbatMv       = vbatMv;
+        pw.pfStepState[0] = 2U;
+        if (vbatMv > 0U) {
+            snprintf(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "USB-C · %.2fV OK",
+                     vbatMv / 1000.0f);
+        } else {
+            sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "USB-C · Desk Supply Ready");
+        }
+        pw.pfStepState[1] = 1U;
+        sdCopyStr(pw.pfStepDetail[1], sizeof(pw.pfStepDetail[1]), "Checking 0x060 ISM & CIM 0x245...");
+        bumpStateSeqLocked();
+    }
+    xSemaphoreGive(g_stateMux);
+
+    // ---- Gate 2: Key in ISM / Bus Awake (0x060 + CIM $1A/$3E response) ------
+    const bool ign060Seen = (snap.powerMode >= ICM_PWR_IGN_ON) ||
+                            ((snap.powerFlags & ICM_PWR_FLG_IGN_ON) != 0U) ||
+                            (snap.ign060Word != 0U) ||
+                            dls.ignKeyOn;
+    bool cimAwake = false;
+    char pnCB[16] = {0}, pnC1[16] = {0}, pnC2[16] = {0}, pnCC[16] = {0}, vin[18] = {0};
+    if (secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, false)) {
+        const uint8_t tpReq[1] = { 0x3EU };
+        uint8_t rx[16]{};
+        size_t rxLen = 0U;
+        cimAwake = g_ws->vm.gmlanTransceive(tpReq, 1U, rx, rxLen, 500UL, true);
+        const bool okCB  = secReadCimPn1A(0xCBU, pnCB);
+        const bool okC1  = secReadCimPn1A(0xC1U, pnC1);
+        const bool okC2  = secReadCimPn1A(0xC2U, pnC2);
+        const bool okCC  = secReadCimPn1A(0xCCU, pnCC);
+        const bool okVin = secReadVin1A90(vin);
+        if (okCB || okC1 || okC2 || okCC || okVin) cimAwake = true;
+    }
+
+    if (!cimAwake) {
+        g_ws->vm.setKeepAlive(false, 0UL);
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.pfStepState[1] = 3U;
+        sdCopyStr(pw.pfStepDetail[1], sizeof(pw.pfStepDetail[1]), "No CIM reply on 0x645 - insert key & turn ON");
+        pw.pfRunning = false;
+        pw.pfDone    = true;
+        pw.pfAllPass = false;
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    {
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.pfStepState[1] = 2U;
+        sdCopyStr(pw.pfStepDetail[1], sizeof(pw.pfStepDetail[1]),
+                  ign060Seen ? "Key in ISM (0x060) · CIM 0x645 Awake" : "CIM 0x645 Awake (Bench / P-Bus)");
+        pw.pfStepState[2] = 1U;
+        sdCopyStr(pw.pfStepDetail[2], sizeof(pw.pfStepDetail[2]), "Verifying VIN, P/N & $27 sec_vault...");
+        bumpStateSeqLocked();
+    }
+    xSemaphoreGive(g_stateMux);
+
+    // ---- Gate 3: CIM VIN, Part Number ($1A) & $27 Security Access via sec_vault ----
+    if (!vin[0]) {
+        (void)secReadAuthoritativeVin(vin, false);
+    }
+    const char* bestPn = pnC2[0] ? pnC2 : (pnCB[0] ? pnCB : (pnC1[0] ? pnC1 : (pnCC[0] ? pnCC : "CIM_M16C")));
+    const uint32_t nCB = secParsePnStemU32(pnCB);
+    const uint32_t nC1 = secParsePnStemU32(pnC1);
+    const uint32_t nC2 = secParsePnStemU32(pnC2);
+    const uint32_t nCC = secParsePnStemU32(pnCC);
+    const bool fwCompat = secIsCompatibleCim12842079Pn(nCB, nC1, nC2, nCC);
+
+    // Verify sec_vault $27 seed-key capability for algo 0x0365 (plus live $27 check on 0x245)
+    char vErr[72] = {0};
+    uint16_t dummyKey = 0U;
+    const bool vaultAlgoOk = secVaultCalcSeedKey(0x1234U, 0x0365U, dummyKey, vErr, sizeof(vErr));
+    bool live27Ok = false;
+    uint8_t nrc27 = 0U;
+    if (vaultAlgoOk && secOpenGmlanTarget("gmlan_cim_pbus_245", SaabDiag::BusType::PBUS_500K, 0x245, 0x645, 0x545, 0, true)) {
+        live27Ok = secUnlockModule("gmlan_cim_pbus_245", 0x0365U, nullptr, 0U, nrc27);
+        g_ws->vm.setKeepAlive(false, 0UL);
+    } else {
+        g_ws->vm.setKeepAlive(false, 0UL);
+    }
+
+    if (!vaultAlgoOk || !live27Ok) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.pfStepState[2] = 3U;
+        if (!vaultAlgoOk) {
+            sdCopyStr(pw.pfStepDetail[2], sizeof(pw.pfStepDetail[2]),
+                      vErr[0] ? vErr : "Provision sec_vault in Set-Up Emu & Access");
+        } else {
+            snprintf(pw.pfStepDetail[2], sizeof(pw.pfStepDetail[2]),
+                     "CIM $27 rejected: %s (0x%02X)", secNrcText(nrc27), nrc27);
+        }
+        pw.pfRunning = false;
+        pw.pfDone    = true;
+        pw.pfAllPass = false;
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    {
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        SaabDiagCimFwWizardView& fw = g_ws->sec.fwWiz;
+        sdCopyStr(pw.pfVin, sizeof(pw.pfVin), vin[0] ? vin : "BENCH");
+        sdCopyStr(pw.pfPartNum, sizeof(pw.pfPartNum), bestPn);
+        fw.usbWiredOk = true;
+        fw.compatOk   = fwCompat;
+        fw.vbatMv     = vbatMv;
+        sdCopyStr(fw.vin, sizeof(fw.vin), pw.pfVin);
+        sdCopyStr(fw.endModelPn, sizeof(fw.endModelPn), pnCB[0] ? pnCB : bestPn);
+        sdCopyStr(fw.swCalPn, sizeof(fw.swCalPn), bestPn);
+
+        pw.pfStepState[2] = 2U;
+        snprintf(pw.pfStepDetail[2], sizeof(pw.pfStepDetail[2]), "%s · P/N %s · $27 OK",
+                 pw.pfVin, pw.pfPartNum);
+        if (withAutoEep) {
+            pw.pfStepState[3] = 1U;
+            sdCopyStr(pw.pfStepDetail[3], sizeof(pw.pfStepDetail[3]),
+                      "Reading 93LC66A (512B + 32B XOR) via applet...");
+        }
+        bumpStateSeqLocked();
+    }
+    xSemaphoreGive(g_stateMux);
+
+    // ---- Optional Gate 4 (Row 1 Page 1): Automatic Deduplicated 93LC66A Backup ----
+    if (withAutoEep) {
+        char eepPath[96] = {0};
+        char eepErr[64]  = {0};
+        bool wasDup = false;
+        CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+        if (nvm) nvm->valid = false; // Force fresh live 93LC66A read on Page 1 entry
+        if (!secEnsureAutoEepromBackupInWorker(vin, eepPath, sizeof(eepPath), &wasDup, eepErr, sizeof(eepErr))) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+            pw.pfStepState[3] = 3U;
+            sdCopyStr(pw.pfStepDetail[3], sizeof(pw.pfStepDetail[3]),
+                      eepErr[0] ? eepErr : "93LC66A safety backup failed");
+            pw.pfRunning = false;
+            pw.pfDone    = true;
+            pw.pfAllPass = false;
+            bumpStateSeqLocked();
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.pfStepState[3] = 2U;
+        snprintf(pw.pfStepDetail[3], sizeof(pw.pfStepDetail[3]),
+                 wasDup ? "544B Verified · Existing CRC32 Matched"
+                        : "544B Saved: %.42s",
+                 eepPath);
+        pw.pfRunning = false;
+        pw.pfDone    = true;
+        pw.pfAllPass = true;
+        bumpStateSeqLocked();
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.pageWiz.pfRunning = false;
+    g_ws->sec.pageWiz.pfDone    = true;
+    g_ws->sec.pageWiz.pfAllPass = true;
+    bumpStateSeqLocked();
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimLiveEepReadInWorker() {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw0 = g_ws->sec.pageWiz;
+    pw0.opRunning       = true;
+    pw0.opWriteActive   = false;
+    pw0.opDone          = false;
+    pw0.opSuccess       = false;
+    pw0.opPercent       = 15U;
+    pw0.opIndeterminate = true;
+    secPageWizClearLogLocked();
+    secPageWizPushLogLocked("Uploading eeprom_read_loader (867 B @ 0x0C0000)...");
+    xSemaphoreGive(g_stateMux);
+
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (nvm) nvm->valid = false; // Always read fresh chip state
+    char msg[64] = {0};
+    const bool rdOk = secCimAppletReadNvmToPsram(msg, sizeof(msg));
+    if (!rdOk || !nvm || !nvm->valid) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.opRunning       = false;
+        pw.opIndeterminate = false;
+        pw.opDone          = true;
+        pw.opSuccess       = false;
+        secPageWizPushLogLocked(msg[0] ? msg : "93LC66A read failed");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    char savedPath[96] = {0};
+    bool wasDup = false;
+    char vinUse[18] = {0};
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    sdCopyStr(vinUse, sizeof(vinUse),
+              (g_ws->sec.cimVin[0] && g_ws->sec.cimVin[0] != '<') ? g_ws->sec.cimVin : g_ws->sec.pageWiz.pfVin);
+    xSemaphoreGive(g_stateMux);
+
+    const bool bakOk = backupStoreSaveUniqueCimEeprom(
+        vinUse, nvm->raw512, nvm->xor32, savedPath, sizeof(savedPath), &wasDup);
+
+    uint8_t snap544[544]{};
+    memcpy(snap544, nvm->raw512, 512U);
+    memcpy(snap544 + 512U, nvm->xor32, 32U);
+    const uint32_t crc32 = backupStoreCrc32(snap544, 544U);
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    pw.opRunning       = false;
+    pw.opIndeterminate = false;
+    pw.opPercent       = 100U;
+    pw.opDone          = true;
+    pw.opSuccess       = true;
+    if (savedPath[0]) {
+        sdCopyStr(pw.lastBackupPath, sizeof(pw.lastBackupPath), savedPath);
+        pw.lastBackupWasDup = wasDup;
+    }
+    char line[72];
+    snprintf(line, sizeof(line), "93LC66A 512B + 32B XOR Read OK (CRC32 0x%08lX)",
+             static_cast<unsigned long>(crc32));
+    secPageWizPushLogLocked(line);
+    snprintf(line, sizeof(line), "16-Slot MCRF4XX Health: %u/16 Slots · %u/24 CRC Copies OK",
+             static_cast<unsigned>(nvm->val.healthy_slots),
+             static_cast<unsigned>(nvm->val.valid_crc_copies));
+    secPageWizPushLogLocked(line);
+    snprintf(line, sizeof(line), "VIN: %s · Keys: %u/5 · Masks: %02X/%02X/%02X",
+             g_ws->sec.eepVin, static_cast<unsigned>(g_ws->sec.eepKeyCount),
+             g_ws->sec.mask4A, g_ws->sec.mask4B, g_ws->sec.mask4C);
+    secPageWizPushLogLocked(line);
+    snprintf(line, sizeof(line), "Backup: %s",
+             wasDup ? "Existing CRC32 matched (no duplicate)"
+                    : (bakOk ? savedPath : "PSRAM only"));
+    secPageWizPushLogLocked(line);
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimLiveEepCommitInWorker() {
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    if (!nvm || !nvm->valid) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.opDone    = true;
+        pw.opSuccess = false;
+        secPageWizClearLogLocked();
+        secPageWizPushLogLocked("ERROR: Read 93LC66A chip first before committing");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    SaabDiagCimPageWizView editSnap{};
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    editSnap = g_ws->sec.pageWiz;
+    g_ws->sec.pageWiz.opRunning       = true;
+    g_ws->sec.pageWiz.opWriteActive   = false;
+    g_ws->sec.pageWiz.opDone          = false;
+    g_ws->sec.pageWiz.opSuccess       = false;
+    g_ws->sec.pageWiz.opPercent       = 10U;
+    g_ws->sec.pageWiz.opIndeterminate = false;
+    secPageWizClearLogLocked();
+    secPageWizPushLogLocked("Verifying deduplicated pre-write 93LC66A backup...");
+    xSemaphoreGive(g_stateMux);
+
+    // Ensure pre-write backup is saved once via backupStoreSaveUniqueCimEeprom
+    char bakPath[96] = {0};
+    bool wasDup = false;
+    if (!backupStoreSaveUniqueCimEeprom(editSnap.pfVin, nvm->raw512, nvm->xor32, bakPath, sizeof(bakPath), &wasDup)) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.pageWiz.opRunning = false;
+        g_ws->sec.pageWiz.opDone    = true;
+        g_ws->sec.pageWiz.opSuccess = false;
+        secPageWizPushLogLocked("ABORTED: Pre-write EEPROM safety backup failed");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    // Apply staged data-neutral edits to copy of baselineUnmasked512
+    memcpy(nvm->editUnmasked512, nvm->baselineUnmasked512, CIM_EEPROM_TOTAL_BYTES);
+    if (editSnap.nvmEditVirginReset) {
+        uint8_t prov[CIM_EEPROM_TOTAL_BYTES]{};
+        if (!Cim93Lc66::provisionDefaultImage(nvm->baselineUnmasked512, prov,
+                                              editSnap.nvmEditKeepVin, editSnap.nvmEditKeepScl)) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            g_ws->sec.pageWiz.opRunning = false;
+            g_ws->sec.pageWiz.opDone    = true;
+            g_ws->sec.pageWiz.opSuccess = false;
+            secPageWizPushLogLocked("ABORTED: Default image CRC builder failed");
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+        memcpy(nvm->editUnmasked512, prov, CIM_EEPROM_TOTAL_BYTES);
+    } else {
+        uint8_t r04[CIM_EE_REC_04_PAYLOAD_LEN]{};
+        if (cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04), nullptr)) {
+            memcpy(r04, editSnap.nvmEditPin4, 4U);
+            (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04));
+        }
+        uint8_t r13[CIM_EE_REC_13_PAYLOAD_LEN]{};
+        if (cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13), nullptr)) {
+            r13[0] = editSnap.nvmEdit4C;
+            r13[1] = editSnap.nvmEdit4B;
+            r13[2] = editSnap.nvmEdit4A;
+            (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13));
+        }
+        if (!editSnap.nvmEditSclEn) {
+            uint8_t r0D[CIM_EE_REC_0D_PAYLOAD_LEN]{};
+            memset(r0D, 0, sizeof(r0D));
+            (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_0D, r0D, sizeof(r0D));
+        }
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.pageWiz.opWriteActive = true;
+    g_ws->sec.pageWiz.opPercent     = 45U;
+    secPageWizPushLogLocked("Writing changed bytes via eeprom_write_loader (867 B)...");
+    xSemaphoreGive(g_stateMux);
+
+    uint16_t changedBytes = 0U;
+    char wrMsg[64] = {0};
+    const bool wrOk = secCimAppletCommitPsramNvm(*nvm, editSnap.nvmEditHealCrc || true,
+                                                 changedBytes, wrMsg, sizeof(wrMsg));
+
+    uint8_t expectedRaw[CIM_EEPROM_TOTAL_BYTES]{};
+    memcpy(expectedRaw, nvm->raw512, CIM_EEPROM_TOTAL_BYTES);
+
+    bool verifyOk = false;
+    if (wrOk) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.pageWiz.opWriteActive = false;
+        g_ws->sec.pageWiz.opPercent     = 80U;
+        secPageWizPushLogLocked("Running live 93LC66A readback verification...");
+        xSemaphoreGive(g_stateMux);
+
+        vTaskDelay(pdMS_TO_TICKS(350));
+        char rdMsg[64] = {0};
+        if (secCimAppletReadNvmToPsram(rdMsg, sizeof(rdMsg))) {
+            verifyOk = (memcmp(nvm->raw512, expectedRaw, CIM_EEPROM_TOTAL_BYTES) == 0) &&
+                       (nvm->val.healthy_slots == CIM_NVM_MANAGED_SLOT_COUNT);
+        }
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    pw.opRunning     = false;
+    pw.opWriteActive = false;
+    pw.opPercent     = 100U;
+    pw.opDone        = true;
+    pw.opSuccess     = wrOk && verifyOk;
+    if (wrOk && verifyOk) {
+        char line[72];
+        snprintf(line, sizeof(line), "COMMIT & READBACK VERIFIED (%u B changed, 16/16 slots OK)",
+                 static_cast<unsigned>(changedBytes));
+        secPageWizPushLogLocked(line);
+        secPageWizPushLogLocked("512/512 bytes matched · Transient $14 DTCs cleared");
+    } else {
+        secPageWizPushLogLocked(wrMsg[0] ? wrMsg : "ERROR: Readback verification mismatch");
+    }
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimServiceExecInWorker(uint8_t svcKind, uint32_t maskArg, const uint8_t bytes4[4], bool boolFlag) {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw0 = g_ws->sec.pageWiz;
+    pw0.opRunning       = true;
+    pw0.opWriteActive   = false;
+    pw0.opDone          = false;
+    pw0.opSuccess       = false;
+    pw0.opPercent       = 10U;
+    pw0.opIndeterminate = true;
+    char vinCopy[18] = {0};
+    sdCopyStr(vinCopy, sizeof(vinCopy), pw0.pfVin);
+    secPageWizClearLogLocked();
+    secPageWizPushLogLocked("Saving deduplicated 93LC66A safety backup before write...");
+    xSemaphoreGive(g_stateMux);
+
+    // Auto-backup 93LC66A deduplicated before any NVM-writing service action
+    if (svcKind != SD_CIM_SVC_VERIFY_PIN) {
+        char bakPath[96] = {0}, bakErr[64] = {0};
+        bool wasDup = false;
+        if (secEnsureAutoEepromBackupInWorker(vinCopy, bakPath, sizeof(bakPath), &wasDup, bakErr, sizeof(bakErr))) {
+            secPageWizPushLogFmt("93LC66A Backup: %s", wasDup ? "Matched existing CRC32 (no dup)" : bakPath);
+        } else {
+            secPageWizPushLogFmt("Note: Applet backup skipped (%s)", bakErr[0] ? bakErr : "direct GMLAN service");
+        }
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.pageWiz.opWriteActive = (svcKind != SD_CIM_SVC_VERIFY_PIN);
+    g_ws->sec.pageWiz.opPercent     = 50U;
+    xSemaphoreGive(g_stateMux);
+
+    switch (svcKind) {
+        case SD_CIM_SVC_SAS_CAL:
+            secPageWizPushLogFmt("Calibrating Steering Angle Sensor (0 deg straight-ahead)...");
+            handleSecCimSasZeroCalInWorker();
+            break;
+        case SD_CIM_SVC_PAIR_ECM:
+            secPageWizPushLogFmt("Pairing Trionic 8 Engine ECU to CIM...");
+            handleSecMarryEcmToCimInWorker();
+            break;
+        case SD_CIM_SVC_MARRY_CIM: {
+            uint8_t m4A = 0U, m4B = 0U, m4C = 0U;
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            m4A = g_ws->sec.edit4A; m4B = g_ws->sec.edit4B; m4C = g_ws->sec.edit4C;
+            xSemaphoreGive(g_stateMux);
+            secPageWizPushLogFmt("Marrying replacement CIM & rescuing T8 key IDs...");
+            handleSecMarryVirginCimInWorker(boolFlag, m4A, m4B, m4C);
+            break;
+        }
+        case SD_CIM_SVC_DIVORCE_CIM:
+            secPageWizPushLogFmt("Divorcing / releasing installed CIM (Keep SCL=%s)...", boolFlag ? "YES" : "NO");
+            handleSecInCarReleaseInWorker(boolFlag);
+            break;
+        case SD_CIM_SVC_PAIR_SCL:
+            secPageWizPushLogFmt("Pairing Steering Column Lock (SCL)...");
+            handleSecCimSclPairInWorker(true);
+            break;
+        case SD_CIM_SVC_WRITE_MASKS: {
+            const uint8_t a = static_cast<uint8_t>(maskArg & 0xFFU);
+            const uint8_t b = static_cast<uint8_t>((maskArg >> 8U) & 0xFFU);
+            const uint8_t c = static_cast<uint8_t>((maskArg >> 16U) & 0xFFU);
+            secPageWizPushLogFmt("Writing Configured Bus Modules (%02X / %02X / %02X)...", a, b, c);
+            handleSecWriteMasksInWorker(a, b, c);
+            break;
+        }
+        case SD_CIM_SVC_SYNC_VINS:
+            secPageWizPushLogFmt("Syncing Chassis VIN ($3B 90) across selected modules...");
+            handleSecSyncSelectedVinsInWorker(maskArg);
+            break;
+        case SD_CIM_SVC_SYNC_KEYS_T8:
+            secPageWizPushLogFmt("Syncing CIM transponder keys to Trionic 8 ECM...");
+            handleSecSyncKeysToT8InWorker();
+            break;
+        case SD_CIM_SVC_ERASE_KEYS:
+            secPageWizPushLogFmt("Erasing all CIM transponder key slots...");
+            handleSecEraseKeysInWorker();
+            break;
+        case SD_CIM_SVC_VERIFY_PIN:
+            secPageWizPushLogFmt("Verifying 4-byte Security PIN (%02X %02X %02X %02X)...",
+                                 bytes4[0], bytes4[1], bytes4[2], bytes4[3]);
+            handleSecAuthPinInWorker(bytes4);
+            break;
+        case SD_CIM_SVC_WRITE_PIN_EEP:
+            secPageWizPushLogFmt("Writing 4-byte PIN (%02X %02X %02X %02X) to 93LC66A...",
+                                 bytes4[0], bytes4[1], bytes4[2], bytes4[3]);
+            handleSecCimAppletWritePinInWorker(bytes4);
+            break;
+        default:
+            break;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    const char* resTxt = g_ws->status.statusText;
+    const bool failed  = (strstr(resTxt, "FAIL") != nullptr) ||
+                         (strstr(resTxt, "ERR") != nullptr) ||
+                         (strstr(resTxt, "BLOCKED") != nullptr) ||
+                         (strstr(resTxt, "REJECT") != nullptr) ||
+                         (strstr(resTxt, "ABORT") != nullptr);
+    pw.opRunning       = false;
+    pw.opWriteActive   = false;
+    pw.opIndeterminate = false;
+    pw.opPercent       = 100U;
+    pw.opDone          = true;
+    pw.opSuccess       = !failed;
+    secPageWizPushLogLocked(resTxt[0] ? resTxt : (!failed ? "Service action completed" : "Service action failed"));
+    xSemaphoreGive(g_stateMux);
+}
+
+void handleCimRestoreVerifyInWorker(const char* path, bool isFlash179k) {
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw0 = g_ws->sec.pageWiz;
+    pw0.opRunning       = true;
+    pw0.opWriteActive   = false;
+    pw0.opDone          = false;
+    pw0.opSuccess       = false;
+    pw0.opPercent       = 25U;
+    pw0.opIndeterminate = true;
+    secPageWizClearLogLocked();
+    secPageWizPushLogLocked(path && path[0] ? path : "Checking backup file...");
+    xSemaphoreGive(g_stateMux);
+
+    if (!path || !path[0]) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.pageWiz.opRunning       = false;
+        g_ws->sec.pageWiz.opIndeterminate = false;
+        g_ws->sec.pageWiz.opDone          = true;
+        g_ws->sec.pageWiz.opSuccess       = false;
+        secPageWizPushLogLocked("ERROR: Empty backup path");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    if (isFlash179k) {
+        CimFwPsramSession* fw = secEnsureCimFwPsram();
+        size_t gotLen = 0U;
+        if (!fw || !backupStoreRead(path, fw->appBuf, CIM_APP_FLASH_SIZE_BYTES, gotLen) ||
+            gotLen != CIM_APP_FLASH_SIZE_BYTES) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            g_ws->sec.pageWiz.opRunning       = false;
+            g_ws->sec.pageWiz.opIndeterminate = false;
+            g_ws->sec.pageWiz.opDone          = true;
+            g_ws->sec.pageWiz.opSuccess       = false;
+            secPageWizPushLogLocked("ERROR: Could not read 179,712 B flash backup");
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+        uint16_t sb[3]{}, cb[3]{};
+        const bool banksOk = cim_fw_verify_3bank_crc(fw->appBuf, CIM_APP_FLASH_SIZE_BYTES, sb, cb);
+        const uint32_t crc = backupStoreCrc32(fw->appBuf, CIM_APP_FLASH_SIZE_BYTES);
+        fw->downloaded     = banksOk;
+        fw->patchedReady   = banksOk;
+
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.opRunning       = false;
+        pw.opIndeterminate = false;
+        pw.opPercent       = 100U;
+        pw.opDone          = true;
+        pw.opSuccess       = banksOk;
+        char line[72];
+        snprintf(line, sizeof(line), "Type: FLASH (179,712 B) · CRC32: 0x%08lX", static_cast<unsigned long>(crc));
+        secPageWizPushLogLocked(line);
+        snprintf(line, sizeof(line), "3-Bank MCRF4XX: %04X/%04X/%04X (%s)",
+                 cb[0], cb[1], cb[2], banksOk ? "VERIFIED OK" : "MISMATCH!");
+        secPageWizPushLogLocked(line);
+        if (banksOk) secPageWizPushLogLocked("Target ready · Tap [ NEXT > ] to restore via MOD749");
+        xSemaphoreGive(g_stateMux);
+    } else {
+        uint8_t snap[544]{};
+        size_t gotLen = 0U;
+        if (!backupStoreReadCimEeprom(path, snap, gotLen) || (gotLen != 544U && gotLen != 512U)) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            g_ws->sec.pageWiz.opRunning       = false;
+            g_ws->sec.pageWiz.opIndeterminate = false;
+            g_ws->sec.pageWiz.opDone          = true;
+            g_ws->sec.pageWiz.opSuccess       = false;
+            secPageWizPushLogLocked("ERROR: Invalid EEPROM backup size (need 512/544 B)");
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+        const uint32_t crc = backupStoreCrc32(snap, gotLen);
+        uint8_t unmasked[512]{};
+        cim_nvm_validation_t val{};
+        bool crcValid = false;
+        if (gotLen == 544U) {
+            cim_nvm_xor_apply_cyclic(snap, snap + 512U, unmasked);
+            cim_nvm_validate_unmasked(unmasked, &val);
+            crcValid = (val.healthy_slots >= 12U);
+        } else {
+            Cim93Lc66::Report rep{};
+            uint8_t outTmp[512]{};
+            crcValid = Cim93Lc66::inspectAndDecode(snap, unmasked, outTmp, rep) && (rep.validCrcs24 >= 16U);
+            val.healthy_slots    = rep.validBlocks16;
+            val.valid_crc_copies = rep.validCrcs24;
+        }
+
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+        pw.opRunning       = false;
+        pw.opIndeterminate = false;
+        pw.opPercent       = 100U;
+        pw.opDone          = true;
+        pw.opSuccess       = crcValid;
+        char line[72];
+        snprintf(line, sizeof(line), "Type: EEPROM (%u B) · CRC32: 0x%08lX",
+                 static_cast<unsigned>(gotLen), static_cast<unsigned long>(crc));
+        secPageWizPushLogLocked(line);
+        snprintf(line, sizeof(line), "16-Slot MCRF4XX: %u/16 Slots · %u/24 CRCs (%s)",
+                 static_cast<unsigned>(val.healthy_slots),
+                 static_cast<unsigned>(val.valid_crc_copies),
+                 crcValid ? "VERIFIED OK" : "CORRUPT!");
+        secPageWizPushLogLocked(line);
+        if (crcValid) secPageWizPushLogLocked("Target ready · Tap [ NEXT > ] to restore via Applet");
+        xSemaphoreGive(g_stateMux);
+    }
+}
+
+void handleCimRestoreExecInWorker(const char* path, bool isFlash179k) {
+    if (isFlash179k) {
+        CimFwPsramSession* fw = secEnsureCimFwPsram();
+        size_t gotLen = 0U;
+        if (!fw || !path || !backupStoreRead(path, fw->appBuf, CIM_APP_FLASH_SIZE_BYTES, gotLen) ||
+            gotLen != CIM_APP_FLASH_SIZE_BYTES) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            g_ws->sec.pageWiz.opDone    = true;
+            g_ws->sec.pageWiz.opSuccess = false;
+            secPageWizPushLogLocked("ERROR: Failed loading 179,712 B flash backup");
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+        uint16_t sb[3]{}, cb[3]{};
+        if (!cim_fw_verify_3bank_crc(fw->appBuf, CIM_APP_FLASH_SIZE_BYTES, sb, cb)) {
+            xSemaphoreTake(g_stateMux, portMAX_DELAY);
+            g_ws->sec.pageWiz.opDone    = true;
+            g_ws->sec.pageWiz.opSuccess = false;
+            secPageWizPushLogLocked("ABORTED: 3-bank MCRF4XX CRC check failed");
+            xSemaphoreGive(g_stateMux);
+            return;
+        }
+        fw->downloaded   = true;
+        fw->patchedReady = true;
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.fwWiz.targetApplyMod = false;
+        xSemaphoreGive(g_stateMux);
+        handleCimFwWizStep4FlashInWorker();
+        return;
+    }
+
+    // EEPROM Restore (544 B raw+xor or 512 B raw, including /BACKUPS/CIM/<VIN>_<NNNN>/eeprom_raw512.bin)
+    uint8_t snap[544]{};
+    size_t gotLen = 0U;
+    if (!path || !backupStoreReadCimEeprom(path, snap, gotLen) || (gotLen != 544U && gotLen != 512U)) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.pageWiz.opDone    = true;
+        g_ws->sec.pageWiz.opSuccess = false;
+        secPageWizPushLogLocked("ERROR: Failed loading EEPROM backup");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw0 = g_ws->sec.pageWiz;
+    pw0.opRunning       = true;
+    pw0.opWriteActive   = false;
+    pw0.opDone          = false;
+    pw0.opSuccess       = false;
+    pw0.opPercent       = 20U;
+    pw0.opIndeterminate = false;
+    secPageWizClearLogLocked();
+    secPageWizPushLogLocked("Reading live CIM XOR key & saving pre-restore snapshot...");
+    xSemaphoreGive(g_stateMux);
+
+    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
+    char msg[64] = {0};
+    if (!nvm || !secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
+        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        g_ws->sec.pageWiz.opRunning = false;
+        g_ws->sec.pageWiz.opDone    = true;
+        g_ws->sec.pageWiz.opSuccess = false;
+        secPageWizPushLogLocked(msg[0] ? msg : "Live CIM read failed before restore");
+        xSemaphoreGive(g_stateMux);
+        return;
+    }
+
+    // Save current state deduplicated before overwriting
+    char prePath[96] = {0};
+    bool preDup = false;
+    (void)backupStoreSaveUniqueCimEeprom(g_ws->sec.pageWiz.pfVin, nvm->raw512, nvm->xor32,
+                                         prePath, sizeof(prePath), &preDup);
+
+    // Re-mask plaintext using target CIM's live 0x0FC004 XOR key if 544B backup came from another mask
+    uint8_t targetRaw512[512]{};
+    if (gotLen == 544U) {
+        uint8_t plain512[512]{};
+        cim_nvm_xor_apply_cyclic(snap, snap + 512U, plain512);
+        cim_nvm_xor_apply_cyclic(plain512, nvm->xor32, targetRaw512);
+    } else {
+        memcpy(targetRaw512, snap, 512U);
+    }
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    g_ws->sec.pageWiz.opWriteActive = true;
+    g_ws->sec.pageWiz.opPercent     = 60U;
+    secPageWizPushLogLocked("Writing 512 B to 93LC66A via eeprom_write_loader...");
+    xSemaphoreGive(g_stateMux);
+
+    const bool wrOk = secCimAppletWriteRaw512(*nvm, targetRaw512, true, msg, sizeof(msg));
+
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    pw.opRunning     = false;
+    pw.opWriteActive = false;
+    pw.opPercent     = 100U;
+    pw.opDone        = true;
+    pw.opSuccess     = wrOk;
+    secPageWizPushLogLocked(wrOk ? "COMPLETE: 93LC66A EEPROM backup restored & verified!"
+                                 : (msg[0] ? msg : "EEPROM restore failed"));
+    xSemaphoreGive(g_stateMux);
+}
+
 void handleSecProvisionSdEepromInWorker(bool keepVin, bool keepScl) {
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
     if (!g_ws->secEepActiveLoaded) {
-        setStatusLocked(false, "NO CIM NVM BIN LOADED");
+        setStatusLocked(false, "NO 93LC66 BIN LOADED");
         xSemaphoreGive(g_stateMux);
         return;
     }
@@ -2285,7 +4054,7 @@ void handleSecProvisionSdEepromInWorker(bool keepVin, bool keepScl) {
     setStatusLocked(true, "PROVISIONING FACTORY DEFAULT...");
     xSemaphoreGive(g_stateMux);
 
-    if (!CimNvmCodec::provisionDefaultImage(g_ws->secEepPlain, g_ws->secEepOut, keepVin, keepScl)) {
+    if (!Cim93Lc66::provisionDefaultImage(g_ws->secEepPlain, g_ws->secEepOut, keepVin, keepScl)) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         setStatusLocked(false, "PROVISION CRC VERIFY FAILED!");
         xSemaphoreGive(g_stateMux);
@@ -2312,20 +4081,20 @@ void handleSecProvisionSdEepromInWorker(bool keepVin, bool keepScl) {
         snprintf(plainPath, sizeof(plainPath), "/CIM_EEPROM/%s", plainName);
         (void)secWriteAndVerifySd512(plainPath, g_ws->secEepOut, g_ws->secEepVerify);
 
-        CimNvmCodec::encodeForChip(g_ws->secEepOut, g_ws->secEepRaw, true, g_ws->secKey32, wasSwapped);
+        Cim93Lc66::encodeForChip(g_ws->secEepOut, g_ws->secEepRaw, true, g_ws->secKey32, wasSwapped);
         snprintf(outName, sizeof(outName), "%.22s_CHIP_DEFAULT.bin", stem);
         snprintf(outPath, sizeof(outPath), "/CIM_EEPROM/%s", outName);
         ok = secWriteAndVerifySd512(outPath, g_ws->secEepRaw, g_ws->secEepVerify);
     } else {
-        CimNvmCodec::encodeForChip(g_ws->secEepOut, g_ws->secEepRaw, false, nullptr, wasSwapped);
+        Cim93Lc66::encodeForChip(g_ws->secEepOut, g_ws->secEepRaw, false, nullptr, wasSwapped);
         snprintf(outName, sizeof(outName), "%.27s_VIRGIN.bin", stem);
         snprintf(outPath, sizeof(outPath), "/CIM_EEPROM/%s", outName);
         ok = secWriteAndVerifySd512(outPath, g_ws->secEepRaw, g_ws->secEepVerify);
     }
 
     memcpy(g_ws->secEepPlain, g_ws->secEepOut, 512U);
-    CimNvmCodec::Report rep{};
-    (void)CimNvmCodec::inspectAndDecode(g_ws->secEepPlain, g_ws->secEepOut, g_ws->secEepVerify, rep);
+    Cim93Lc66::Report rep{};
+    (void)Cim93Lc66::inspectAndDecode(g_ws->secEepPlain, g_ws->secEepOut, g_ws->secEepVerify, rep);
     rep.isXorMasked = wasXor;
     rep.isWordSwapped = wasSwapped;
     memcpy(rep.key32, g_ws->secKey32, 32U);

@@ -24,6 +24,7 @@ bool isUsbCanStreamActive();
 bool isUsbPbusStreamWanted();
 bool isUsbIbusStreamWanted();
 bool isFlashSafeActive();
+void setFlashSafeOverride(bool active);
 
 void taskUsbSlcanCli(void* param);
 

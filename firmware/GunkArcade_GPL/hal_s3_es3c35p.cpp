@@ -9,6 +9,8 @@
 
 #include <Preferences.h>
 #include <Wire.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -16,24 +18,38 @@
 
 namespace {
 
-spi_device_handle_t s_qspiDev     = nullptr;
-uint16_t*           s_dmaChunk    = nullptr;
-constexpr size_t    kDmaChunkPx   = 480U * 20U; // 19,200 B internal DMA bounce
+constexpr uint16_t  kNativePortW         = 320U;
+constexpr uint16_t  kNativePortH         = 480U;
 
-bool                s_blAttached  = false;
-uint8_t             s_bl255       = 0;
-bool                s_sdMounted   = false;
-bool                s_flip180     = false;
+constexpr uint8_t   kMaxHwTouchSlots     = 10U;  // ST7123 0x0009 supports up to 10 slots
+constexpr uint8_t   kMaxCachedTouchPts   = 5U;
+constexpr uint32_t  kTouchPollIntervalMs = 15UL; // Match ST7123 ~60-70 Hz scan period
+constexpr uint32_t  kExplicitLiftHoldMs  = 35UL; // Bridge 1-frame dropout during fast swipes
+constexpr uint32_t  kIdleWatchdogLiftMs  = 75UL; // Clean release after ~5 silent scan frames
+constexpr uint32_t  kRepressCooldownMs   = 55UL; // Block lift-off capacitance bounce
 
-volatile bool       s_touchIrq    = false;
-bool                s_touchReady  = false;
-uint8_t             s_touchMaxPts = 5;
-uint16_t            s_rawMaxX     = 320;
-uint16_t            s_rawMaxY     = 480;
+spi_device_handle_t s_qspiDev            = nullptr;
+uint16_t*           s_dmaChunk           = nullptr;
+constexpr size_t    kDmaChunkPx          = 480U * 20U; // 19,200 B internal DMA bounce
 
-void IRAM_ATTR st7123IrqIsr() {
-  s_touchIrq = true;
-}
+bool                s_blAttached         = false;
+uint8_t             s_bl255              = 0;
+bool                s_sdMounted          = false;
+bool                s_flip180            = false;
+
+SemaphoreHandle_t   s_touchMutex         = nullptr;
+bool                s_touchReady         = false;
+uint8_t             s_touchMaxPts        = 5;
+uint16_t            s_rawMaxX            = 320;
+uint16_t            s_rawMaxY            = 480;
+
+uint32_t            s_lastPollMs         = 0;
+uint32_t            s_lastActiveMs       = 0;
+uint32_t            s_lastReleaseMs      = 0;
+uint8_t             s_emptyCoordStreak   = 0;
+uint8_t             s_latchedPts         = 0;
+int16_t             s_latchedX[kMaxCachedTouchPts] = {};
+int16_t             s_latchedY[kMaxCachedTouchPts] = {};
 
 bool st7123Read16(uint16_t reg, uint8_t* dst, size_t len) {
   for (uint8_t attempt = 0; attempt < 2; ++attempt) {
@@ -42,7 +58,7 @@ bool st7123Read16(uint16_t reg, uint8_t* dst, size_t len) {
     Wire.write(static_cast<uint8_t>(reg & 0xFF));
     const bool sendStop = (attempt == 1);
     if (Wire.endTransmission(sendStop) != 0) continue;
-    if (Wire.requestFrom(es3c35p::kTouchAddr, static_cast<uint8_t>(len)) == len) {
+    if (Wire.requestFrom(es3c35p::kTouchAddr, len) == len) {
       for (size_t i = 0; i < len; ++i) {
         dst[i] = static_cast<uint8_t>(Wire.read());
       }
@@ -53,8 +69,12 @@ bool st7123Read16(uint16_t reg, uint8_t* dst, size_t len) {
 }
 
 bool initSt7123Touch() {
+  if (!s_touchMutex) {
+    s_touchMutex = xSemaphoreCreateMutex();
+  }
+
   pinMode(es3c35p::kPinTouchRst, OUTPUT);
-  pinMode(es3c35p::kPinTouchInt, INPUT_PULLUP);
+  pinMode(es3c35p::kPinTouchInt, INPUT_PULLUP); // Polled level input; no ISR flash contention
   digitalWrite(es3c35p::kPinTouchRst, LOW);
   delay(20);
   digitalWrite(es3c35p::kPinTouchRst, HIGH);
@@ -62,7 +82,11 @@ bool initSt7123Touch() {
 
   Wire.begin(es3c35p::kPinI2cSda, es3c35p::kPinI2cScl, 400000UL);
 
-  s_touchReady = false;
+  s_touchReady       = false;
+  s_latchedPts       = 0;
+  s_emptyCoordStreak = 0;
+  s_lastPollMs       = 0;
+
   for (uint8_t tries = 0; tries < 5; ++tries) {
     Wire.beginTransmission(es3c35p::kTouchAddr);
     if (Wire.endTransmission() == 0) {
@@ -74,9 +98,8 @@ bool initSt7123Touch() {
         const uint16_t my = static_cast<uint16_t>(((caps[2] & 0x3FU) << 8) | caps[3]);
         if (mx >= 160U && mx <= 4096U) s_rawMaxX = mx;
         if (my >= 160U && my <= 4096U) s_rawMaxY = my;
-        if (caps[4] >= 1U && caps[4] <= 5U) s_touchMaxPts = caps[4];
+        if (caps[4] >= 1U && caps[4] <= kMaxHwTouchSlots) s_touchMaxPts = caps[4];
       }
-      attachInterrupt(digitalPinToInterrupt(es3c35p::kPinTouchInt), st7123IrqIsr, FALLING);
       s_touchReady = true;
       return true;
     }
@@ -99,12 +122,33 @@ void st77922Cmd(uint8_t reg, const uint8_t* args = nullptr, uint8_t len = 0) {
   spi_device_polling_transmit(s_qspiDev, &ext.base);
 }
 
-void applySt77922Madctl() {
-  if (!s_qspiDev) return;
-  const uint8_t mad = s_flip180 ? 0x60U : 0xA0U;
-  spi_device_acquire_bus(s_qspiDev, portMAX_DELAY);
-  st77922Cmd(0x36, &mad, 1);
-  spi_device_release_bus(s_qspiDev);
+// Send 4-wire ST77922 QSPI pixel continuation burst: [0x32, 0x00, 0x3C, 0x00] + QIO pixels
+void st77922WritePixelsQio(const uint16_t* dmaPixels, size_t pixelCount) {
+  if (!s_qspiDev || !dmaPixels || pixelCount == 0U) return;
+  spi_transaction_ext_t ext = {};
+  ext.base.flags     = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
+  ext.command_bits   = 8;
+  ext.address_bits   = 24;
+  ext.base.cmd       = 0x32;
+  ext.base.addr      = 0x003C00ULL;
+  ext.base.length    = pixelCount * 16U;
+  ext.base.tx_buffer = dmaPixels;
+  spi_device_polling_transmit(s_qspiDev, &ext.base);
+}
+
+// Latch native 320x480 portrait GRAM window and reset GRAM write cursor with 0x2C (RAMWR)
+void st77922SetPortraitWindowLocked(uint16_t px0, uint16_t py0, uint16_t px1, uint16_t py1) {
+  const uint8_t ca[4] = {
+    static_cast<uint8_t>(px0 >> 8), static_cast<uint8_t>(px0 & 0xFF),
+    static_cast<uint8_t>(px1 >> 8), static_cast<uint8_t>(px1 & 0xFF)
+  };
+  const uint8_t ra[4] = {
+    static_cast<uint8_t>(py0 >> 8), static_cast<uint8_t>(py0 & 0xFF),
+    static_cast<uint8_t>(py1 >> 8), static_cast<uint8_t>(py1 & 0xFF)
+  };
+  st77922Cmd(0x2A, ca, 4);
+  st77922Cmd(0x2B, ra, 4);
+  st77922Cmd(0x2C);
 }
 
 bool initSt77922Qspi() {
@@ -140,6 +184,7 @@ bool initSt77922Qspi() {
 
   struct InitCmd { uint8_t reg, len, delayMs, data[16]; };
   static const InitCmd kSt77922Init[] = {
+    {0x01,  0, 120, {}},
     {0xF1,  1,   0, {0x00}},
     {0x60,  3,   0, {0x00, 0x00, 0x00}},
     {0x65,  1,   0, {0x80}},
@@ -194,15 +239,14 @@ bool initSt77922Qspi() {
     {0xE3,  2,   0, {0x40, 0x40}},
     {0xF0,  1,   0, {0x00}},
     {0xD0,  1,   0, {0x00}},
-    {0x2A,  4,   0, {0x00, 0x00, 0x01, 0xDF}},
-    {0x2B,  4,   0, {0x00, 0x00, 0x01, 0x3F}},
+    {0x2A,  4,   0, {0x00, 0x00, 0x01, 0x3F}},
+    {0x2B,  4,   0, {0x00, 0x00, 0x01, 0xDF}},
+    {0x3A,  1,   0, {0x01}},
+    {0x36,  1,   0, {0x00}},
+    {0x35,  1,   0, {0x01}},
     {0x21,  0,   0, {}},
     {0x11,  0, 120, {}},
-    {0x29,  0,   0, {}},
-    {0x2C,  0,   0, {}},
-    {0x3A,  1,   0, {0x01}},
-    {0x36,  1,   0, {0xA0}},
-    {0x35,  1,  20, {0x01}},
+    {0x29,  0,  20, {}},
   };
 
   spi_device_acquire_bus(s_qspiDev, portMAX_DELAY);
@@ -210,8 +254,6 @@ bool initSt77922Qspi() {
     st77922Cmd(kSt77922Init[i].reg, kSt77922Init[i].data, kSt77922Init[i].len);
     if (kSt77922Init[i].delayMs > 0) delay(kSt77922Init[i].delayMs);
   }
-  const uint8_t mad = s_flip180 ? 0x60U : 0xA0U;
-  st77922Cmd(0x36, &mad, 1);
   spi_device_release_bus(s_qspiDev);
   return (s_dmaChunk != nullptr);
 }
@@ -234,7 +276,6 @@ bool boardHalInit() {
     }
   }
 
-  // Disable ES8311 audio PA (active-LOW) to conserve USB 5V current
   pinMode(es3c35p::kPinAudioEn, OUTPUT);
   digitalWrite(es3c35p::kPinAudioEn, HIGH);
 
@@ -278,55 +319,64 @@ fs::FS& boardHalSdFs() {
 
 void boardHalPushRect565(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t* be565) {
   if (!s_qspiDev || !s_dmaChunk || !be565 || w <= 0 || h <= 0) return;
-  if (x < 0 || y < 0 || (x + w) > GD_LCD_W || (y + h) > GD_LCD_H) return;
 
-  const uint16_t xe = static_cast<uint16_t>(x + w - 1);
-  const uint16_t ye = static_cast<uint16_t>(y + h - 1);
-  const uint8_t ca[4] = {
-    static_cast<uint8_t>(x >> 8), static_cast<uint8_t>(x & 0xFF),
-    static_cast<uint8_t>(xe >> 8), static_cast<uint8_t>(xe & 0xFF)
-  };
-  const uint8_t ra[4] = {
-    static_cast<uint8_t>(y >> 8), static_cast<uint8_t>(y & 0xFF),
-    static_cast<uint8_t>(ye >> 8), static_cast<uint8_t>(ye & 0xFF)
-  };
+  const int16_t srcStride = w;
+  int16_t srcOffX = 0;
+  int16_t srcOffY = 0;
+  if (x < 0) { srcOffX = -x; w += x; x = 0; }
+  if (y < 0) { srcOffY = -y; h += y; y = 0; }
+  if ((x + w) > GD_LCD_W) w = GD_LCD_W - x;
+  if ((y + h) > GD_LCD_H) h = GD_LCD_H - y;
+  if (w <= 0 || h <= 0) return;
+
+  const uint16_t* srcBase = be565 +
+      static_cast<size_t>(srcOffY) * static_cast<size_t>(srcStride) +
+      static_cast<size_t>(srcOffX);
+
+  const uint16_t pw  = static_cast<uint16_t>(h);
+  const uint16_t ph  = static_cast<uint16_t>(w);
+  const uint16_t px0 = s_flip180 ? static_cast<uint16_t>((kNativePortW - 1U) - (y + h - 1))
+                                 : static_cast<uint16_t>(y);
+  const uint16_t px1 = static_cast<uint16_t>(px0 + pw - 1U);
+  const uint16_t py0 = s_flip180 ? static_cast<uint16_t>(x)
+                                 : static_cast<uint16_t>((kNativePortH - 1U) - (x + w - 1));
+  const uint16_t py1 = static_cast<uint16_t>(py0 + ph - 1U);
+
+  const uint16_t maxBatchRows = static_cast<uint16_t>(kDmaChunkPx / pw);
 
   spi_device_acquire_bus(s_qspiDev, portMAX_DELAY);
-  st77922Cmd(0x2A, ca, 4);
-  st77922Cmd(0x2B, ra, 4);
+  st77922SetPortraitWindowLocked(px0, py0, px1, py1);
 
-  const size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
-  const bool srcIsInternalDma = esp_ptr_dma_capable(be565);
-  size_t offset = 0;
-  bool first = true;
-  while (offset < totalPx) {
-    const size_t chunkPx = ((totalPx - offset) > kDmaChunkPx) ? kDmaChunkPx : (totalPx - offset);
-    const bool   last    = ((offset + chunkPx) >= totalPx);
+  uint16_t r0 = 0;
+  while (r0 < ph) {
+    const uint16_t batchRows = ((ph - r0) > maxBatchRows) ? maxBatchRows : static_cast<uint16_t>(ph - r0);
+    uint16_t* dst = s_dmaChunk;
 
-    spi_transaction_ext_t ext = {};
-    ext.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
-    if (!last) {
-      ext.base.flags |= SPI_TRANS_CS_KEEP_ACTIVE;
-    }
-    if (first) {
-      ext.command_bits = 8;
-      ext.address_bits = 24;
-      ext.base.cmd     = 0x32;
-      ext.base.addr    = 0x003C00ULL;
-      first = false;
+    if (!s_flip180) {
+      for (uint16_t r = 0; r < batchRows; ++r) {
+        const uint16_t sx = static_cast<uint16_t>((w - 1) - (r0 + r));
+        const uint16_t* colPtr = srcBase + sx;
+        for (uint16_t c = 0; c < pw; ++c) {
+          dst[c] = *colPtr;
+          colPtr += srcStride;
+        }
+        dst += pw;
+      }
     } else {
-      ext.command_bits = 0;
-      ext.address_bits = 0;
+      const size_t lastRowOff = static_cast<size_t>(h - 1) * static_cast<size_t>(srcStride);
+      for (uint16_t r = 0; r < batchRows; ++r) {
+        const uint16_t sx = static_cast<uint16_t>(r0 + r);
+        const uint16_t* colPtr = srcBase + lastRowOff + sx;
+        for (uint16_t c = 0; c < pw; ++c) {
+          dst[c] = *colPtr;
+          colPtr -= srcStride;
+        }
+        dst += pw;
+      }
     }
-    ext.base.length = chunkPx * 16U;
-    if (srcIsInternalDma) {
-      ext.base.tx_buffer = be565 + offset;
-    } else {
-      memcpy(s_dmaChunk, be565 + offset, chunkPx * sizeof(uint16_t));
-      ext.base.tx_buffer = s_dmaChunk;
-    }
-    spi_device_polling_transmit(s_qspiDev, &ext.base);
-    offset += chunkPx;
+
+    st77922WritePixelsQio(s_dmaChunk, static_cast<size_t>(batchRows) * static_cast<size_t>(pw));
+    r0 = static_cast<uint16_t>(r0 + batchRows);
   }
   spi_device_release_bus(s_qspiDev);
 }
@@ -339,46 +389,28 @@ void boardHalFillRect565(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t be
   if ((y + h) > GD_LCD_H) h = GD_LCD_H - y;
   if (w <= 0 || h <= 0) return;
 
-  const size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+  const uint16_t pw  = static_cast<uint16_t>(h);
+  const uint16_t ph  = static_cast<uint16_t>(w);
+  const uint16_t px0 = s_flip180 ? static_cast<uint16_t>((kNativePortW - 1U) - (y + h - 1))
+                                 : static_cast<uint16_t>(y);
+  const uint16_t px1 = static_cast<uint16_t>(px0 + pw - 1U);
+  const uint16_t py0 = s_flip180 ? static_cast<uint16_t>(x)
+                                 : static_cast<uint16_t>((kNativePortH - 1U) - (x + w - 1));
+  const uint16_t py1 = static_cast<uint16_t>(py0 + ph - 1U);
+
+  const size_t totalPx = static_cast<size_t>(pw) * static_cast<size_t>(ph);
   const size_t fillPx  = (totalPx < kDmaChunkPx) ? totalPx : kDmaChunkPx;
   for (size_t i = 0; i < fillPx; ++i) {
     s_dmaChunk[i] = be565Color;
   }
 
-  const uint16_t xe = static_cast<uint16_t>(x + w - 1);
-  const uint16_t ye = static_cast<uint16_t>(y + h - 1);
-  const uint8_t ca[4] = {
-    static_cast<uint8_t>(x >> 8), static_cast<uint8_t>(x & 0xFF),
-    static_cast<uint8_t>(xe >> 8), static_cast<uint8_t>(xe & 0xFF)
-  };
-  const uint8_t ra[4] = {
-    static_cast<uint8_t>(y >> 8), static_cast<uint8_t>(y & 0xFF),
-    static_cast<uint8_t>(ye >> 8), static_cast<uint8_t>(ye & 0xFF)
-  };
-
   spi_device_acquire_bus(s_qspiDev, portMAX_DELAY);
-  st77922Cmd(0x2A, ca, 4);
-  st77922Cmd(0x2B, ra, 4);
+  st77922SetPortraitWindowLocked(px0, py0, px1, py1);
 
   size_t rem = totalPx;
-  bool first = true;
-  while (rem > 0) {
+  while (rem > 0U) {
     const size_t chunkPx = (rem > fillPx) ? fillPx : rem;
-    const bool   last    = (chunkPx >= rem);
-
-    spi_transaction_ext_t ext = {};
-    ext.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
-    if (!last) ext.base.flags |= SPI_TRANS_CS_KEEP_ACTIVE;
-    if (first) {
-      ext.command_bits = 8;
-      ext.address_bits = 24;
-      ext.base.cmd     = 0x32;
-      ext.base.addr    = 0x003C00ULL;
-      first = false;
-    }
-    ext.base.length    = chunkPx * 16U;
-    ext.base.tx_buffer = s_dmaChunk;
-    spi_device_polling_transmit(s_qspiDev, &ext.base);
+    st77922WritePixelsQio(s_dmaChunk, chunkPx);
     rem -= chunkPx;
   }
   spi_device_release_bus(s_qspiDev);
@@ -426,7 +458,6 @@ void boardHalSetPanelSleep(bool sleep) {
 void boardHalSetLandscapeFlip(bool flip180) {
   if (s_flip180 == flip180) return;
   s_flip180 = flip180;
-  applySt77922Madctl();
   Preferences p;
   if (p.begin("gd_hal", false)) {
     p.putBool("flip180", s_flip180);
@@ -440,36 +471,115 @@ bool boardHalGetLandscapeFlip() {
 
 uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
   if (!s_touchReady || !outX || !outY || maxPts == 0U) return 0U;
-  s_touchIrq = false;
 
-  const uint8_t hwPts = (s_touchMaxPts >= 1U && s_touchMaxPts <= 5U) ? s_touchMaxPts : 5U;
-  const uint8_t totalBytes = static_cast<uint8_t>(4U + hwPts * 7U);
-  uint8_t buf[4 + 5 * 7] = {};
-  if (!st7123Read16(0x0010, buf, totalBytes)) {
-    return 0U;
-  }
-  if ((buf[0] & 0x08U) == 0U) {
-    return 0U;
-  }
-
-  uint8_t found = 0U;
-  for (uint8_t i = 0; i < hwPts && found < maxPts; ++i) {
-    const uint8_t* p = buf + 4U + i * 7U;
-    if ((p[0] & 0x80U) != 0U && p[0] != 0xFFU) {
-      const uint16_t rx = static_cast<uint16_t>(((p[0] & 0x3FU) << 8) | p[1]);
-      const uint16_t ry = static_cast<uint16_t>(((p[2] & 0x3FU) << 8) | p[3]);
-      const int32_t px = (s_rawMaxX > 0 && s_rawMaxX != 320) ? ((static_cast<int32_t>(rx) * 320) / s_rawMaxX) : rx;
-      const int32_t py = (s_rawMaxY > 0 && s_rawMaxY != 480) ? ((static_cast<int32_t>(ry) * 480) / s_rawMaxY) : ry;
-      int32_t lx = s_flip180 ? py : (479 - py);
-      int32_t ly = s_flip180 ? (319 - px) : px;
-      if (lx < 0) lx = 0; else if (lx >= GD_LCD_W) lx = GD_LCD_W - 1;
-      if (ly < 0) ly = 0; else if (ly >= GD_LCD_H) ly = GD_LCD_H - 1;
-      outX[found] = static_cast<int16_t>(lx);
-      outY[found] = static_cast<int16_t>(ly);
-      found++;
+  bool locked = false;
+  if (s_touchMutex) {
+    locked = (xSemaphoreTake(s_touchMutex, pdMS_TO_TICKS(25)) == pdTRUE);
+    if (!locked) {
+      const uint8_t fallbackPts = (s_latchedPts < maxPts) ? s_latchedPts : maxPts;
+      for (uint8_t i = 0; i < fallbackPts; ++i) {
+        outX[i] = s_latchedX[i];
+        outY[i] = s_latchedY[i];
+      }
+      return fallbackPts;
     }
   }
-  return found;
+
+  const uint32_t now         = millis();
+  const uint32_t elapsedPoll = now - s_lastPollMs;
+  const bool     intLow      = (digitalRead(es3c35p::kPinTouchInt) == LOW);
+  const bool     shouldPoll  = (s_lastPollMs == 0U) ||
+                               (elapsedPoll >= kTouchPollIntervalMs) ||
+                               (intLow && elapsedPoll >= 6UL);
+
+  if (shouldPoll) {
+    s_lastPollMs = now;
+
+    const uint8_t hwPts = (s_touchMaxPts >= 1U && s_touchMaxPts <= kMaxHwTouchSlots)
+                              ? s_touchMaxPts : 5U;
+    const uint8_t totalBytes = static_cast<uint8_t>(4U + hwPts * 7U);
+    uint8_t buf[4U + kMaxHwTouchSlots * 7U] = {};
+
+    if (st7123Read16(0x0010, buf, totalBytes)) {
+      const bool hasCoordReport = ((buf[0] & 0x08U) != 0U);
+      if (hasCoordReport) {
+        int16_t parsedX[kMaxCachedTouchPts] = {};
+        int16_t parsedY[kMaxCachedTouchPts] = {};
+        uint8_t found = 0U;
+
+        for (uint8_t i = 0; i < hwPts && found < kMaxCachedTouchPts; ++i) {
+          const uint8_t* p = buf + 4U + i * 7U;
+          if ((p[0] & 0x80U) != 0U && p[0] != 0xFFU) {
+            const uint16_t rx = static_cast<uint16_t>(((p[0] & 0x3FU) << 8) | p[1]);
+            const uint16_t ry = static_cast<uint16_t>(((p[2] & 0x3FU) << 8) | p[3]);
+            const int32_t px = (s_rawMaxX > 0 && s_rawMaxX != 320)
+                                   ? ((static_cast<int32_t>(rx) * 320) / s_rawMaxX) : rx;
+            const int32_t py = (s_rawMaxY > 0 && s_rawMaxY != 480)
+                                   ? ((static_cast<int32_t>(ry) * 480) / s_rawMaxY) : ry;
+            int32_t lx = s_flip180 ? py : (479 - py);
+            int32_t ly = s_flip180 ? (319 - px) : px;
+            if (lx < 0) lx = 0; else if (lx >= GD_LCD_W) lx = GD_LCD_W - 1;
+            if (ly < 0) ly = 0; else if (ly >= GD_LCD_H) ly = GD_LCD_H - 1;
+            parsedX[found] = static_cast<int16_t>(lx);
+            parsedY[found] = static_cast<int16_t>(ly);
+            found++;
+          }
+        }
+
+        if (found > 0U) {
+          // Block immediate post-release capacitance bounce
+          if (s_latchedPts > 0U || s_lastReleaseMs == 0U || (now - s_lastReleaseMs) >= kRepressCooldownMs) {
+            // 2-pixel deadband on held contact to keep stationary taps steady
+            if (s_latchedPts > 0U) {
+              const int16_t dx = static_cast<int16_t>(parsedX[0] - s_latchedX[0]);
+              const int16_t dy = static_cast<int16_t>(parsedY[0] - s_latchedY[0]);
+              if (dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2) {
+                parsedX[0] = s_latchedX[0];
+                parsedY[0] = s_latchedY[0];
+              }
+            }
+            s_latchedPts = found;
+            for (uint8_t i = 0; i < found; ++i) {
+              s_latchedX[i] = parsedX[i];
+              s_latchedY[i] = parsedY[i];
+            }
+            s_lastActiveMs     = now;
+            s_emptyCoordStreak = 0U;
+          }
+        } else if (s_latchedPts > 0U) {
+          // Explicit 0-finger report: confirm across 2 empty reports or 35 ms so drags never break
+          s_emptyCoordStreak++;
+          if (s_emptyCoordStreak >= 2U || (now - s_lastActiveMs) >= kExplicitLiftHoldMs) {
+            s_latchedPts       = 0U;
+            s_emptyCoordStreak = 0U;
+            s_lastReleaseMs    = now;
+          }
+        }
+      } else if (s_latchedPts > 0U) {
+        // with_coord == 0 between 60 Hz scan ticks: keep latched state until 75 ms of total silence
+        if ((now - s_lastActiveMs) >= kIdleWatchdogLiftMs) {
+          s_latchedPts       = 0U;
+          s_emptyCoordStreak = 0U;
+          s_lastReleaseMs    = now;
+        }
+      }
+    } else if (s_latchedPts > 0U && (now - s_lastActiveMs) >= kIdleWatchdogLiftMs) {
+      s_latchedPts       = 0U;
+      s_emptyCoordStreak = 0U;
+      s_lastReleaseMs    = now;
+    }
+  }
+
+  const uint8_t retPts = (s_latchedPts < maxPts) ? s_latchedPts : maxPts;
+  for (uint8_t i = 0; i < retPts; ++i) {
+    outX[i] = s_latchedX[i];
+    outY[i] = s_latchedY[i];
+  }
+
+  if (locked) {
+    xSemaphoreGive(s_touchMutex);
+  }
+  return retPts;
 }
 
 bool boardHalReadTouch(int16_t& outX, int16_t& outY) {
@@ -497,6 +607,57 @@ void boardHalLatchBacklightLowForReboot() {
   pinMode(es3c35p::kPinLcdBl, OUTPUT);
   digitalWrite(es3c35p::kPinLcdBl, LOW);
   gpio_hold_en(static_cast<gpio_num_t>(es3c35p::kPinLcdBl));
+}
+
+bool boardHalI2cProbe7(uint8_t addr7) {
+  if (!s_touchReady) return false;
+  const bool locked = (s_touchMutex != nullptr) && (xSemaphoreTake(s_touchMutex, pdMS_TO_TICKS(50)) == pdTRUE);
+  Wire.beginTransmission(addr7);
+  const bool ok = (Wire.endTransmission() == 0);
+  if (locked) xSemaphoreGive(s_touchMutex);
+  return ok;
+}
+
+bool boardHalI2cWriteReg8(uint8_t addr7, uint8_t reg, uint8_t val) {
+  if (!s_touchReady) return false;
+  const bool locked = (s_touchMutex != nullptr) && (xSemaphoreTake(s_touchMutex, pdMS_TO_TICKS(50)) == pdTRUE);
+  Wire.beginTransmission(addr7);
+  Wire.write(reg);
+  Wire.write(val);
+  const bool ok = (Wire.endTransmission() == 0);
+  if (locked) xSemaphoreGive(s_touchMutex);
+  return ok;
+}
+
+bool boardHalI2cReadReg8(uint8_t addr7, uint8_t reg, uint8_t* dst, size_t len) {
+  if (!s_touchReady || !dst || len == 0U) return false;
+  const bool locked = (s_touchMutex != nullptr) && (xSemaphoreTake(s_touchMutex, pdMS_TO_TICKS(50)) == pdTRUE);
+  Wire.beginTransmission(addr7);
+  Wire.write(reg);
+  bool ok = (Wire.endTransmission(false) == 0);
+  if (ok && Wire.requestFrom(addr7, len) == len) {
+    for (size_t i = 0; i < len; ++i) {
+      dst[i] = static_cast<uint8_t>(Wire.read());
+    }
+  } else {
+    ok = false;
+  }
+  if (locked) xSemaphoreGive(s_touchMutex);
+  return ok;
+}
+
+bool boardHalReprobeSdNow() {
+  return boardHalEnsureSd();
+}
+
+size_t boardHalSdReadChunked(fs::File& f, uint8_t* dst, size_t len) {
+  if (!f || !dst || len == 0U) return 0U;
+  return f.read(dst, len);
+}
+
+size_t boardHalSdWriteChunked(fs::File& f, const uint8_t* src, size_t len) {
+  if (!f || !src || len == 0U) return 0U;
+  return f.write(src, len);
 }
 
 #endif // CONFIG_IDF_TARGET_ESP32S3

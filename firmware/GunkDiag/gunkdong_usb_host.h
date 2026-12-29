@@ -29,8 +29,21 @@ static constexpr uint16_t GUNKDONG_USB_PID = 0x1001;
 static constexpr uint8_t GD_BUS_PBUS_500K  = 0U;
 static constexpr uint8_t GD_BUS_IBUS_SWCAN = 1U;
 
+// Bottom / Top P | I | K1 | K2 | B live-activity bit mask (same bit order as timeoutBusMask)
+static constexpr uint8_t GD_ACT_PBUS = 0x01U;
+static constexpr uint8_t GD_ACT_IBUS = 0x02U;
+static constexpr uint8_t GD_ACT_K1   = 0x04U;
+static constexpr uint8_t GD_ACT_K2   = 0x08U;
+static constexpr uint8_t GD_ACT_BLE  = 0x10U;
+
+// Offline Dongle Settings NVS ("gd_dcache") dirty bitmask flags
+static constexpr uint8_t DIRTY_LED           = 0x01U;
+static constexpr uint8_t DIRTY_AUTO          = 0x02U;
+static constexpr uint8_t DIRTY_UNPAIR_PHONES = 0x04U;
+
 struct GunkDongSnapshot {
   bool     usbConnected;
+  bool     bleConnected;
   bool     protoReady;
   bool     isOfficialHardware;
   bool     benchOverride;
@@ -40,6 +53,7 @@ struct GunkDongSnapshot {
 
 struct GunkDongLiveState {
   bool     usbAttached;
+  bool     bleConnected;
   bool     protoReady;
   bool     isOfficial;        // OFFICIAL Sanderson Tech LLC vs DIY eFuse tier
   bool     hasKline7;
@@ -59,10 +73,35 @@ struct GunkDongLiveState {
   uint32_t ibusBitrate;
   char     deviceName[48];
 
+  // v2.0 Heartbeat & Universal Passive Vehicle Classifier Telemetry
+  uint8_t  activeMode;        // GdActiveMode
+  uint8_t  hbFlags;           // GD_HB_FLG_*
+  uint8_t  vehProfile;        // GdVehicleProfile (VEH_DISCONNECTED .. VEH_NON_SAAB_UNSUPPORTED)
+  char     detectedVehLabel[24];
+  int16_t  dongleTempC10;     // ESP32-C6 silicon temp * 10 C
+  int16_t  mcuTempC10;        // ESP32-C6 silicon temp * 10 C (alias for heartbeat telemetry)
+  int8_t   bleRssi;
+  uint8_t  pbusErrFlags;
+  uint8_t  ibusErrFlags;
+  uint8_t  autoKillLayer;     // 0=clear, 1..5=active kill-switch layer
+  uint8_t  autoCooldownSec;
+  uint32_t activeLedRgb;
+  uint16_t ign060Word;
+  int16_t  coolantC;
+  int16_t  ambientC;
+  int8_t   fuelPct;
+  uint8_t  gearPrndm;
+  uint8_t  doorMask;
+  uint32_t lastConnectEdgeMs; // Timestamp of latest GunkDong link-up (for 15.0s HUD window)
+  uint32_t lastCmdTimeoutMs;  // Timestamp of latest 3.0s command/bus timeout
+  uint8_t  timeoutBusMask;    // Bit0=P, Bit1=I, Bit2=K1, Bit3=K2 failed bus highlight
+
   // Live bus activity & snooped vehicle telemetry
-  bool     pbusActive;
-  bool     ibusActive;
-  bool     klineActive;
+  bool     pbusActive;        // Strictly within 1200 ms (bottom-bar active Green pill)
+  bool     ibusActive;        // Strictly within 1200 ms (bottom-bar active Green pill)
+  bool     klineActive;       // Strictly within 1200 ms
+  bool     pbusOnline;        //Steady 2500 ms hold across BLE heartbeats
+  bool     ibusOnline;        //Steady 2500 ms hold across BLE heartbeats
   uint32_t pbusRxCount;
   uint32_t ibusRxCount;
   uint32_t klineRxCount;
@@ -77,6 +116,12 @@ struct GunkDongLiveState {
   uint8_t  last0x380[8];      // Latest 0x380 exterior bulb status / fault frame
   uint32_t bulbFaultMask380;  // Non-zero if 0x380 fault bits asserted during preview
   char     snoopedVin[18];
+
+  // Recent per-bus TX/RX activity deadlines (CAN frames, ISO-TP / BLKX, K-Line, flash/read jobs)
+  uint32_t pbusActiveUntilMs;
+  uint32_t ibusActiveUntilMs;
+  uint32_t k1ActiveUntilMs;
+  uint32_t k2ActiveUntilMs;
 };
 
 struct GunkSnifferLine {
@@ -89,15 +134,55 @@ struct GunkSnifferLine {
 
 class GunkDongUsbHost : public SaabDiag::ISaabHal {
 public:
-  using RawCanRxHook = void (*)(const GunkRawCanFrame& f);
+  using RawCanRxHook   = void (*)(const GunkRawCanFrame& f);
+  using Burst646RxHook = void (*)(const GunkRawCanFrame& f, void* ctx);
 
   bool begin();
   void getLiveState(GunkDongLiveState& out) const;
+  bool isConnected() const {
+    GunkDongLiveState ls{};
+    getLiveState(ls);
+    return (ls.usbAttached || ls.bleConnected) && ls.protoReady;
+  }
+  bool isUsbConnected() const {
+    return isWiredUsbReady();
+  }
+  bool isBleLinkActive() const;
+  bool isWiredUsbReady(char* errOut = nullptr, size_t errCap = 0) const;
+  // CIM applet / module-flash transport gate: wired USB-C, OR BLE with a verified BLKX buffered
+  // block transport (C6-local ISO-TP, staged jobs, windowed $36 + hold-alive) and MTU >= 247.
+  bool isFlashTransportReady(char* errOut = nullptr, size_t errCap = 0) const;
+  // Generic COBS request/response (BLKX client). Blocking; worker tasks only.
+  bool rpc(uint8_t cmd, const void* req, uint16_t reqLen, uint8_t expectedRspCmd,
+           void* rspBuf, uint16_t rspCap, uint16_t& outRspLen, uint32_t timeoutMs) {
+    return sendCmdWaitRsp(cmd, req, reqLen, expectedRspCmd, rspBuf, rspCap, outRspLen, timeoutMs);
+  }
+  void recordBusTimeout(uint8_t busBitMask);
+  void clearBusErrorLatch(uint8_t busBitMask = 0x0FU);
+  // Mark P / I / K1 / K2 (GD_ACT_*) as actively communicating for holdMs (bottom live pills).
+  void noteBusActivity(uint8_t busMask, uint32_t holdMs = 1200U);
+  // Trigger ~60 ms ON / 60 ms cooldown strobe strictly on actual packet TX/RX traffic (P/I/K/B).
+  void    pulseTrafficFlash(uint8_t actMask);
+  uint8_t getTrafficFlashMask(uint32_t nowMs) const;
+
+  // True when GunkDong is connected (USB-C, or married BLE with NO ELM327 phone lock)
+  void clearBleLiveState();
+  bool    isDongleWritableNow() const;
+  // Offline Dongle Settings NVS cache ("gd_dcache") + auto-sync on married reconnect
+  uint8_t getCachedDirtyMask() const;
+  bool    loadCachedLedConfig(GdLedConfig& outCfg);
+  void    storeCachedLedConfig(const GdLedConfig& cfg, bool markDirty);
+  bool    loadCachedAutoConfig(GdAutonomousConfig& outCfg);
+  void    storeCachedAutoConfig(const GdAutonomousConfig& cfg, bool markDirty);
+  void    markCachedUnpairPhonesDirty(bool dirty);
+  bool    syncDirtyCacheToDongle();
+  bool    takeCacheSyncedEvent();
   GunkDongSnapshot snapshot() const {
     GunkDongLiveState ls{};
     getLiveState(ls);
     GunkDongSnapshot s{};
     s.usbConnected       = ls.usbAttached;
+    s.bleConnected       = ls.bleConnected;
     s.protoReady         = ls.protoReady;
     s.isOfficialHardware = ls.isOfficial;
     s.benchOverride      = benchOverride_;
@@ -112,6 +197,8 @@ public:
   }
 
   void setRawCanRxHook(RawCanRxHook fn);
+  void setBurst646RxHook(Burst646RxHook fn, void* ctx = nullptr);
+  void getBurst646Hook(Burst646RxHook& fn, void*& ctx) const;
 
   // Pre-flight 11.8V flash voltage guard (+ bench override permitted ONLY when !ecmTrafficSeen && RPM==0)
   bool isBenchOverrideEnabled() const { return benchOverride_; }
@@ -120,6 +207,29 @@ public:
 
   // Direct COBS_NATIVE commands
   bool pollHelloInfo();
+  bool pollHeartbeatStatus(GunkDongTelemetryRsp* outRsp = nullptr);
+
+  // v2.0 Black-Box Power-Loss Engine & Kill-Switch RPCs
+  bool armPowerlossJob(const GdJobCheckpoint& cp);
+  bool tagPowerlossProgress(const GdJobProgressTag& tag);
+  bool queryPowerlossState(GdJobRecoveryState& outState);
+  bool resumePowerlossJob();
+  bool disarmPowerlossJob();
+  bool setDiagLock(bool diagLock, bool flashSafe);
+
+  // v2.0 Custom Idle / Per-Protocol RGB LED, Autonomous 9440, BLE & Cable Benchmark RPCs
+  bool getLedConfig(GdLedConfig& outCfg);
+  bool setLedConfig(const GdLedConfig& cfg);
+  bool resetLedDefaults();
+  bool previewLedRgb(uint32_t rgb24, uint16_t holdMs = 1500);
+  bool getAutonomousConfig(GdAutonomousConfig& outCfg);
+  bool setAutonomousConfig(const GdAutonomousConfig& cfg, GunkStatus* outStatus = nullptr);
+  bool getDongleBleConfig(GdBleConfig& outCfg);
+  bool setDongleBleConfig(const GdBleConfig& cfg);
+  bool cableBenchPing(GdCablePingPayload& inoutPing, uint32_t timeoutMs = 120);
+  bool cableBenchStream(const GdCableStreamReq& req, const uint8_t* txChunk,
+                        GdCableStreamRsp& outRsp, uint8_t* outEcho, uint16_t echoCap,
+                        uint32_t timeoutMs = 300);
   bool configureCanBus(uint8_t bus, uint32_t bitrate, bool enable = true,
                        bool listenOnly = false, bool streamRaw = true);
   bool setSwcanMode(uint8_t mode, bool runHvwuPulse = false,
@@ -168,6 +278,8 @@ public:
   void klineFlushRx() override;
   bool klineWriteBytes(const uint8_t* buf, size_t len) override;
   int  klineReadByte(uint32_t timeoutMs) override;
+  bool klineFiveBaudInitHw(uint8_t obdPin, uint8_t targetAddr, uint32_t baudRate,
+                           uint8_t& outKw1, uint8_t& outKw2) override;
 
   // Internal USB Host task entry points
   void usbLibTaskLoop();

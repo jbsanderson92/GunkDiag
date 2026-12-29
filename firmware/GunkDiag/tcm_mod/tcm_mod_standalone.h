@@ -16,8 +16,8 @@
 class IcmLinkPort;
 class IcmRouter;
 
-static constexpr const char* TCM_MOD_ROOT_DIR   = "/TCM_TUNES";
-static constexpr const char* TCM_MOD_BACKUP_DIR = "/TCM_TUNES/BACKUPS";
+static constexpr const char* TCM_MOD_ROOT_DIR   = "/GUNKYstuff/TCM_TUNES";
+static constexpr const char* TCM_MOD_BACKUP_DIR = "/GUNKYstuff/TCM_TUNES/BACKUPS";
 static constexpr size_t      TCM_MOD_MAX_FILES  = 40U;
 static constexpr size_t      TCM_MOD_MAX_DTCS   = 16U;
 
@@ -109,10 +109,13 @@ struct TcmModWorkspace {
     TcmFileCatalogEntry  files[TCM_MOD_MAX_FILES];
 };
 
+struct CanLogRecord;
+
 // ---- Lifecycle ---------------------------------------------------------------
 void            tcmModStandaloneRun(IcmLinkPort* c6Port, IcmRouter* router);
-TcmModWorkspace* tcmModWs();            // PSRAM workspace pointer (allocated at standalone boot)
+TcmModWorkspace* tcmModWs();            // PSRAM workspace pointer (allocated on entry, freed on exit)
 void            tcmModFreeWorkspace();
+void            tcmModOnCanRecord(const CanLogRecord& rec);
 
 // ---- File Catalog, Load, Save & Pre-Save/Flash Auto-Backup Gate --------------
 bool            tcmModScanFiles();

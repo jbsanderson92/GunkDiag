@@ -13,6 +13,7 @@
 #include <time.h>
 
 #include "board_hal.h"
+#include "backup_store.h"
 #include "sd_compat.h"
 #include "user_config.h"
 #include "shared_protocol.h"
@@ -24,6 +25,10 @@
 #include "display_hw.h"
 #include "ui_theme.h"
 #include "gunkdong_usb_host.h"
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 namespace {
 
@@ -74,7 +79,7 @@ char     s_vin[18]            = "";
 bool     s_loaded             = false;
 bool     s_stockBackupPresent = false;
 bool     s_towbarDetected     = false;
-char     s_status[96]         = "Connect GunkDong & turn Ignition ON, then tap READ CAR LIGHTING CONFIG";
+char     s_status[96]         = "Connect GunkDong USB-C & turn Ignition ON, then tap READ CAR LIGHTING CONFIG";
 uint32_t s_statusCol          = 0U;
 bool     s_dirty              = true;
 
@@ -183,39 +188,29 @@ bool detectTowbarPresence() {
 
 void savePristineBackupIfMissing() {
     s_stockBackupPresent = false;
-    if (!boardHalEnsureSd() || !validVin17(s_vin)) return;
+    if (!validVin17(s_vin)) return;
 
     char path[72];
     buildStockBackupPath(path, sizeof(path));
-    {
-        Spi2Guard guard(true);
-        if (!SD.exists(kBackupDir)) SD.mkdir(kBackupDir);
-        if (SD.exists(path)) {
-            s_stockBackupPresent = true;
-            return;
-        }
-        StockLightingBackupBin bin{};
-        bin.magic    = kBackupMagic;
-        memcpy(bin.vin, s_vin, 18);
-        bin.uec40Len = s_uec40.len;
-        bin.uec4dLen = s_uec4d.len;
-        bin.rec45Len = s_rec45.len;
-        bin.rec46Len = s_rec46.valid ? s_rec46.len : 0U;
-        memcpy(bin.uec40, s_uec40.live, s_uec40.len);
-        memcpy(bin.uec4d, s_uec4d.live, s_uec4d.len);
-        memcpy(bin.rec45, s_rec45.live, s_rec45.len);
-        if (s_rec46.valid) memcpy(bin.rec46, s_rec46.live, s_rec46.len);
-        bin.crc16 = gunkdong_crc16_ccitt(reinterpret_cast<const uint8_t*>(&bin),
-                                         static_cast<uint32_t>(sizeof(bin) - sizeof(uint16_t)));
-
-        File f = SD.open(path, FILE_WRITE);
-        if (f) {
-            const size_t wr = f.write(reinterpret_cast<const uint8_t*>(&bin), sizeof(bin));
-            f.flush();
-            f.close();
-            s_stockBackupPresent = (wr == sizeof(bin));
-        }
+    if (backupStoreExists(path) && backupStoreFileSize(path) >= sizeof(StockLightingBackupBin)) {
+        s_stockBackupPresent = true;
+        return;
     }
+    StockLightingBackupBin bin{};
+    bin.magic    = kBackupMagic;
+    memcpy(bin.vin, s_vin, 18);
+    bin.uec40Len = s_uec40.len;
+    bin.uec4dLen = s_uec4d.len;
+    bin.rec45Len = s_rec45.len;
+    bin.rec46Len = s_rec46.valid ? s_rec46.len : 0U;
+    memcpy(bin.uec40, s_uec40.live, s_uec40.len);
+    memcpy(bin.uec4d, s_uec4d.live, s_uec4d.len);
+    memcpy(bin.rec45, s_rec45.live, s_rec45.len);
+    if (s_rec46.valid) memcpy(bin.rec46, s_rec46.live, s_rec46.len);
+    bin.crc16 = gunkdong_crc16_ccitt(reinterpret_cast<const uint8_t*>(&bin),
+                                     static_cast<uint32_t>(sizeof(bin) - sizeof(uint16_t)));
+
+    s_stockBackupPresent = backupStoreWrite(path, reinterpret_cast<const uint8_t*>(&bin), sizeof(bin));
 }
 
 bool loadPristineBackupIntoEdit(char* msgOut, size_t msgCap) {
@@ -223,27 +218,14 @@ bool loadPristineBackupIntoEdit(char* msgOut, size_t msgCap) {
         snprintf(msgOut, msgCap, "Tap READ CAR LIGHTING CONFIG first");
         return false;
     }
-    if (!boardHalEnsureSd()) {
-        snprintf(msgOut, msgCap, "MicroSD card not mounted");
-        return false;
-    }
     char path[72];
     buildStockBackupPath(path, sizeof(path));
     StockLightingBackupBin bin{};
-    {
-        Spi2Guard guard(true);
-        File f = SD.open(path, FILE_READ);
-        if (!f || f.size() < sizeof(bin)) {
-            if (f) f.close();
-            snprintf(msgOut, msgCap, "No backup found at %s", path);
-            return false;
-        }
-        const size_t got = f.read(reinterpret_cast<uint8_t*>(&bin), sizeof(bin));
-        f.close();
-        if (got != sizeof(bin) || bin.magic != kBackupMagic) {
-            snprintf(msgOut, msgCap, "Backup header corrupt");
-            return false;
-        }
+    size_t got = 0U;
+    if (!backupStoreRead(path, reinterpret_cast<uint8_t*>(&bin), sizeof(bin), got) ||
+        got != sizeof(bin) || bin.magic != kBackupMagic) {
+        snprintf(msgOut, msgCap, "No valid stock backup found for %s", s_vin);
+        return false;
     }
     const uint16_t calc = gunkdong_crc16_ccitt(reinterpret_cast<const uint8_t*>(&bin),
                                                static_cast<uint32_t>(sizeof(bin) - sizeof(uint16_t)));
@@ -271,18 +253,19 @@ struct Rect {
 };
 
 constexpr int16_t kTop        = TOP_CROP_PIXELS;
-constexpr int16_t kActY       = kTop + 4;
-constexpr int16_t kActUnreadH = 68;
-constexpr int16_t kActSaveH   = 36;
-constexpr int16_t kActQuickY  = kActY + kActSaveH + 4;
-constexpr int16_t kActQuickH  = 30;
-constexpr int16_t kStatusY    = kActQuickY + kActQuickH + 4;
-constexpr int16_t kBodyY      = kStatusY + 20;
+constexpr int16_t kHdrH       = 28;
+constexpr int16_t kActY       = kTop + kHdrH + 3;
+constexpr int16_t kActUnreadH = 54;
+constexpr int16_t kActSaveH   = 34;
+constexpr int16_t kActQuickY  = kActY + kActSaveH + 3;
+constexpr int16_t kActQuickH  = 28;
+constexpr int16_t kStatusY    = kActQuickY + kActQuickH + 3;
+constexpr int16_t kBodyY      = kStatusY + 18;
 constexpr int16_t kBodyBot    = 319;
 constexpr int16_t kBodyVisH   = kBodyBot - kBodyY;
 constexpr int16_t kSecHdrH    = 30;
-constexpr int16_t kRowH       = 50;
-constexpr int16_t kExitRowH   = 52;
+constexpr int16_t kRowH       = 44;
+constexpr int16_t kExitRowH   = 46;
 constexpr int16_t kScrollW    = 10;
 
 const Rect kBtnReadUnread = {   6, kActY,      468, kActUnreadH };
@@ -485,12 +468,21 @@ void renderFrameBody() {
     if (!s_spr) return;
     UiStripSpriteAdapter c(*s_spr, 0, sa::kH, sa::kW);
 
+    uiDrawIcmHeaderBar(c, kTop, kHdrH, sa::kW,
+                       6, 86, "BACK", false,
+                       100, s_loaded ? (sa::kW - 92) : (sa::kW - 8), "LED ENABLER",
+                       s_pal, 0U, icm2UiFont24());
+    if (s_loaded) {
+        uiDrawIcmPillBadge(c, sa::kW - 86, kTop + 3, 80, kHdrH - 6,
+                           "UEC+REC", 0x0A2A16UL, kGreen, kGreen, &fonts::Font2, 4);
+    }
+
     if (!s_loaded) {
         uiDrawIcmActionBtn(c, kBtnReadUnread.x, kBtnReadUnread.y, kBtnReadUnread.w, kBtnReadUnread.h,
                            "READ CAR LIGHTING CONFIG",
-                           "Reads Front UEC (0x24F) & Rear REC (0x249) over GunkDong",
+                           "Reads Front UEC (0x24F) & Rear REC (0x249) over USB-C",
                            UI_ACT_STYLE_PRIMARY, true,
-                           s_pal, icm2UiFont30(), &fonts::Font2, 5);
+                           s_pal, icm2UiFont24(), &fonts::Font2, 5);
     } else {
         const bool pend = hasUnsavedEdits();
         uiDrawIcmActionBtn(c, kBtnSaveLoaded.x, kBtnSaveLoaded.y, kBtnSaveLoaded.w, kBtnSaveLoaded.h,
@@ -586,7 +578,7 @@ void render() {
     s_dirty = false;
 }
 
-enum TouchEvtType : uint8_t { TE_NONE = 0, TE_TAP };
+enum TouchEvtType : uint8_t { TE_NONE = 0, TE_TAP, TE_BACK };
 struct TouchEvt { TouchEvtType type; int16_t x, y; };
 
 bool     s_tDown     = false;
@@ -633,10 +625,14 @@ TouchEvt pollTouch(bool allowBodyScroll = true) {
     s_tDown = false;
     const bool wasDrag = s_tDragging;
     s_tDragging = false;
-    if (wasDrag) return e;
-
     const int dx = s_tX1 - s_tX0;
     const int dy = s_tY1 - s_tY0;
+    if (allowBodyScroll && s_tX0 <= 56 && dx >= 52 && abs(dx) > (abs(dy) * 2)) {
+        e.type = TE_BACK;
+        return e;
+    }
+    if (wasDrag) return e;
+
     if ((dx * dx + dy * dy) <= (24 * 24) && (now - s_tMs0) < 900UL) {
         e.type = TE_TAP;
         e.x    = s_tX0;
@@ -710,8 +706,8 @@ void doReadLighting() {
     }
     GunkDongLiveState gd{};
     g_dongle.getLiveState(gd);
-    if (!gd.protoReady) {
-        setStatus("Connect GunkDong USB-C to OBD-II first", kRed);
+    if (!gd.usbAttached || !gd.protoReady) {
+        setStatus("CONNECT GUNKDONG USB-C", kRed);
         return;
     }
 
@@ -878,13 +874,6 @@ void doThreeSecLampPreview() {
 }
 
 void exitApp() {
-    if (s_loaded && hasUnsavedEdits()) {
-        if (!modal("UNSAVED CHANGES", "Exit LED Enable without saving?",
-                   "Your unsaved LED / Halogen toggles will be discarded",
-                   nullptr, "EXIT", "CANCEL", true)) {
-            return;
-        }
-    }
     if (s_spr) {
         s_spr->deleteSprite();
         delete s_spr;
@@ -895,6 +884,10 @@ void exitApp() {
 }
 
 void handleTap(int16_t x, int16_t y) {
+    if (y >= kTop && y <= (kTop + kHdrH + 2) && x <= 104) {
+        exitApp();
+        return;
+    }
     if (!s_loaded) {
         if (kBtnReadUnread.contains(x, y)) {
             doReadLighting();
@@ -980,7 +973,8 @@ void ledEnableUiTask(void* arg) {
         if (uiConsumeBusyLockDirty()) s_dirty = true;
         if (s_dirty && !uiIsBusyLockActive()) render();
         const TouchEvt e = pollTouch();
-        if (e.type == TE_TAP) handleTap(e.x, e.y);
+        if (e.type == TE_BACK) exitApp();
+        else if (e.type == TE_TAP) handleTap(e.x, e.y);
         vTaskDelay(pdMS_TO_TICKS(12));
     }
 }
@@ -997,4 +991,488 @@ void ledEnableStandaloneRun(IcmLinkPort* port, IcmRouter* router) {
     for (;;) {
         vTaskDelay(portMAX_DELAY);
     }
+}
+
+// =============================================================================
+// In-Process Non-Blocking Session & Worker (ESP32-P4 Keep-BLE-Alive Mode)
+// =============================================================================
+namespace {
+
+enum LedInProcJob : uint8_t {
+    LED_JOB_NONE = 0,
+    LED_JOB_READ = 1,
+    LED_JOB_SAVE = 2,
+    LED_JOB_PREVIEW3S = 3
+};
+
+struct LedInProcWorkspace {
+    DidImage uec4d;
+    DidImage uec40;
+    DidImage rec45;
+    DidImage rec46;
+    char     vin[18];
+    bool     loaded;
+    bool     stockBackupPresent;
+    bool     towbarDetected;
+    volatile bool busy;
+    volatile bool writeActive;
+    volatile uint32_t seq;
+    char     status[96];
+};
+
+SemaphoreHandle_t   s_ledInProcMtx    = nullptr;
+LedInProcWorkspace* s_ledWs           = nullptr;
+TaskHandle_t        s_ledWorkerHandle = nullptr;
+
+void ensureLedInProcMtx() {
+    if (!s_ledInProcMtx) s_ledInProcMtx = xSemaphoreCreateMutex();
+}
+
+void ledWsSetStatus(LedInProcWorkspace* ws, const char* msg) {
+    if (!ws) return;
+    strncpy(ws->status, msg ? msg : "", sizeof(ws->status) - 1U);
+    ws->status[sizeof(ws->status) - 1U] = '\0';
+    ws->seq = ws->seq + 1U;
+}
+
+bool ledWsImgMod(const DidImage& img) {
+    return img.valid && (memcmp(img.live, img.edit, img.len) != 0);
+}
+
+void ledInProcWorkerEntry(void* arg) {
+    const LedInProcJob job = static_cast<LedInProcJob>(reinterpret_cast<uintptr_t>(arg));
+    ensureLedInProcMtx();
+
+    GunkDongLiveState gd{};
+    g_dongle.getLiveState(gd);
+    const bool linkOk = gd.usbAttached && gd.protoReady;
+
+    if (job == LED_JOB_READ) {
+        if (!linkOk) {
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (s_ledWs) ledWsSetStatus(s_ledWs, "CONNECT GUNKDONG USB-C");
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+        } else {
+            (void)wakeSwcanIbus();
+            DidImage u40{}, u4d{}, r45{}, r46{};
+            char vinBuf[18]{};
+            uint8_t vinRaw[32]{};
+            uint8_t vinLen = 0U;
+            bool ok = readGmlanDid1A(kUecTxId, kUecRxId, kDidVin, vinRaw, sizeof(vinRaw), vinLen);
+            if (!ok) {
+                if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                    if (s_ledWs) ledWsSetStatus(s_ledWs, "No Front UEC (0x24F) reply - check Key ON");
+                    xSemaphoreGive(s_ledInProcMtx);
+                }
+            } else {
+                uint8_t o = 0U;
+                for (uint8_t i = 0U; i < vinLen && o < 17U; ++i) {
+                    if (vinRaw[i] > 0x20U && vinRaw[i] < 0x7FU) vinBuf[o++] = static_cast<char>(vinRaw[i]);
+                }
+                vinBuf[o] = '\0';
+
+                if (!readGmlanDid1A(kUecTxId, kUecRxId, kDidUecPwm, u40.live, kMaxDidLen, u40.len) ||
+                    !readGmlanDid1A(kUecTxId, kUecRxId, kDidUecBulb, u4d.live, kMaxDidLen, u4d.len) ||
+                    u40.len < 2U || u4d.len < 4U) {
+                    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                        if (s_ledWs) ledWsSetStatus(s_ledWs, "Front UEC DID read failed - check Key ON");
+                        xSemaphoreGive(s_ledInProcMtx);
+                    }
+                } else if (!readGmlanDid1A(kRecTxId, kRecRxId, kDidRecBulb, r45.live, kMaxDidLen, r45.len) ||
+                           r45.len < 4U) {
+                    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                        if (s_ledWs) ledWsSetStatus(s_ledWs, "No Rear REC (0x249) reply - check Key ON");
+                        xSemaphoreGive(s_ledInProcMtx);
+                    }
+                } else {
+                    r46.valid = readGmlanDid1A(kRecTxId, kRecRxId, kDidRecCfg, r46.live, kMaxDidLen, r46.len);
+                    memcpy(u40.edit, u40.live, u40.len);
+                    memcpy(u4d.edit, u4d.live, u4d.len);
+                    memcpy(r45.edit, r45.live, r45.len);
+                    u40.valid = u4d.valid = r45.valid = true;
+
+                    uint8_t ahmTmp[32]{};
+                    uint8_t ahmLen = 0U;
+                    const bool tow = readGmlanDid1A(kAhmTxId, kAhmRxId, kDidVin, ahmTmp, sizeof(ahmTmp), ahmLen) ||
+                                     (r46.valid && r46.len >= 1U && (r46.live[0] & 0x01U) != 0U) ||
+                                     (r45.len >= 3U && (r45.live[2] & 0x04U) != 0U);
+
+                    bool bakOk = false;
+                    if (validVin17(vinBuf)) {
+                        char path[72];
+                        snprintf(path, sizeof(path), "%s/%s_stock_lighting.bin", kBackupDir, vinBuf);
+                        if (backupStoreExists(path) && backupStoreFileSize(path) >= sizeof(StockLightingBackupBin)) {
+                            bakOk = true;
+                        } else {
+                            StockLightingBackupBin bin{};
+                            bin.magic    = kBackupMagic;
+                            memcpy(bin.vin, vinBuf, 18);
+                            bin.uec40Len = u40.len;
+                            bin.uec4dLen = u4d.len;
+                            bin.rec45Len = r45.len;
+                            bin.rec46Len = r46.valid ? r46.len : 0U;
+                            memcpy(bin.uec40, u40.live, u40.len);
+                            memcpy(bin.uec4d, u4d.live, u4d.len);
+                            memcpy(bin.rec45, r45.live, r45.len);
+                            if (r46.valid) memcpy(bin.rec46, r46.live, r46.len);
+                            bin.crc16 = gunkdong_crc16_ccitt(reinterpret_cast<const uint8_t*>(&bin),
+                                                             static_cast<uint32_t>(sizeof(bin) - sizeof(uint16_t)));
+                            bakOk = backupStoreWrite(path, reinterpret_cast<const uint8_t*>(&bin), sizeof(bin));
+                        }
+                    }
+
+                    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                        if (s_ledWs) {
+                            s_ledWs->uec40 = u40;
+                            s_ledWs->uec4d = u4d;
+                            s_ledWs->rec45 = r45;
+                            s_ledWs->rec46 = r46;
+                            memcpy(s_ledWs->vin, vinBuf, 18);
+                            s_ledWs->loaded             = true;
+                            s_ledWs->towbarDetected     = tow;
+                            s_ledWs->stockBackupPresent = bakOk;
+                            ledWsSetStatus(s_ledWs, tow ? "Loaded (Towbar detected) - toggle LED/Halogen"
+                                                        : "Loaded - toggle LED/Halogen, then tap Save");
+                        }
+                        xSemaphoreGive(s_ledInProcMtx);
+                    }
+                }
+            }
+        }
+    } else if (job == LED_JOB_SAVE) {
+        if (!linkOk) {
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (s_ledWs) ledWsSetStatus(s_ledWs, "CONNECT GUNKDONG USB-C");
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+        } else if (carMoving()) {
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (s_ledWs) ledWsSetStatus(s_ledWs, "Stop vehicle before writing lighting DIDs");
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+        } else {
+            DidImage u40{}, u4d{}, r45{};
+            bool loaded = false;
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (s_ledWs && s_ledWs->loaded) {
+                    if (s_ledWs->rec45.len >= 1U && s_ledWs->rec45.edit[0] == 0U) {
+                        s_ledWs->rec45.edit[0] = (s_ledWs->rec45.live[0] != 0U) ? s_ledWs->rec45.live[0] : 139U;
+                    }
+                    u40    = s_ledWs->uec40;
+                    u4d    = s_ledWs->uec4d;
+                    r45    = s_ledWs->rec45;
+                    loaded = true;
+                    s_ledWs->writeActive = true;
+                    ledWsSetStatus(s_ledWs, "Writing UEC & REC lighting DIDs ($3B)...");
+                }
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+            if (loaded) {
+                (void)wakeSwcanIbus();
+                bool ok = true;
+                if (ledWsImgMod(u4d)) {
+                    if (!writeGmlanDid3B(kUecTxId, kUecRxId, kDidUecBulb, u4d.edit, u4d.len)) ok = false;
+                    else memcpy(u4d.live, u4d.edit, u4d.len);
+                }
+                if (ok && ledWsImgMod(u40)) {
+                    if (!writeGmlanDid3B(kUecTxId, kUecRxId, kDidUecPwm, u40.edit, u40.len)) ok = false;
+                    else memcpy(u40.live, u40.edit, u40.len);
+                }
+                if (ok && ledWsImgMod(r45)) {
+                    if (!writeGmlanDid3B(kRecTxId, kRecRxId, kDidRecBulb, r45.edit, r45.len)) ok = false;
+                    else memcpy(r45.live, r45.edit, r45.len);
+                }
+                uint8_t chk[kMaxDidLen]{};
+                uint8_t chkLen = 0U;
+                const bool vU = ok && readGmlanDid1A(kUecTxId, kUecRxId, kDidUecBulb, chk, kMaxDidLen, chkLen) &&
+                                (chkLen == u4d.len) && (memcmp(chk, u4d.live, chkLen) == 0);
+                const bool vR = ok && readGmlanDid1A(kRecTxId, kRecRxId, kDidRecBulb, chk, kMaxDidLen, chkLen) &&
+                                (chkLen == r45.len) && (memcmp(chk, r45.live, chkLen) == 0);
+
+                if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                    if (s_ledWs) {
+                        s_ledWs->uec40 = u40;
+                        s_ledWs->uec4d = u4d;
+                        s_ledWs->rec45 = r45;
+                        s_ledWs->writeActive = false;
+                        ledWsSetStatus(s_ledWs, !ok ? "Write failed ($3B) - check Ignition ON"
+                                                    : ((vU && vR) ? "LED settings saved & verified on car!"
+                                                                  : "Saved (re-read recommended to verify)"));
+                    }
+                    xSemaphoreGive(s_ledInProcMtx);
+                }
+            }
+        }
+    } else if (job == LED_JOB_PREVIEW3S) {
+        if (!linkOk) {
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (s_ledWs) ledWsSetStatus(s_ledWs, "CONNECT GUNKDONG USB-C");
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+        } else if (carMoving()) {
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (s_ledWs) ledWsSetStatus(s_ledWs, "Stop vehicle before 3s Lamp Test");
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+        } else {
+            (void)wakeSwcanIbus();
+            g_dongle.clear380FaultWatch();
+            const uint8_t aeOn[7]  = { 0xAEU, 0x02U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x00U };
+            const uint8_t aeOff[2] = { 0xAEU, 0x00U };
+            uint8_t rsp[16]{};
+            uint16_t rl = 0U;
+            const uint32_t t0 = millis();
+            while ((millis() - t0) < 3000UL) {
+                (void)g_dongle.transceiveHwIsotp(kIbusIdx, kUecTxId, kUecRxId, aeOn, sizeof(aeOn), rsp, sizeof(rsp), rl, 350UL, false);
+                (void)g_dongle.transceiveHwIsotp(kIbusIdx, kRecTxId, kRecRxId, aeOn, sizeof(aeOn), rsp, sizeof(rsp), rl, 350UL, false);
+                vTaskDelay(pdMS_TO_TICKS(450));
+            }
+            (void)g_dongle.transceiveHwIsotp(kIbusIdx, kUecTxId, kUecRxId, aeOff, sizeof(aeOff), rsp, sizeof(rsp), rl, 350UL, false);
+            (void)g_dongle.transceiveHwIsotp(kIbusIdx, kRecTxId, kRecRxId, aeOff, sizeof(aeOff), rsp, sizeof(rsp), rl, 350UL, false);
+            uint8_t last380[8]{};
+            const uint32_t faultMask = g_dongle.read380FaultWatch(last380);
+            if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                if (s_ledWs) {
+                    if (faultMask == 0U) {
+                        ledWsSetStatus(s_ledWs, "3s Lamp Test PASS - 0 faults on 0x380");
+                    } else {
+                        char buf[88];
+                        snprintf(buf, sizeof(buf), "3s Test: 0x380 fault mask 0x%08lX",
+                                 static_cast<unsigned long>(faultMask));
+                        ledWsSetStatus(s_ledWs, buf);
+                    }
+                }
+                xSemaphoreGive(s_ledInProcMtx);
+            }
+        }
+    }
+
+    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+        if (s_ledWs) {
+            s_ledWs->writeActive = false;
+            s_ledWs->busy        = false;
+            s_ledWs->seq         = s_ledWs->seq + 1U;
+        }
+        xSemaphoreGive(s_ledInProcMtx);
+    }
+    s_ledWorkerHandle = nullptr;
+    vTaskDelete(nullptr);
+}
+
+bool spawnLedInProcJob(LedInProcJob job, const char* startStatus) {
+    ensureLedInProcMtx();
+    if (!s_ledWs || s_ledWorkerHandle != nullptr) return false;
+    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    if (!s_ledWs || s_ledWs->busy) {
+        xSemaphoreGive(s_ledInProcMtx);
+        return false;
+    }
+    s_ledWs->busy = true;
+    ledWsSetStatus(s_ledWs, startStatus);
+    xSemaphoreGive(s_ledInProcMtx);
+
+    BaseType_t rc = xTaskCreatePinnedToCore(
+        ledInProcWorkerEntry, "Task_LedWork", 8192,
+        reinterpret_cast<void*>(static_cast<uintptr_t>(job)), 9, &s_ledWorkerHandle, 1);
+    if (rc != pdPASS) {
+        if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (s_ledWs) {
+                s_ledWs->busy = false;
+                ledWsSetStatus(s_ledWs, "Worker spawn failed");
+            }
+            xSemaphoreGive(s_ledInProcMtx);
+        }
+        s_ledWorkerHandle = nullptr;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool ledEnableInProcOpen() {
+    ensureLedInProcMtx();
+    if (s_ledWs) return true;
+    void* mem = heap_caps_calloc(1U, sizeof(LedInProcWorkspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) mem = heap_caps_calloc(1U, sizeof(LedInProcWorkspace), MALLOC_CAP_8BIT);
+    if (!mem) return false;
+    LedInProcWorkspace* ws = static_cast<LedInProcWorkspace*>(mem);
+    ws->seq = 1U;
+    ledWsSetStatus(ws, "Tap Read Car Lighting Config (Key ON)");
+    xSemaphoreTake(s_ledInProcMtx, portMAX_DELAY);
+    s_ledWs = ws;
+    xSemaphoreGive(s_ledInProcMtx);
+    return true;
+}
+
+void ledEnableInProcClose() {
+    ensureLedInProcMtx();
+    for (uint8_t w = 0U; w < 80U && s_ledWorkerHandle != nullptr; ++w) {
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+        if (s_ledWs && s_ledWorkerHandle == nullptr) {
+            heap_caps_free(s_ledWs);
+            s_ledWs = nullptr;
+        }
+        xSemaphoreGive(s_ledInProcMtx);
+    }
+}
+
+bool ledEnableInProcIsOpen() {
+    return s_ledWs != nullptr;
+}
+
+bool ledEnableInProcIsBusy() {
+    return s_ledWs && s_ledWs->busy;
+}
+
+bool ledEnableInProcIsWriteActive() {
+    return s_ledWs && s_ledWs->writeActive;
+}
+
+uint32_t ledEnableInProcStateSeq() {
+    return s_ledWs ? s_ledWs->seq : 0U;
+}
+
+bool ledEnableInProcIsLoaded() {
+    return s_ledWs && s_ledWs->loaded;
+}
+
+bool ledEnableInProcHasUnsavedEdits() {
+    if (!s_ledWs || !s_ledWs->loaded) return false;
+    return ledWsImgMod(s_ledWs->uec4d) || ledWsImgMod(s_ledWs->uec40) || ledWsImgMod(s_ledWs->rec45);
+}
+
+bool ledEnableInProcHasStockBackup() {
+    return s_ledWs && s_ledWs->stockBackupPresent;
+}
+
+bool ledEnableInProcTowbarDetected() {
+    return s_ledWs && s_ledWs->towbarDetected;
+}
+
+const char* ledEnableInProcVin() {
+    return (s_ledWs && s_ledWs->vin[0]) ? s_ledWs->vin : "--";
+}
+
+const char* ledEnableInProcStatusText() {
+    return s_ledWs ? s_ledWs->status : "";
+}
+
+int ledEnableInProcLampCount() {
+    return kTotalLampCount;
+}
+
+const char* ledEnableInProcLampLabel(int idx) {
+    if (idx < 0 || idx >= kTotalLampCount) return "";
+    return kLampChannels[idx].label;
+}
+
+bool ledEnableInProcLampAvailable(int idx) {
+    if (!s_ledWs || !s_ledWs->loaded || idx < 0 || idx >= kTotalLampCount) return false;
+    const LampChannelDef& ch = kLampChannels[idx];
+    const DidImage& img = ch.isRear ? s_ledWs->rec45 : s_ledWs->uec4d;
+    return img.valid && ch.byteIdx < img.len;
+}
+
+bool ledEnableInProcLampIsLed(int idx) {
+    if (!ledEnableInProcLampAvailable(idx)) return false;
+    const LampChannelDef& ch = kLampChannels[idx];
+    const DidImage& img = ch.isRear ? s_ledWs->rec45 : s_ledWs->uec4d;
+    return (img.edit[ch.byteIdx] & ch.mask) == 0U;
+}
+
+bool ledEnableInProcLampChanged(int idx) {
+    if (!ledEnableInProcLampAvailable(idx)) return false;
+    const LampChannelDef& ch = kLampChannels[idx];
+    const DidImage& img = ch.isRear ? s_ledWs->rec45 : s_ledWs->uec4d;
+    return ((img.edit[ch.byteIdx] ^ img.live[ch.byteIdx]) & ch.mask) != 0U;
+}
+
+void ledEnableInProcToggleLamp(int idx) {
+    if (!s_ledWs || s_ledWs->busy || !ledEnableInProcLampAvailable(idx)) return;
+    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (s_ledWs && !s_ledWs->busy) {
+            const LampChannelDef& ch = kLampChannels[idx];
+            DidImage& img = ch.isRear ? s_ledWs->rec45 : s_ledWs->uec4d;
+            const bool nextLed = (img.edit[ch.byteIdx] & ch.mask) != 0U;
+            if (nextLed) img.edit[ch.byteIdx] &= static_cast<uint8_t>(~ch.mask);
+            else         img.edit[ch.byteIdx] |= ch.mask;
+            char msg[80];
+            snprintf(msg, sizeof(msg), "%s -> %s", ch.label, nextLed ? "LED" : "HALOGEN");
+            ledWsSetStatus(s_ledWs, msg);
+        }
+        xSemaphoreGive(s_ledInProcMtx);
+    }
+}
+
+void ledEnableInProcSetAllLamps(bool enableLed) {
+    if (!s_ledWs || s_ledWs->busy || !s_ledWs->loaded) return;
+    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (s_ledWs && !s_ledWs->busy && s_ledWs->loaded) {
+            for (int i = 0; i < kTotalLampCount; ++i) {
+                const LampChannelDef& ch = kLampChannels[i];
+                DidImage& img = ch.isRear ? s_ledWs->rec45 : s_ledWs->uec4d;
+                if (img.valid && ch.byteIdx < img.len) {
+                    if (enableLed) img.edit[ch.byteIdx] &= static_cast<uint8_t>(~ch.mask);
+                    else           img.edit[ch.byteIdx] |= ch.mask;
+                }
+            }
+            ledWsSetStatus(s_ledWs, enableLed ? "All lamps staged LED - tap Save to Car"
+                                              : "All lamps staged HALOGEN - tap Save to Car");
+        }
+        xSemaphoreGive(s_ledInProcMtx);
+    }
+}
+
+bool ledEnableInProcRequestRead() {
+    return spawnLedInProcJob(LED_JOB_READ, "Reading UEC (0x24F) & REC (0x249)...");
+}
+
+bool ledEnableInProcRequestSave() {
+    return spawnLedInProcJob(LED_JOB_SAVE, "Writing LED config to UEC & REC ($3B)...");
+}
+
+bool ledEnableInProcRequestPreview3s() {
+    return spawnLedInProcJob(LED_JOB_PREVIEW3S, "Running 3s Lamp Test ($AE CPID 0x02)...");
+}
+
+bool ledEnableInProcRestoreStockToEdit(char* msgOut, size_t msgCap) {
+    if (!s_ledWs || !s_ledWs->loaded) {
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "Read Car Lighting first");
+        return false;
+    }
+    char path[72];
+    snprintf(path, sizeof(path), "%s/%s_stock_lighting.bin",
+             kBackupDir, validVin17(s_ledWs->vin) ? s_ledWs->vin : "UNKNOWN_VIN");
+    StockLightingBackupBin bin{};
+    size_t got = 0U;
+    if (!backupStoreRead(path, reinterpret_cast<uint8_t*>(&bin), sizeof(bin), got) ||
+        got != sizeof(bin) || bin.magic != kBackupMagic) {
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "No stock backup found");
+        return false;
+    }
+    const uint16_t calc = gunkdong_crc16_ccitt(reinterpret_cast<const uint8_t*>(&bin),
+                                               static_cast<uint32_t>(sizeof(bin) - sizeof(uint16_t)));
+    if (calc != bin.crc16 || strcmp(bin.vin, s_ledWs->vin) != 0) {
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "Backup CRC / VIN mismatch");
+        return false;
+    }
+    if (xSemaphoreTake(s_ledInProcMtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (s_ledWs && bin.uec40Len == s_ledWs->uec40.len &&
+            bin.uec4dLen == s_ledWs->uec4d.len && bin.rec45Len == s_ledWs->rec45.len) {
+            memcpy(s_ledWs->uec40.edit, bin.uec40, bin.uec40Len);
+            memcpy(s_ledWs->uec4d.edit, bin.uec4d, bin.uec4dLen);
+            memcpy(s_ledWs->rec45.edit, bin.rec45, bin.rec45Len);
+            ledWsSetStatus(s_ledWs, "Stock backup loaded - tap Save to Car");
+            xSemaphoreGive(s_ledInProcMtx);
+            if (msgOut && msgCap) snprintf(msgOut, msgCap, "STOCK BACKUP STAGED");
+            return true;
+        }
+        xSemaphoreGive(s_ledInProcMtx);
+    }
+    if (msgOut && msgCap) snprintf(msgOut, msgCap, "DID length mismatch");
+    return false;
 }

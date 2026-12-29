@@ -38,6 +38,8 @@ extern int      gamestate;      // gamestate_t (GS_LEVEL == 0)
 extern uint32_t usergame;       // doom_boolean
 extern uint32_t demoplayback;   // doom_boolean
 extern uint32_t menuactive;     // doom_boolean
+extern char*    configdir;
+extern char*    savegamedir;
 }
 
 namespace doomgame {
@@ -154,48 +156,95 @@ int pickSlot(const char* title, bool forLoad) {
     return sa::pickFromList(title, items, 6, "CANCEL");
 }
 
-// Returns true when the user chose EXIT TO GUNKDIAG (presenter left paused).
+uint8_t s_doomLiveCheatMask = 0U;
+bool    s_doomIsDoom2       = false;
+int     s_doomCheatQ[64]{};
+uint8_t s_doomCheatLen      = 0U;
+uint8_t s_doomCheatPos      = 0U;
+
+void enqueueDoomCheatStr(const char* str) {
+    if (!str) return;
+    while (*str && s_doomCheatLen < 62U) {
+        s_doomCheatQ[s_doomCheatLen++] = static_cast<unsigned char>(*str++);
+    }
+}
+
+bool doomQuickSaveCb(char* msgOut, size_t msgCap) {
+    if (gamestate == 0 && usergame != 0U && demoplayback == 0U) {
+        static char desc[24] = "GUNK QUICK SAVE";
+        G_SaveGame(0, desc);
+        DoomGlue_Tick(); // commit G_DoSaveGame immediately
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "SAVED SLOT 1!");
+    } else {
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "CONFIG SAVED");
+    }
+    icm_game_io_lock();
+    M_SaveDefaults();
+    icm_game_io_unlock();
+    return true;
+}
+
+// Returns true when the user confirmed Save & Exit to GunkDiag
 bool runMenu() {
-    static const char* const kItems[] = { "ESP-DOOM MENU", "SAVE GAME", "LOAD GAME", "AUDIO / VOL", "EXIT TO GUNKDIAG" };
-    for (;;) {
-        const int sel = ov::menu("ESP-DOOM - GUNKDIAG", kItems, 5, true);
-        if (sel == 0) {
-            postKey(true, KEY_ESCAPE);
-            postKey(false, KEY_ESCAPE);
-        } else if (sel == 1) {
-            if (gamestate != 0 || !usergame || demoplayback) {
-                message("START A GAME FIRST", "Saving works only while playing a level", sa::kColAmber);
-                delay(1300);
-                continue;
-            }
-            const int slot = pickSlot("SAVE GAME (/doom/saves)", false);
-            if (slot < 0) continue;
-            static char desc[24];
-            snprintf(desc, sizeof(desc), "GUNKDIAG SLOT %d", slot + 1);
-            G_SaveGame(slot, desc);   // written on the next tick (G_DoSaveGame holds the SD lock)
-            message("GAME SAVED", P_SaveGameFile(slot), sa::kColGreen);
-            delay(800);
-        } else if (sel == 2) {
-            const int slot = pickSlot("LOAD GAME (/doom/saves)", true);
-            if (slot < 0) continue;
-            if (!slotExists(slot)) { message("SLOT IS EMPTY", nullptr, sa::kColAmber); delay(900); continue; }
+    uint8_t uiMask = 0U;
+    if (s_doomLiveCheatMask & ICM_DOOM_CHT_GOD)     uiMask |= 0x01U;
+    if (s_doomLiveCheatMask & ICM_DOOM_CHT_IDKFA)   uiMask |= 0x02U;
+    if (s_doomLiveCheatMask & ICM_DOOM_CHT_NOCLIP)  uiMask |= 0x04U;
+    if (s_doomLiveCheatMask & ICM_DOOM_CHT_AUTOMAP) uiMask |= 0x08U;
+
+    ov::GunkSettingsDesc desc{};
+    desc.gameTitle     = "GUNK SETTINGS — FREEDOOM";
+    desc.saveLabel     = "QUICK SAVE (SLOT 1)";
+    desc.onSave        = doomQuickSaveCb;
+    desc.extraLabel    = "LOAD SAVE SLOT";
+    desc.cheatCount    = 4U;
+    desc.cheatNames[0] = "God Mode";
+    desc.cheatNames[1] = "All Weapons & Keys";
+    desc.cheatNames[2] = "No-Clip";
+    desc.cheatNames[3] = "Full Automap";
+    desc.cheatMask     = uiMask;
+
+    const int res = ov::gunkSettingsModal(desc);
+    const uint8_t diff = static_cast<uint8_t>(desc.cheatMask ^ uiMask);
+
+    s_doomLiveCheatMask = 0U;
+    if (desc.cheatMask & 0x01U) s_doomLiveCheatMask |= ICM_DOOM_CHT_GOD;
+    if (desc.cheatMask & 0x02U) s_doomLiveCheatMask |= ICM_DOOM_CHT_IDKFA;
+    if (desc.cheatMask & 0x04U) s_doomLiveCheatMask |= ICM_DOOM_CHT_NOCLIP;
+    if (desc.cheatMask & 0x08U) s_doomLiveCheatMask |= ICM_DOOM_CHT_AUTOMAP;
+
+    // Live-toggle any changed cheats directly in the running level!
+    if (diff != 0U && gamestate == 0 && usergame != 0U && demoplayback == 0U) {
+        s_doomCheatLen = 0U;
+        s_doomCheatPos = 0U;
+        if (diff & 0x01U) enqueueDoomCheatStr("iddqd");
+        if ((diff & 0x02U) && (desc.cheatMask & 0x02U)) enqueueDoomCheatStr("idkfa");
+        if (diff & 0x04U) enqueueDoomCheatStr(s_doomIsDoom2 ? "idclip" : "idspispopd");
+        if (diff & 0x08U) {
+            s_doomCheatQ[s_doomCheatLen++] = KEY_TAB;
+            enqueueDoomCheatStr("iddt");
+            s_doomCheatQ[s_doomCheatLen++] = KEY_TAB;
+        }
+    }
+
+    if (res < 0) {
+        return true; // Already auto-saved & faded out
+    }
+    if (res == 1) {
+        ov::pause();
+        const int slot = pickSlot("LOAD GAME (/GUNKYstuff/DOOM/SAVES)", true);
+        if (slot >= 0 && slotExists(slot)) {
             G_LoadGame(P_SaveGameFile(slot));
-        } else if (sel == 3) {
-            gaudio::runMenu();
-            continue;
-        } else if (sel == 4) {
-            return true;
         }
         ov::resume();
-        return false;
     }
+    return false;
 }
 
 void shutdownAndExit() {
     ov::end();
-    message("SAVING CONFIG...", nullptr, TFT_WHITE);
     icm_game_io_lock();
-    M_SaveDefaults();   // /doom/default.cfg + chocolate-doom.cfg
+    M_SaveDefaults();
     icm_game_io_unlock();
     DoomGlue_Shutdown();
     sa::exitToIcm67();
@@ -203,40 +252,68 @@ void shutdownAndExit() {
 
 void doomTask(void* arg) {
     (void)arg;
-    if (!sa::sdReady()) sa::fatalMessage("ESP-DOOM", "No microSD card detected", "Insert the card with /doom/*.wad");
+    if (!sa::sdReady()) sa::fatalMessage("ESP-DOOM", "No microSD card detected", "Insert SD with /GUNKYstuff/DOOM/*.WAD");
 
     static char* wads[kMaxWads];
+    static char* wadDirs[kMaxWads];
     int nWads = 0;
     {
         Spi2Guard guard(true);
-        if (!SD.exists("/doom")) SD.mkdir("/doom");
-        if (!SD.exists("/doom/saves")) SD.mkdir("/doom/saves");
-        File dir = SD.open("/doom");
-        if (dir && dir.isDirectory()) {
-            File f = dir.openNextFile();
-            while (f && nWads < kMaxWads) {
-                const char* nm = f.name();
-                const char* base = strrchr(nm, '/');
-                base = base ? base + 1 : nm;
-                const size_t n = strlen(base);
-                if (!f.isDirectory() && strncmp(base, "._", 2) != 0 && n > 4 && strcasecmp(base + n - 4, ".wad") == 0) {
-                    wads[nWads++] = strdup(base);
+        if (!SD.exists("/GUNKYstuff")) SD.mkdir("/GUNKYstuff");
+        if (!SD.exists("/GUNKYstuff/DOOM")) SD.mkdir("/GUNKYstuff/DOOM");
+        if (!SD.exists("/GUNKYstuff/DOOM/SAVES")) SD.mkdir("/GUNKYstuff/DOOM/SAVES");
+
+        static const char* const kDoomDirs[] = { "/GUNKYstuff/DOOM", "/doom" };
+        for (size_t d = 0U; d < 2U; ++d) {
+            if (!SD.exists(kDoomDirs[d])) continue;
+            File dir = SD.open(kDoomDirs[d]);
+            if (dir && dir.isDirectory()) {
+                File f = dir.openNextFile();
+                while (f && nWads < kMaxWads) {
+                    const char* nm = f.name();
+                    const char* base = strrchr(nm, '/');
+                    base = base ? base + 1 : nm;
+                    const size_t n = strlen(base);
+                    if (!f.isDirectory() && strncmp(base, "._", 2) != 0 && n > 4 && strcasecmp(base + n - 4, ".wad") == 0) {
+                        bool dup = false;
+                        for (int k = 0; k < nWads; ++k) {
+                            if (strcasecmp(wads[k], base) == 0) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            wads[nWads]    = strdup(base);
+                            wadDirs[nWads] = strdup(kDoomDirs[d]);
+                            nWads++;
+                        }
+                    }
+                    f.close();
+                    f = dir.openNextFile();
                 }
-                f.close();
-                f = dir.openNextFile();
+                if (f) f.close();
             }
-            if (f) f.close();
+            if (dir) dir.close();
         }
-        if (dir) dir.close();
     }
-    if (nWads == 0) sa::fatalMessage("ESP-DOOM", "No .wad file in /doom/", "Copy doom1.wad (or doom.wad / doom2.wad) to /doom/");
-    int pick = 0;
-    if (nWads > 1) {
-        pick = sa::pickFromList("ESP-DOOM - SELECT WAD", wads, nWads);
-        if (pick < 0) sa::exitToIcm67();
+    if (nWads == 0) sa::fatalMessage("DOOM", "No .WAD file in /GUNKYstuff/DOOM/", "Copy DOOM1.WAD / DOOM2.WAD / FREEDOOM1.WAD to /GUNKYstuff/DOOM/");
+    int pick = -1;
+    const char* preWad = icmHandoffCurrent().gameRomName;
+    if (preWad && preWad[0] != '\0') {
+        for (int i = 0; i < nWads; ++i) {
+            if (strcasecmp(wads[i], preWad) == 0) {
+                pick = i;
+                break;
+            }
+        }
     }
-    static char wadPath[96];
-    snprintf(wadPath, sizeof(wadPath), "/doom/%s", wads[pick]);
+    if (pick < 0) {
+        if (nWads == 1) {
+            pick = 0;
+        } else {
+            pick = sa::pickFromList("DOOM - SELECT WAD", wads, nWads);
+            if (pick < 0) sa::exitToIcm67();
+        }
+    }
+    static char wadPath[128];
+    snprintf(wadPath, sizeof(wadPath), "%s/%s", wadDirs[pick], wads[pick]);
 
     if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 6800000U) {
         sa::fatalMessage("ESP-DOOM", "Not enough free PSRAM (needs ~6.5 MB)");
@@ -264,24 +341,18 @@ void doomTask(void* arg) {
     // WAD / lump / savegame SD reads take icm_game_io_lock() inside the library (recursive),
     // so they interleave safely with the core-0 LCD DMA flush.
     DoomGlue_Begin(wadPath);
+    configdir   = const_cast<char*>("/sdcard/GUNKYstuff/DOOM/");
+    savegamedir = const_cast<char*>("/sdcard/GUNKYstuff/DOOM/SAVES/");
     if (key_nextweapon == 0) key_nextweapon = ']';
 
-    const uint8_t cheatMask = icmHandoffCurrent().doomCheatMask;
-    const bool isDoom2Wad = (strcasestr(wads[pick], "doom2") != nullptr) ||
-                            (strcasestr(wads[pick], "plutonia") != nullptr) ||
-                            (strcasestr(wads[pick], "tnt") != nullptr);
-    int      cheatQueue[64]{};
-    uint8_t  cheatLen        = 0U;
-    uint8_t  cheatPos        = 0U;
+    s_doomLiveCheatMask = icmHandoffCurrent().doomCheatMask;
+    s_doomIsDoom2 = (strcasestr(wads[pick], "doom2") != nullptr) ||
+                    (strcasestr(wads[pick], "plutonia") != nullptr) ||
+                    (strcasestr(wads[pick], "tnt") != nullptr) ||
+                    (strcasestr(wads[pick], "freedoom2") != nullptr);
     uint8_t  cheatTickDiv    = 0U;
     uint8_t  levelSettleTick = 0U;
     bool     wasInLevel      = false;
-    auto pushCheatStr = [&](const char* str) {
-        if (!str) return;
-        while (*str && cheatLen < 62U) {
-            cheatQueue[cheatLen++] = static_cast<unsigned char>(*str++);
-        }
-    };
 
     for (;;) {
         if (ov::takeMenuTap()) {
@@ -306,30 +377,30 @@ void doomTask(void* arg) {
         if (!inLevel) {
             wasInLevel      = false;
             levelSettleTick = 0U;
-            cheatPos        = cheatLen;
-        } else if (cheatMask != 0U && !wasInLevel && menuactive == 0U) {
+            s_doomCheatPos  = s_doomCheatLen;
+        } else if (s_doomLiveCheatMask != 0U && !wasInLevel && menuactive == 0U) {
             if (++levelSettleTick >= 18U) {
-                wasInLevel   = true;
-                cheatLen     = 0U;
-                cheatPos     = 0U;
-                cheatTickDiv = 0U;
-                if (cheatMask & ICM_DOOM_CHT_GOD)     pushCheatStr("iddqd");
-                if (cheatMask & ICM_DOOM_CHT_IDKFA)   pushCheatStr("idkfa");
-                else if (cheatMask & ICM_DOOM_CHT_IDFA) pushCheatStr("idfa");
-                if (cheatMask & ICM_DOOM_CHT_NOCLIP)  pushCheatStr(isDoom2Wad ? "idclip" : "idspispopd");
-                if (cheatMask & ICM_DOOM_CHT_AUTOMAP) {
-                    if (cheatLen + 10U <= 62U) {
-                        cheatQueue[cheatLen++] = KEY_TAB;
-                        pushCheatStr("iddt");
-                        pushCheatStr("iddt");
-                        cheatQueue[cheatLen++] = KEY_TAB;
+                wasInLevel     = true;
+                s_doomCheatLen = 0U;
+                s_doomCheatPos = 0U;
+                cheatTickDiv   = 0U;
+                if (s_doomLiveCheatMask & ICM_DOOM_CHT_GOD)     enqueueDoomCheatStr("iddqd");
+                if (s_doomLiveCheatMask & ICM_DOOM_CHT_IDKFA)   enqueueDoomCheatStr("idkfa");
+                else if (s_doomLiveCheatMask & ICM_DOOM_CHT_IDFA) enqueueDoomCheatStr("idfa");
+                if (s_doomLiveCheatMask & ICM_DOOM_CHT_NOCLIP)  enqueueDoomCheatStr(s_doomIsDoom2 ? "idclip" : "idspispopd");
+                if (s_doomLiveCheatMask & ICM_DOOM_CHT_AUTOMAP) {
+                    if (s_doomCheatLen + 10U <= 62U) {
+                        s_doomCheatQ[s_doomCheatLen++] = KEY_TAB;
+                        enqueueDoomCheatStr("iddt");
+                        enqueueDoomCheatStr("iddt");
+                        s_doomCheatQ[s_doomCheatLen++] = KEY_TAB;
                     }
                 }
             }
         }
-        if (cheatPos < cheatLen && menuactive == 0U) {
+        if (s_doomCheatPos < s_doomCheatLen && menuactive == 0U) {
             if ((++cheatTickDiv & 1U) == 0U) {
-                const int ck = cheatQueue[cheatPos++];
+                const int ck = s_doomCheatQ[s_doomCheatPos++];
                 postKey(true, ck);
                 postKey(false, ck);
             }

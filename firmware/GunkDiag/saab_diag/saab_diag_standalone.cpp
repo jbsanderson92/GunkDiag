@@ -22,6 +22,8 @@
 #include "../display_hw.h"
 #include "../err_notify.h"
 #include "../dtc_decoder.h"
+#include "../cim_12842079_cal_patch.h"
+#include "../flasher/flasher_transport.h"
 #include "saab_diag_engine.h"
 #include "saab_diag_standalone.h"
 
@@ -73,10 +75,12 @@ void sdsOnPacket(const IcmPacketHeader& hdr, const uint8_t* payload, void* ctx) 
                 IcmCanTxAckPayload ack{};
                 memcpy(&ack, payload, sizeof(ack));
                 saabDiagOnCanTxAck(ack);
+                flasherOnCanTxAck(ack);
             }
             break;
         case ICM_MSG_CAN_BITRATE:
             saabDiagOnBitrateReply(payload, hdr.payload_len);
+            flasherOnBitrateReply(payload, hdr.payload_len);
             break;
         case ICM_MSG_CAN_LOG_BATCH:
             if (hdr.payload_len >= 6U) {
@@ -92,6 +96,7 @@ void sdsOnPacket(const IcmPacketHeader& hdr, const uint8_t* payload, void* ctx) 
                     rec.flags  = ICM_UNPACK_SELF_TX(s_sdsBatch.records[i].id_dlc_flags) ? ICM_CAN_FLAG_SELF_TX : ICM_CAN_FLAG_NONE;
                     memcpy(rec.data, s_sdsBatch.records[i].data, 8U);
                     saabDiagOnCanRecord(rec);
+                    flasherOnCanRecord(rec);
                     if (rec.bus_id == ICM_BUS_IBUS && (rec.flags & ICM_CAN_FLAG_SELF_TX) == 0U &&
                         (rec.can_id == 0x247U || rec.can_id == 0x101U)) {
                         icm2CoexistTeeToolIbusTx(rec.can_id, rec.dlc, rec.data);
@@ -111,6 +116,7 @@ void sdsOnPacket(const IcmPacketHeader& hdr, const uint8_t* payload, void* ctx) 
                 rec.flags  = f.frame_flags;
                 memcpy(rec.data, f.data, 8U);
                 saabDiagOnCanRecord(rec);
+                flasherOnCanRecord(rec);
                 if (rec.bus_id == ICM_BUS_IBUS && (rec.flags & ICM_CAN_FLAG_SELF_TX) == 0U &&
                     (rec.can_id == 0x247U || rec.can_id == 0x101U)) {
                     icm2CoexistTeeToolIbusTx(rec.can_id, rec.dlc, rec.data);
@@ -184,6 +190,7 @@ void sdsUartTask(void* arg) {
         }
         s_sdsRouter->poll(sdsOnPacket, nullptr);
         saabDiagServiceUart(*s_sdsRouter);
+        flasherServiceUart(*s_sdsRouter);
         if (!s_sdsReleaseSafe && sa::sdReady()) {
             // Diagnostic-safe isolation: no periodic 0x627/0x310 VNMF frames during SAAB DIAG.
             icm2CoexistTick(false, true);
@@ -193,8 +200,8 @@ void sdsUartTask(void* arg) {
         const uint32_t now     = millis();
         const bool flashSafe   = !s_sdsReleaseSafe;   // asserted from entry until EXIT
         const uint8_t mask     = static_cast<uint8_t>(
-            (saabDiagBusStreamWanted(ICM_BUS_PBUS) ? static_cast<uint8_t>(ICM_HB_FLG_STREAM_PBUS) : 0U) |
-            (saabDiagBusStreamWanted(ICM_BUS_IBUS) ? static_cast<uint8_t>(ICM_HB_FLG_STREAM_IBUS) : 0U) |
+            ((saabDiagBusStreamWanted(ICM_BUS_PBUS) || flasherBusStreamWanted(ICM_BUS_PBUS)) ? static_cast<uint8_t>(ICM_HB_FLG_STREAM_PBUS) : 0U) |
+            ((saabDiagBusStreamWanted(ICM_BUS_IBUS) || flasherBusStreamWanted(ICM_BUS_IBUS)) ? static_cast<uint8_t>(ICM_HB_FLG_STREAM_IBUS) : 0U) |
             (flashSafe ? static_cast<uint8_t>(ICM_HB_FLG_FLASH_SAFE) : 0U));
         if (mask != prevMask || (now - lastHbMs) >= 250UL) {
             prevMask = mask;
@@ -286,7 +293,7 @@ SaabDiagLaunchRole saabDiagUiGetLaunchRole() {
 const char* saabDiagUiShellHeaderTitle() {
     switch (s_sdsLaunchRole) {
         case SAAB_ROLE_MARRIAGE:
-        case SAAB_ROLE_KEYS:        return "CIM ADJUSTMENT";
+        case SAAB_ROLE_KEYS:        return CIM_UI_APP_TITLE;
         case SAAB_ROLE_DIAG:
         default:                    return "GUNK DIAGNOSTICS";
     }
@@ -314,14 +321,14 @@ void saabDiagStandaloneRun(IcmLinkPort* c6Port, IcmRouter* router, SaabDiagLaunc
     } else {
         icm2CoexistAttachRouter(s_sdsRouter, false);
     }
-    xTaskCreatePinnedToCore(sdsUartTask, "SA_DiagUart", 8192, nullptr, 22, &g_taskHandleUart, 0);
+    xTaskCreatePinnedToCore(sdsUartTask, "SA_DiagUart", 16384, nullptr, 22, &g_taskHandleUart, 0);
 
     // Wait for initial touch release so the LAUNCH confirmation tap cannot bounce into EXIT
     sa::waitRelease(500UL);
     initTouchNav();
     initIcm2UiShell(ICM2_SHELL_SAAB_DIAG);
     icm2UiSetShellExitHandler(sdsShellExit);
-    const BaseType_t okTouch = xTaskCreatePinnedToCore(taskInputTouch, "SA_Touch", 8192, nullptr, 16, &g_taskHandleTouch, 1);
+    const BaseType_t okTouch = xTaskCreatePinnedToCore(taskInputTouch, "SA_Touch", 16384, nullptr, 16, &g_taskHandleTouch, 1);
     const bool okUi          = icmSpawnStaticUiRenderTask("SA_DiagUi");
     if (okTouch != pdPASS || !okUi || !g_displayHw.spriteReady()) {
         Serial.printf("[SAAB_DIAG] spawn/sprite fault: okTouch=%d okUi=%u sprite=%u heapInt=%lu\n",

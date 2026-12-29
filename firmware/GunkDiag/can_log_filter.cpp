@@ -6,6 +6,7 @@
 #ifdef ARDUINO
 #include <Arduino.h>
 #include "sd_compat.h"
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include "sd_logger.h"
 #include "shared_state.h"
@@ -15,7 +16,7 @@ namespace {
 
 static const SaabCanPreset kSaabCanPresets[] = {
     { "ECM  7E0/7E8/5E8",      "P-BUS · Trionic 8 Diag + UUDT",   ICM_BUS_PBUS, 3U, { 0x7E0, 0x7E8, 0x5E8, 0, 0, 0 } },
-    { "CIM  245/645/545",      "P-BUS · Steering Column Module",  ICM_BUS_PBUS, 3U, { 0x245, 0x645, 0x545, 0, 0, 0 } },
+    { "CIM  245/645/646/545",  "P-BUS · Steering Column Module",  ICM_BUS_PBUS, 4U, { 0x245, 0x645, 0x646, 0x545, 0, 0 } },
     { "BCM  242/642/542",      "P-BUS · Body Control Diag",       ICM_BUS_PBUS, 3U, { 0x242, 0x642, 0x542, 0, 0, 0 } },
     { "ESP  243/643/543",      "P-BUS · ABS / TCS / ESP Diag",    ICM_BUS_PBUS, 3U, { 0x243, 0x643, 0x543, 0, 0, 0 } },
     { "TCM  7E1/7E9/5E9",      "P-BUS · Auto Trans Diag + UUDT",  ICM_BUS_PBUS, 3U, { 0x7E1, 0x7E9, 0x5E9, 0, 0, 0 } },
@@ -30,11 +31,19 @@ static const SaabCanPreset kSaabCanPresets[] = {
 
 constexpr size_t kPresetCount = sizeof(kSaabCanPresets) / sizeof(kSaabCanPresets[0]);
 
+#ifdef ARDUINO
+EXT_RAM_BSS_ATTR CanLogFilterConfig g_cfg;
+#else
 CanLogFilterConfig g_cfg{};
+#endif
 bool               g_inited       = false;
 volatile bool      g_uiLiveActive = false;
 
+#ifdef ARDUINO
+EXT_RAM_BSS_ATTR CanLiveFrameEntry  g_liveRing[CAN_FILT_LIVE_CAP];
+#else
 CanLiveFrameEntry  g_liveRing[CAN_FILT_LIVE_CAP]{};
+#endif
 uint8_t            g_liveHead     = 0U;   // index where next entry will be written
 uint8_t            g_liveCount    = 0U;
 volatile uint32_t  g_matchedPbus  = 0U;
@@ -490,7 +499,7 @@ bool canLogFilterLoadFromSd() {
             f.close();
             return false;
         }
-        nRead = f.read(reinterpret_cast<uint8_t*>(jb.p), fsz);
+        nRead = boardHalSdReadChunked(f, reinterpret_cast<uint8_t*>(jb.p), fsz);
         f.close();
     }
     if (nRead == 0U) return false;
@@ -534,7 +543,7 @@ bool canLogFilterSaveToSd() {
         heap_caps_free(jsonOut);
         return false;
     }
-    const size_t w = f.write(reinterpret_cast<const uint8_t*>(jsonOut), len);
+    const size_t w = boardHalSdWriteChunked(f, reinterpret_cast<const uint8_t*>(jsonOut), len);
     f.flush();
     f.close();
     heap_caps_free(jsonOut);

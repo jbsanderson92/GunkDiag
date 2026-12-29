@@ -149,7 +149,9 @@ bool sduiHitCardRightBtn(int16_t x, int16_t y) {
 }
 
 void sduiRequestExitShell() {
-    openConfirm(UI_CONFIRM_EXIT, UI_ACT_EXIT_SHELL, saabDiagUiShellHeaderTitle());
+    g_ui.pendingAction    = UI_ACT_EXIT_SHELL;
+    g_ui.pendingFrameDone = false;
+    markDirtyAll();
 }
 
 // ---- Footer Action Button Geometry (sits cleanly between [<] and [>]) -------
@@ -176,7 +178,7 @@ bool sduiHitRightFootBtn(int16_t x, int16_t y) {
            x >= SDUI_FOOT_X1 && x <= (SDUI_FOOT_X1 + SDUI_FOOT_W);
 }
 
-// Forward declarations for standalone CIM Adjustment / CIM Adjustment UI fragment
+// Forward declarations for standalone CIM Adjustment / Bench Toolbox UI fragment
 const char* sduiSecTitle(ScreenId scr);
 int      sduiSecListTop(ScreenId scr);
 int      sduiSecRowHeight(ScreenId scr);
@@ -340,7 +342,18 @@ void saabDiagUiOnLeaveScreen(ScreenId leaving) {
     } else if (leaving == SCR_SAAB_DIAG_HOME) {
         s_sdui.homeTab      = 0U;
         s_sdui.secWizMode   = 0U;
-        saabDiagExitSession();
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+        if (g_ui.shellApp == UI_SHELL_NONE) {
+            saabDiagExitSessionAndFreePsram();
+            if (s_sdui.cache) {
+                heap_caps_free(s_sdui.cache);
+                s_sdui.cache = nullptr;
+            }
+        } else
+#endif
+        {
+            saabDiagExitSession();
+        }
     }
 }
 

@@ -1,21 +1,21 @@
 #pragma once
 // =============================================================================
-// sec_vault.h - tech2.bin-Derived GMLAN $27 Security Cipher Vault (OPI PSRAM)
+// sec_vault.h - Internal NVS + SD GMLAN $27 Security Cipher Vault (OPI PSRAM)
 // -----------------------------------------------------------------------------
-// Generates /SECURITY/sec_vault.bin ONLY when a mounted tech2.bin on MicroSD
-// holds a valid TIS2000 / GlobalTIS Security Access (POST_AUTH) authorization
-// block @ 0x00FE0000. Keeps raw $27 4-round seed-key tables out of firmware
-// when ICM_ENABLE_SAS_GRANT == 0.
+// Supports on-device hardware-salted SCV1 generation into internal sec_nvs
+// (0xFE0000, 64 KB) from USB-collected files (COLLECT_FILES.BAT / GUNK_SETUP)
+// or MicroSD (/SECURITY/* and /tech2/tech2.bin), working even with no MicroSD
+// card inserted once provisioned.
 // =============================================================================
 #include <Arduino.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "build_profile.h"
 
-static constexpr const char* SEC_VAULT_DIR             = "/SECURITY";
-static constexpr const char* SEC_VAULT_BACKUPS_DIR     = "/SECURITY/BACKUPS";
-static constexpr const char* SEC_VAULT_PATH            = "/SECURITY/sec_vault.bin";
-static constexpr const char* SEC_VAULT_EXT_TABLES_PATH = "/SECURITY/sec_tables.bin";
+static constexpr const char* SEC_VAULT_DIR             = "/GUNKYstuff/SECURITY";
+static constexpr const char* SEC_VAULT_BACKUPS_DIR     = "/GUNKYstuff/SECURITY/BACKUPS";
+static constexpr const char* SEC_VAULT_PATH            = "/GUNKYstuff/SECURITY/sec_vault.bin";
+static constexpr const char* SEC_VAULT_EXT_TABLES_PATH = "/GUNKYstuff/SECURITY/sec_tables.bin";
 
 static constexpr uint32_t SEC_VAULT_MAGIC        = 0x31564353UL; // 'SCV1'
 static constexpr uint16_t SEC_VAULT_VERSION      = 0x0001U;
@@ -26,10 +26,12 @@ static constexpr size_t   SEC_TECH2_CH_COUNT     = 193U;
 static constexpr size_t   SEC_TECH2_CH_STRIDE    = 52U;
 static constexpr size_t   SEC_EXT_TABLES_BYTES   = 3U * 256U * 13U; // 9984 B
 
-static constexpr uint16_t SEC_VAULT_FLG_AUTHORIZED = (1U << 0);
-static constexpr uint16_t SEC_VAULT_FLG_68K_OK     = (1U << 1);
-static constexpr uint16_t SEC_VAULT_FLG_CH_OK      = (1U << 2);
-static constexpr uint16_t SEC_VAULT_FLG_EXT_TABLES = (1U << 3);
+static constexpr uint16_t SEC_VAULT_FLG_AUTHORIZED   = (1U << 0);
+static constexpr uint16_t SEC_VAULT_FLG_68K_OK       = (1U << 1);
+static constexpr uint16_t SEC_VAULT_FLG_CH_OK        = (1U << 2);
+static constexpr uint16_t SEC_VAULT_FLG_EXT_TABLES   = (1U << 3);
+static constexpr uint16_t SEC_VAULT_FLG_NVS_OFFLINE  = (1U << 4);
+static constexpr uint16_t SEC_VAULT_FLG_RAW_USB_PIPE = (1U << 5);
 
 struct __attribute__((packed)) SecVaultChannelRec {
     uint16_t reqId;
@@ -77,7 +79,23 @@ struct SecVaultStatus {
     char     bannerSub[88];
 };
 
-// Decode Saab / ISO 3779 10th VIN character (vin[9]) to 4-digit model year (0 if unknown)
+enum SecVaultActiveSource : uint8_t {
+    SEC_SRC_NONE         = 0,
+    SEC_SRC_INTERNAL_NVS = 1,
+    SEC_SRC_SD_FALLBACK  = 2
+};
+
+struct SecNvsDiagInfo {
+    bool                 nvsConfigured;
+    bool                 hasExtTables;
+    uint32_t             storedBytes;
+    uint16_t             channelCount;
+    uint8_t              solvedSeeds;
+    SecVaultActiveSource activeSource;
+    uint32_t             hwSalt;
+};
+
+// Decode ISO 3779 10th VIN character (vin[9]) to 4-digit model year (0 if unknown)
 inline uint16_t secDecodeSaabVinYear(char c) {
     if (c >= '1' && c <= '9') return static_cast<uint16_t>(2000U + static_cast<uint16_t>(c - '0'));
     switch (c) {
@@ -94,33 +112,40 @@ inline uint16_t secDecodeSaabVinYear(char c) {
     }
 }
 
-// Strict check whether a 714-byte SSA block holds a valid TIS/GlobalTIS POST_AUTH grant
 bool secVaultIsSsaAuthorized(const uint8_t* ssa714,
                              uint8_t* outSolved = nullptr,
                              uint8_t* outVinCount = nullptr);
 
-// Inspect mounted tech2.bin on SD and generate /SECURITY/sec_vault.bin ONLY if authorized.
-// If tech2.bin has NO valid Security Access, does NOT generate sec_vault.bin (and invalidates stale vault).
-// NoLock variant requires caller to hold Spi2Guard.
 bool secVaultSyncFromTech2NoLock(SecVaultStatus& outStatus, const char* explicitCardPath = nullptr);
 bool secVaultSyncFromTech2(SecVaultStatus& outStatus, const char* explicitCardPath = nullptr);
 
-// Check whether /SECURITY/sec_vault.bin is present, valid, and loaded into OPI PSRAM.
 bool secVaultEnsureLoaded(char* errOut = nullptr, size_t errCap = 0U);
 void secVaultInvalidateCache();
 
-// Read cached or on-disk vault metadata without touching tech2.bin.
 bool secVaultGetCachedStatus(SecVaultStatus& outStatus);
-
-// Look up a 4-char IMMO/INFO PIN for vin17 from the authorized SAS VIN tuples inside sec_vault.bin.
 bool secVaultLookupVinPins(const char* vin17, char immoOut[4], char infoOut[4]);
-
-// Resolve ECU channel $27 algoId extracted from tech2.bin @ 0x005D28FE (returns 0 if not matched).
 uint16_t secVaultLookupChannelAlgo(uint16_t reqId, uint16_t respId, uint8_t reqLevel = 0x01U);
 
-// Compute GMLAN $27 16-bit key for (seed, algoId).
-// - When ICM_ENABLE_SAS_GRANT == 0: strictly routes through PSRAM /SECURITY/sec_vault.bin.
-//   Sets errOut = "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN" if vault hasn't been generated.
-// - When ICM_ENABLE_SAS_GRANT == 1: prefers vault if loaded, with internal SsaRecordFmt fallback.
 bool secVaultCalcSeedKey(uint16_t seed, uint16_t algoId, uint16_t& keyOut,
                          char* errOut = nullptr, size_t errCap = 0U);
+
+uint32_t secVaultDeviceSalt();
+bool     secVaultImportBufferToNvs(const uint8_t* rawBuf, size_t rawLen, char* msgOut = nullptr, size_t msgCap = 0U);
+bool     secVaultClearNvs();
+
+// Structural 11-opcode detector for contiguous 3 x 256 x 13 (9,984 B) step tables
+bool     secFindContiguousStepTables9984(const uint8_t* buf, size_t len, size_t& outOffset);
+
+// On-device hardware-salted SCV1 builder + NVS writer (used by USB File Collector & SD Builder)
+bool     secVaultAssembleAndSaveToNvs(const uint8_t* extTables9984,
+                                      const uint8_t* ssa714,
+                                      const uint8_t* solver68k66,
+                                      const SecVaultChannelRec* channels,
+                                      uint16_t channelCount,
+                                      char* msgOut = nullptr,
+                                      size_t msgCap = 0U);
+
+// Dedicated Offline NVS Setup submenu operations
+void     secVaultQueryNvsDiag(SecNvsDiagInfo& out);
+bool     secVaultBuildNvsFromSd(char* msgOut, size_t msgCap);
+bool     secVaultVerifyNvsCache(char* msgOut, size_t msgCap);

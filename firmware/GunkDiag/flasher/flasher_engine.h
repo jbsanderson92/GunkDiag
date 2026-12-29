@@ -23,6 +23,7 @@
 #include "flasher_log.h"
 #include "flasher_transport.h"
 
+class GdBlkxStream;
 enum FlashMode : uint8_t {
     FLASH_MODE_READ_BACKUP = 0,
     FLASH_MODE_DRY_RUN     = 1,
@@ -181,6 +182,12 @@ private:
 
     FlashReqResult doRequest(const uint8_t* req, size_t len, uint32_t p2StarMs = 0,
                              bool functional = false, uint32_t p2Ms = 0);
+    // BLKX windowed $36 stream (GunkDong buffered BLE only): per-block CRC16 + ACK window on the
+    // C6, autonomous $3E hold-alive on BLE loss, resume from the last ECU-acknowledged block.
+    bool           blkTd36Active();
+    FlashReqResult blkTd36Push(size_t n, uint32_t tagAddr);
+    bool           blkTd36Finish(const char* label);
+    void           blkTd36Abort();
     bool gmlanRequest(const uint8_t* req, size_t len, const char* what,
                       uint32_t p2StarMs = 0, bool functional = false, uint32_t p2Ms = 0);
     void sleepWithKeepAlive(uint32_t ms);
@@ -223,6 +230,8 @@ private:
     uint8_t*              reqBuf_    = nullptr;   // PSRAM work buffers (allocated per job)
     uint8_t*              respBuf_   = nullptr;
     size_t                respLen_   = 0;
+    GdBlkxStream*         blkStream_ = nullptr;   // lazily created, reused per $36 loop
+    bool                  blkStreamFailed_ = false;
 };
 
 GmlanFlashEngine& flasherEngine();

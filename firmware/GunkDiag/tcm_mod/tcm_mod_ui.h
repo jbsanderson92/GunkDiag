@@ -17,6 +17,7 @@ bool        tcmModUiKeepAwake(ScreenId scr);
 const char* tcmModUiTitle(ScreenId scr);
 
 void        tcmModUiStartRoot(const VehicleStateSnapshot& st);
+void        tcmModUiCloseInProcess();
 void        tcmModUiNextTab();
 int         tcmModUiItemCount(ScreenId scr);
 int         tcmModUiRowHeight(ScreenId scr);

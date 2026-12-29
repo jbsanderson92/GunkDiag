@@ -11,6 +11,7 @@
 
 #include <Arduino.h>
 #include <LovyanGFX.hpp>
+#include "../build_profile.h"
 
 // ---- Flash-budget feature flags (keep the huge_app image safely < 95 % of 3 MB) ----------
 #ifndef ICM_ENABLE_CUBEBOY
@@ -21,6 +22,9 @@
 #endif
 #ifndef ICM_ENABLE_OPENLARA
 #define ICM_ENABLE_OPENLARA  1   // Priority 3 - ESP-LARA (OpenLara software renderer)
+#endif
+#ifndef ICM_ENABLE_MICROTHEFT
+#define ICM_ENABLE_MICROTHEFT 0  // Priority 4 - Gunk City 3D (P4 Native HD 60 FPS)
 #endif
 
 class IcmLinkPort;
@@ -113,6 +117,7 @@ void wisStandaloneRun();
 void gameCubeBoyRun();
 void gameDoomRun();
 void gameOpenLaraRun();
+void gameMicroTheftRun();
 
 // GAMES submenu helpers for the ICM67 UI (only enabled games are listed)
 int         gamesEnabledCount();

@@ -32,6 +32,7 @@ const char* flasherUiTitle(ScreenId scr);
 
 // ---- Actions -------------------------------------------------------------------------
 void flasherUiEnterBrowser();                                     // espTECH32 > FLASHER
+void flasherUiCloseInProcess();
 int  flasherUiBuildBrowserRows(MenuRow* rows, int maxRows);
 void flasherUiActivateBrowserRow(int idx);
 void flasherUiActivateDetail(int idx, const VehicleStateSnapshot& st);

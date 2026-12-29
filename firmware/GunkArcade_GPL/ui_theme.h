@@ -5,7 +5,7 @@
 #include <LovyanGFX.hpp>
 #include <stdint.h>
 
-constexpr uint8_t THEME_PRESET_COUNT = 6U;
+constexpr uint8_t THEME_PRESET_COUNT = 5U;
 
 enum NavTouchColorId : uint8_t {
     NAV_TCOL_CURRENT      = 0, // Dynamically inherits active THEME -> COLOR

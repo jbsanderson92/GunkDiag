@@ -127,12 +127,18 @@ public:
         return false;
     }
 
-    // ISO 14230 K-Line controls (OBD Pin 7 or Pin 8 at 10,400 baud)
+    // ISO 14230 K-Line / Saab KW82 controls (OBD Pin 7 or Pin 8)
     virtual bool klineSelectPin(uint8_t obdPin) = 0;
     virtual void klineSetTxPinLevel(bool highLevel) = 0; // Direct GPIO bit-bang for 25ms Fast-Init & 5-Baud Init
     virtual bool klineBeginUart(uint32_t baudRate) = 0;
     virtual void klineFlushRx() = 0;
     virtual bool klineWriteBytes(const uint8_t* buf, size_t len) = 0;
+    virtual bool klineFiveBaudInitHw(uint8_t obdPin, uint8_t targetAddr, uint32_t baudRate,
+                                     uint8_t& outKw1, uint8_t& outKw2) {
+        (void)obdPin; (void)targetAddr; (void)baudRate;
+        outKw1 = 0U; outKw2 = 0U;
+        return false;
+    }
     virtual int  klineReadByte(uint32_t timeoutMs) = 0;  // Returns 0..255 or -1 on timeout
 };
 
@@ -163,7 +169,7 @@ public:
     static constexpr uint8_t  FC_STMIN_IBUS             = FC_STMIN_IBUS_BYTE;
     static constexpr uint32_t CF_FLOOR_PBUS_US          = 1500;  // Minimum outbound CF spacing 1.5 ms on P-Bus
     static constexpr uint32_t CF_FLOOR_IBUS_US          = 5000;  // Minimum outbound CF spacing 5.0 ms on I-Bus
-    static constexpr uint32_t EEP_POST_WRITE_SETTLE_MS  = 45;    // CIM NVM post-write EWDS settle pause
+    static constexpr uint32_t EEP_POST_WRITE_SETTLE_MS  = 45;    // 93LC66A post-write EWDS settle pause
     static constexpr uint32_t DEFAULT_KEEPALIVE_MS      = 2500;
     static constexpr uint32_t ACTUATOR_KEEPALIVE_MS     = 2000;
 
@@ -336,7 +342,7 @@ public:
             }
         }
 
-        // Step C: Probe 10.4 kbps ISO 14230 K-Line Pin 8 (DICE 0x41 / TWICE 0x43) & Pin 7 (Trionic 7 0x11)
+        // Step C: Probe K-Line Pin 8 (DICE 0x41 / TWICE 0x43 via KWP2000 or 9600-baud KW82) & Pin 7 (Trionic 7 0x11)
         const struct { uint8_t pin; BusType bus; uint8_t addr; } kProbes[] = {
             { 8, BusType::KLINE_PIN8, 0x41 },
             { 8, BusType::KLINE_PIN8, 0x43 },
@@ -349,6 +355,17 @@ public:
                     char vinBuf[18] = {0};
                     memcpy(vinBuf, &rx[2], 17);
                     if (decodeVinToEra(vinBuf, false)) return detectedEra_;
+                }
+            } else if (kProbes[i].pin == 8U && kw82FiveBaudInit(kProbes[i].addr, 9600)) {
+                const uint8_t kw82VinCmd[2] = { 0x1A, 0x90 };
+                if (kw82Transceive(kw82VinCmd, 2, rx, rxLen, 550) && rxLen >= 18) {
+                    for (size_t p = 0; p + 17 <= rxLen; ++p) {
+                        if (rx[p] == 'Y' && rx[p + 1] == 'S' && rx[p + 2] == '3') {
+                            char vinBuf[18] = {0};
+                            memcpy(vinBuf, &rx[p], 17);
+                            if (decodeVinToEra(vinBuf, false)) return detectedEra_;
+                        }
+                    }
                 }
             }
         }
@@ -701,6 +718,11 @@ public:
     }
 
     bool kwpFiveBaudInit(uint8_t targetAddr) {
+        uint8_t hwKw1 = 0U, hwKw2 = 0U;
+        if (hal_.klineFiveBaudInitHw(activeObdPin_, targetAddr, 10400UL, hwKw1, hwKw2)) {
+            lastTxTimestampMs_ = hal_.millisNow();
+            return ((hwKw2 & 0x7FU) != 0x02U); // KW2000 / ISO9141 (non-KW82)
+        }
         if (!hal_.klineSelectPin(activeObdPin_)) return false;
         hal_.klineSetTxPinLevel(true);
         hal_.delayMs(300);
@@ -730,6 +752,60 @@ public:
         int invAddr = hal_.klineReadByte(250);
         lastTxTimestampMs_ = hal_.millisNow();
         return (invAddr == static_cast<int>(static_cast<uint8_t>(~targetAddr)));
+    }
+
+    // Saab OG 9-5 (1998-2010) & OG 9-3 (1998-2002) Pin-8 / Pin-7 KW82 5-Baud Init & Framing
+    bool kw82FiveBaudInit(uint8_t targetAddr, uint32_t baud = 9600UL) {
+        uint8_t hwKw1 = 0U, hwKw2 = 0U;
+        if (!hal_.klineFiveBaudInitHw(activeObdPin_, targetAddr, baud, hwKw1, hwKw2)) {
+            return false;
+        }
+        lastTxTimestampMs_ = hal_.millisNow();
+        // Drain initial KW82 ECU ID block if streamed right after ~KB2 and send 0xA9 heartbeat ACK
+        uint8_t idDummy[48]{};
+        size_t idLen = 0U;
+        const uint8_t ackCmd[1] = { 0xA9U };
+        (void)kw82Transceive(ackCmd, 1U, idDummy, idLen, 300U);
+        return true;
+    }
+
+    bool kw82Transceive(const uint8_t* cmd, size_t cmdLen, uint8_t* rxPay, size_t& rxPayLen, uint32_t timeoutMs = 600U) {
+        rxPayLen = 0U;
+        if (!cmd || cmdLen == 0U || cmdLen > 60U || !rxPay) return false;
+        uint8_t tx[64]{};
+        tx[0] = static_cast<uint8_t>(0x80U | (cmdLen + 1U));
+        memcpy(&tx[1], cmd, cmdLen);
+        uint8_t sum = 0U;
+        for (size_t i = 0U; i < cmdLen + 1U; ++i) sum = static_cast<uint8_t>(sum + tx[i]);
+        tx[cmdLen + 1U] = static_cast<uint8_t>(~sum);
+
+        hal_.klineFlushRx();
+        if (!hal_.klineWriteBytes(tx, cmdLen + 2U)) return false;
+        lastTxTimestampMs_ = hal_.millisNow();
+
+        const uint32_t dl = hal_.millisNow() + timeoutMs;
+        while (static_cast<int32_t>(dl - hal_.millisNow()) > 0) {
+            int hdr = hal_.klineReadByte(100);
+            if (hdr < 0 || (hdr & 0x80) == 0) continue;
+            const size_t rem = static_cast<size_t>(hdr & 0x7F);
+            if (rem == 0U || rem > 63U) continue;
+            uint8_t buf[64]{};
+            uint8_t rsum = static_cast<uint8_t>(hdr);
+            bool okBytes = true;
+            for (size_t i = 0U; i < rem; ++i) {
+                int b = hal_.klineReadByte(70);
+                if (b < 0) { okBytes = false; break; }
+                buf[i] = static_cast<uint8_t>(b);
+                if (i + 1U < rem) rsum = static_cast<uint8_t>(rsum + buf[i]);
+            }
+            if (!okBytes) return false;
+            if (buf[rem - 1U] == static_cast<uint8_t>(~rsum) || buf[rem - 1U] == rsum) {
+                rxPayLen = rem - 1U;
+                if (rxPayLen > 0U) memcpy(rxPay, buf, rxPayLen);
+                return true;
+            }
+        }
+        return false;
     }
 
     bool kwpTransceive(const uint8_t* pdu, size_t pduLen, uint8_t* rxPdu, size_t& rxPduLen, uint32_t timeoutMs = DEFAULT_RX_TIMEOUT_MS) {
@@ -1514,7 +1590,7 @@ public:
             return out;
         }
 
-        // Allow CIM NVM / EEPROM EWDS post-write settle before $1A readback verification
+        // Allow 93LC66A / EEPROM EWDS post-write settle before $1A readback verification
         hal_.delayMs(EEP_POST_WRITE_SETTLE_MS);
 
         // Step 4: Post-write $1A readback verification

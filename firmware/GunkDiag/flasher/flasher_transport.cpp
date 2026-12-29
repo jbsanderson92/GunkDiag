@@ -30,6 +30,7 @@ std::atomic<IsoTpFlashTransport*> g_activeTransport{nullptr};
 std::atomic<uint8_t>              g_sessionBus{0};
 std::atomic<QueueHandle_t>        g_uartTxQ{nullptr};
 std::atomic<QueueHandle_t>        g_bitrateReplyQ{nullptr};
+std::atomic<FlashIsoTpOffloadFn>  g_isoOffload{nullptr};
 
 struct FlasherUartPkt {
     uint8_t dst;
@@ -72,6 +73,9 @@ VehicleStateSnapshot s_portSnap{};   // only touched by the (single) flasher ses
 // =============================================================================
 // Helpers
 // =============================================================================
+void flasherSetIsoTpOffload(FlashIsoTpOffloadFn fn) {
+    g_isoOffload.store(fn, std::memory_order_release);
+}
 const char* flasherReqResultStr(FlashReqResult r) {
     switch (r) {
         case FLASH_REQ_OK:       return "OK";
@@ -363,6 +367,9 @@ void IsoTpFlashTransport::onRxFrame(uint8_t busId, uint16_t canId, const uint8_t
     if (!active_ || !rxQ_ || busId != cfg_.busId || !data) return;
     busTrafficSeen_ = busTrafficSeen_ + 1U;
     if (canId != cfg_.rxId) {
+        if (busId == ICM_BUS_PBUS && cfg_.rxId == 0x645U && canId == 0x646U) {
+            return;   // CIM M16C RAM applet 0x646 burst stream
+        }
         // Silently ignore sibling ECU replies to functional $28 (0x68), $20 (0x60), $3E (0x7E), and $A5 (0xE5) broadcasts.
         const uint8_t sfLen = ((data[0] & 0xF0U) == 0x00U) ? (data[0] & 0x0FU) : 0U;
         const bool isBroadcastReply =

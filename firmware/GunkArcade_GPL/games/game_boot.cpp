@@ -5,6 +5,7 @@
 
 #include "../sd_compat.h"
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
 #include <new>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -350,6 +351,9 @@ void runInTask(void (*fn)(void*), const char* name, uint32_t stackBytes, void* a
     // Internal DRAM that must stay free after the stack: ESP-IDF keeps every malloc <= 4 KB in
     // internal RAM (engine small objects), plus the I2S DMA ring and the 8 KB engine audio task.
     constexpr uint32_t kInternalHeadroom = 48UL * 1024UL;
+    if (esp_task_wdt_status(nullptr) == ESP_OK) {
+        (void)esp_task_wdt_delete(nullptr);
+    }
     s_hostTask = xTaskGetCurrentTaskHandle();
     TaskHandle_t h = nullptr;
     const uint32_t intLargest =
@@ -389,14 +393,17 @@ void runInTask(void (*fn)(void*), const char* name, uint32_t stackBytes, void* a
 namespace {
 struct GameEntry { const char* name; uint8_t target; };
 const GameEntry kGames[] = {
-#if ICM_ENABLE_CUBEBOY || ICM_LIST_OTA_ARCADE
-    { "CUBE-BOY", ICM_BOOT_GAME_CUBEBOY },
-#endif
 #if ICM_ENABLE_DOOM || ICM_LIST_OTA_ARCADE
-    { "ESP-DOOM", ICM_BOOT_GAME_DOOM },
+    { "FREEDOOM", ICM_BOOT_GAME_DOOM },
 #endif
-#if ICM_ENABLE_OPENLARA
-    { "OPENLARA", ICM_BOOT_GAME_OPENLARA },
+#if ICM_ENABLE_OPENLARA || ICM_LIST_OTA_ARCADE
+    { "OPENLARA (.PHD ENGINE)", ICM_BOOT_GAME_OPENLARA },
+#endif
+#if ICM_ENABLE_CUBEBOY || ICM_LIST_OTA_ARCADE
+    { "CUBEBOY (8-BIT HANDHELD)", ICM_BOOT_GAME_CUBEBOY },
+#endif
+#if ICM_ENABLE_MICROTHEFT || ICM_LIST_OTA_ARCADE
+    { "GUNK CITY 3D", ICM_BOOT_GAME_MICROTHEFT },
 #endif
     { nullptr, 0U }
 };
@@ -434,11 +441,20 @@ bool gamesLaunchAllowed(const VehicleStateSnapshot& st, const char*& reason) {
 
 void standaloneDispatch(uint8_t target, IcmLinkPort* c6Port, IcmRouter* router) {
     switch (target) {
+#if !defined(GUNKARCADE_STANDALONE)
+        case ICM_BOOT_FLASHER:
+            standaloneFlasherRun(c6Port, router);
+            break;
+        case ICM_BOOT_WIS:
+            wisStandaloneRun();
+            break;
+#else
         case ICM_BOOT_FLASHER:
         case ICM_BOOT_WIS:
             (void)c6Port;
             (void)router;
             break;
+#endif
 #if ICM_ENABLE_CUBEBOY
         case ICM_BOOT_GAME_CUBEBOY:
             gameCubeBoyRun();
@@ -452,6 +468,11 @@ void standaloneDispatch(uint8_t target, IcmLinkPort* c6Port, IcmRouter* router) 
 #if ICM_ENABLE_OPENLARA
         case ICM_BOOT_GAME_OPENLARA:
             gameOpenLaraRun();
+            break;
+#endif
+#if ICM_ENABLE_MICROTHEFT
+        case ICM_BOOT_GAME_MICROTHEFT:
+            gameMicroTheftRun();
             break;
 #endif
         default:

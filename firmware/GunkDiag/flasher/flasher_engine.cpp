@@ -2,7 +2,11 @@
 // flasher_engine.cpp - GMLAN service programming state machine
 // =============================================================================
 #include "flasher_engine.h"
-
+#include "../gunk_boot_crc_guard.h"
+#include "../gunk_v245_handheld.h"
+#include "../gunkdong_blkx_host.h"   // BLKX windowed $36 stream over buffered BLE
+#include "../gunkdong_usb_host.h"    // g_dongle transport gate
+#include <new>
 #include <FS.h>
 #include "../sd_compat.h"
 #include <esp_attr.h>
@@ -15,6 +19,9 @@
 
 #include "flasher_pkg.h"
 #include "flasher_security.h"
+#include "trionic_bin.h"
+#include "../backup_store.h"
+#include "../powerloss_recovery.h"
 #include "../err_notify.h"     // icm2_notify_error (ERR toast on unreachable bus/ECU)
 #include "../diag_launch_guard.h"   // icm2CheckFlasherLaunchAllowed (vehicleSpeed == 0 parked interlock)
 #include "../shared_state.h"   // Spi2Guard, readSnapshot
@@ -549,6 +556,7 @@ void GmlanFlashEngine::sleepWithKeepAlive(uint32_t ms) {
 // Job control
 // =============================================================================
 bool GmlanFlashEngine::start(FlashMode mode, size_t pkgIdx, String& err, int8_t enforcePartOverride) {
+    trionicRegisterSecurityProvider();
     if (running_) { err = "flasher busy"; return false; }
     if (flasherBusSessionActive()) { err = "bus held by another flasher session"; return false; }
     FlashPackageManager& pm = flasherPkgManager();
@@ -574,6 +582,15 @@ bool GmlanFlashEngine::start(FlashMode mode, size_t pkgIdx, String& err, int8_t 
     if (!checkVehicleParkedInterlock(err)) {
         return false;
     }
+    // Module flashing over BLE is only allowed on the verified BLKX buffered transport.
+    {
+        char gerr[64] = {0};
+        if (g_dongle.isBleLinkActive() && !g_dongle.isFlashTransportReady(gerr, sizeof(gerr))) {
+            err = String("BLE FLASH BLOCKED: ") + gerr;
+            return false;
+        }
+    }
+    blkStreamFailed_ = false;
     if (!flasherBusIdFromName(m->transport.bus)) { err = String("unsupported transport.bus '") + m->transport.bus + "'"; return false; }
     if (m->security.order[0] &&
         strcasecmp(m->security.order, "PRE_A5") != 0 &&
@@ -625,7 +642,7 @@ bool GmlanFlashEngine::start(FlashMode mode, size_t pkgIdx, String& err, int8_t 
     portEXIT_CRITICAL(&mux_);
 
     running_ = true;
-    if (xTaskCreatePinnedToCore(taskEntry, "Task_Flasher", 8192, this, 10, &task_, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(taskEntry, "Task_Flasher", 16384, this, 10, &task_, 0) != pdPASS) {
         running_ = false;
         portENTER_CRITICAL(&mux_);
         snap_.running = false;
@@ -678,6 +695,9 @@ void GmlanFlashEngine::run() {
         bestEffortRecover();
     }
     closeBus();
+    if (ok && (mode_ == FLASH_MODE_PROGRAM || mode_ == FLASH_MODE_PATCH)) {
+        gunkV245SweepPostFlashTransientUCodes(1500U);
+    }
 
     // PSRAM images are released after every job; the UI re-preloads for the next one.
     if (mode_ != FLASH_MODE_READ_BACKUP && mode_ != FLASH_MODE_DOWNLOAD && mode_ != FLASH_MODE_IDENT) {
@@ -749,6 +769,73 @@ FlashReqResult GmlanFlashEngine::doRequest(const uint8_t* req, size_t len, uint3
         portEXIT_CRITICAL(&mux_);
     }
     return r;
+}
+
+// =============================================================================
+// BLKX windowed $36 stream (GunkDong buffered BLE)
+// =============================================================================
+bool GmlanFlashEngine::blkTd36Active() {
+    // Module Flasher requires wired USB-C; wireless BLE streaming is disabled.
+    return false;
+}
+
+FlashReqResult GmlanFlashEngine::blkTd36Push(size_t n, uint32_t tagAddr) {
+    if (!blkStream_ || !blkStream_->isOpen()) return FLASH_REQ_PROTOCOL;
+    const uint8_t st = blkStream_->push(reqBuf_, static_cast<uint16_t>(n), tagAddr);
+    if (st == GD_BLKX_OK) {
+        lastResult_ = FLASH_REQ_OK;
+        return FLASH_REQ_OK;
+    }
+    FlashReqResult r;
+    switch (st) {
+        case GD_BLKX_ERR_NRC:       r = FLASH_REQ_NRC; break;
+        case GD_BLKX_ERR_TIMEOUT:   r = FLASH_REQ_TIMEOUT; break;
+        case GD_BLKX_ERR_ABORTED:   r = FLASH_REQ_ABORTED; break;
+        case GD_BLKX_ERR_LINK_LOST: r = FLASH_REQ_TX_FAIL; break;
+        default:                    r = FLASH_REQ_PROTOCOL; break;
+    }
+    if (r == FLASH_REQ_NRC) {
+        tp_.noteExternalNrc(blkStream_->nrc());
+        portENTER_CRITICAL(&mux_);
+        snap_.lastNrc = blkStream_->nrc();
+        snap_.seq++;
+        portEXIT_CRITICAL(&mux_);
+    }
+    log_.log("BLKX $36 stream error: %s (failed block @0x%06lX, ECU acked %u/%u, %u BLE drops)",
+             blkStream_->lastError(), static_cast<unsigned long>(blkStream_->failedTag()),
+             static_cast<unsigned>(blkStream_->ecuAcked()), static_cast<unsigned>(blkStream_->pushed()),
+             static_cast<unsigned>(blkStream_->linkDrops()));
+    blkTd36Abort();
+    lastResult_ = r;
+    return r;
+}
+
+bool GmlanFlashEngine::blkTd36Finish(const char* label) {
+    if (!blkStream_ || !blkStream_->isOpen()) return true;
+    const uint32_t base   = (m_.protocol.eraseTimeoutMs > 30000UL) ? m_.protocol.eraseTimeoutMs : 30000UL;
+    const uint8_t  st     = blkStream_->drain(base * 2UL);
+    const uint16_t acked  = blkStream_->ecuAcked();
+    const uint8_t  drops  = blkStream_->linkDrops();
+    if (st != GD_BLKX_OK) {
+        if (st == GD_BLKX_ERR_NRC) tp_.noteExternalNrc(blkStream_->nrc());
+        char e[64];
+        snprintf(e, sizeof(e), "%s", blkStream_->lastError());
+        const uint32_t tag = blkStream_->failedTag();
+        blkTd36Abort();
+        return fail("%s: BLKX $36 stream %s (block @0x%06lX, %u acked)", label ? label : "$36", e,
+                    static_cast<unsigned long>(tag), static_cast<unsigned>(acked));
+    }
+    blkTd36Abort();
+    log_.log("%s: BLKX $36 stream drained: %u blocks ECU-acked, %u BLE drops survived",
+             label ? label : "$36", static_cast<unsigned>(acked), static_cast<unsigned>(drops));
+    return true;
+}
+
+void GmlanFlashEngine::blkTd36Abort() {
+    if (blkStream_ && blkStream_->isOpen()) {
+        blkStream_->close(true);
+        if (tp_.isActive()) tp_.setTesterPresentEnabled(m_.transport.testerPresentMs > 0U);
+    }
 }
 
 bool GmlanFlashEngine::gmlanRequest(const uint8_t* req, size_t len, const char* what,
@@ -1520,6 +1607,9 @@ bool GmlanFlashEngine::stepDownload(const FlashFileSpec& spec, const uint8_t* bu
             if (take < chunk) memset(&reqBuf_[6U + take], 0xFF, chunk - take);
             n = 6U + chunk;
             FlashReqResult r = FLASH_REQ_TIMEOUT;
+            if (blkTd36Active()) {
+                r = blkTd36Push(n, streamOff);
+            } else
             for (uint8_t attempt = 0; attempt <= kTd36Retries; attempt++) {
                 r = doRequest(reqBuf_, n, m_.protocol.eraseTimeoutMs);
                 if (r == FLASH_REQ_OK || r == FLASH_REQ_NRC || r == FLASH_REQ_ABORTED) break;
@@ -1545,6 +1635,7 @@ bool GmlanFlashEngine::stepDownload(const FlashFileSpec& spec, const uint8_t* bu
             setProgress(progressBase_ + off, total);
             waitHook(this);
         }
+        if (!blkTd36Finish(label)) return false;
         progressBase_ += spec.size;
         log_.log("%s GBF stream done: %lu bytes (+%u B hdr), %lu blocks, %lu ms",
                  label, static_cast<unsigned long>(spec.size), static_cast<unsigned>(spec.gbfHdrLen),
@@ -1567,6 +1658,9 @@ bool GmlanFlashEngine::stepDownload(const FlashFileSpec& spec, const uint8_t* bu
                 : buildTransferDataRequest(spec.addr + off, buf + off, len, reqBuf_, kWorkBufBytes);
         if (n == 0U) return fail("%s: $36 framing error", label);
         FlashReqResult r = FLASH_REQ_TIMEOUT;
+        if (blkTd36Active()) {
+            r = blkTd36Push(n, spec.addr + off);
+        } else
         for (uint8_t attempt = 0; attempt <= kTd36Retries; attempt++) {
             r = doRequest(reqBuf_, n, m_.protocol.eraseTimeoutMs);
             if (r == FLASH_REQ_OK || r == FLASH_REQ_NRC || r == FLASH_REQ_ABORTED) break;
@@ -1595,6 +1689,7 @@ bool GmlanFlashEngine::stepDownload(const FlashFileSpec& spec, const uint8_t* bu
         }
         waitHook(this);
     }
+    if (!blkTd36Finish(label)) return false;
     progressBase_ += spec.size;
     log_.log("%s transfer done: %lu bytes, %lu blocks, %lu ms", label, static_cast<unsigned long>(spec.size),
              static_cast<unsigned long>(blk), static_cast<unsigned long>(millis() - tx0));
@@ -1748,6 +1843,9 @@ bool GmlanFlashEngine::stepDownloadSegments() {
                 }
                 if (n == 0U) return fail("seg %u: $36 framing error", static_cast<unsigned>(sIdx));
                 FlashReqResult r = FLASH_REQ_TIMEOUT;
+                if (blkTd36Active()) {
+                    r = blkTd36Push(n, wireAddr);
+                } else
                 for (uint8_t attempt = 0; attempt <= kTd36Retries; attempt++) {
                     r = doRequest(reqBuf_, n, m_.protocol.eraseTimeoutMs);
                     if (r == FLASH_REQ_OK || r == FLASH_REQ_NRC || r == FLASH_REQ_ABORTED) break;
@@ -1783,6 +1881,7 @@ bool GmlanFlashEngine::stepDownloadSegments() {
                 }
                 waitHook(this);
             }
+            if (!blkTd36Finish(stageLbl)) return false;
             progressBase_ += seg.size;
             log_.log("seg[%u/%u] '%s' @0x%06lX done: %lu B, %lu blocks, %lu ms",
                      static_cast<unsigned>(sIdx + 1U), static_cast<unsigned>(m_.segCount),
@@ -1906,12 +2005,14 @@ void GmlanFlashEngine::sendReturnToNormalSequence(bool waitBootSettle) {
 }
 
 void GmlanFlashEngine::bestEffortRecover() {
+    blkTd36Abort();
     log_.log("RECOVER: returning bus to normal (ecuMayBeInBoot=%d commDisabled=%d)",
              ecuMayBeInBoot_ ? 1 : 0, commDisabled_ ? 1 : 0);
     sendReturnToNormalSequence(true);
 }
 
 void GmlanFlashEngine::closeBus() {
+    blkTd36Abort();
     if (!busOpen_) return;
     setState(FES_RESTORE, "Resuming ICM67 bus tasks");
     tp_.clearAbort();
@@ -1983,7 +2084,7 @@ bool GmlanFlashEngine::saveDumpBufferToSd(const char* dir, const char* stem, con
         size_t wr = 0U;
         {
             Spi2Guard guard(true);
-            wr = f.write(buf + w, c);
+            wr = boardHalSdWriteChunked(f, buf + w, c);
         }
         ok = (wr == c);
         w += c;
@@ -2270,7 +2371,7 @@ bool GmlanFlashEngine::streamDownloadToSd(const char* dir, const char* stem, uin
             size_t wr = 0U;
             {
                 Spi2Guard guard(true);
-                wr = f.write(win + w, c);
+                wr = boardHalSdWriteChunked(f, win + w, c);
             }
             if (wr != c) { errOut = "SD write failed"; ok = false; break; }
             w += c;
@@ -2291,7 +2392,7 @@ bool GmlanFlashEngine::dumpCimVirtualized23(const char* targetDir) {
     // Verified 03_CIM (12842079AA @ 0x0DB9CA..0x0DBC60) $23 rules:
     //   exact 6-byte request [23 A2 A1 A0 00 S0], S0 <= 27 (0x1B) on P-Bus; use S0 = 0x10 (16-byte chunks).
     //   Virtualized windows (0x0D18E1 / 0x0D1901):
-    //     - 0x1012D4..0x1013FF (300 B decrypted NVM EEPROM shadow inside 0x100000..0x1017FF; active when [0x04E5] != 0)
+    //     - 0x1012D4..0x1013FF (300 B decrypted 93LC66 EEPROM shadow inside 0x100000..0x1017FF; active when [0x04E5] != 0)
     //     - 0x200000..0x20000F (16 B logical NVM fallback if 0x10xxxx returns NRC 0x31)
     //     - 0x800000..0x80FFFF (64 KB virtualized ROM window in 16-byte chunks)
     constexpr uint32_t kCimEepShadowAddr = 0x1012D4UL;
@@ -2468,6 +2569,32 @@ bool GmlanFlashEngine::runDownload() {
     // Release any preloaded package images so full 8 MB PSRAM headroom is free for 1 MB T8 dumps.
     flasherPkgManager().releaseBuffers();
 
+    // ---- Trionic 7 (512 KB KWP-on-CAN) Live Read -> /ECU_DUMPS/T7_*.bin ----
+    if (strcasecmp(m_.protocol.type, FLASHER_PROTO_TRIONIC7_BIN) == 0 ||
+        strcasecmp(m_.module, "T7") == 0) {
+        setState(FES_READ_MEMORY, "Reading T7 512KB");
+        char savedPath[FLASHER_PATH_LEN]{};
+        String t7Err;
+        auto progCb = [](void* ctx, uint32_t done, uint32_t total, const char* stg, const char* stTxt) {
+            GmlanFlashEngine* self = static_cast<GmlanFlashEngine*>(ctx);
+            self->setState(FES_READ_MEMORY, stg);
+            self->setStatus("%s", stTxt);
+            self->setProgress(done, total);
+            waitHook(self);
+        };
+        auto abtCb = [](void* ctx) -> bool {
+            return static_cast<GmlanFlashEngine*>(ctx)->abortRequested();
+        };
+        if (!trionicRunT7ReadToSd(savedPath, sizeof(savedPath), progCb, abtCb, this, t7Err)) {
+            return fail("%s", t7Err.c_str());
+        }
+        portENTER_CRITICAL(&mux_);
+        strncpy(snap_.outputPath, savedPath, sizeof(snap_.outputPath) - 1U);
+        portEXIT_CRITICAL(&mux_);
+        setStatus("Saved %s (512 KB)", savedPath);
+        return true;
+    }
+
     if (!stepOpenBus(true)) return false;
     if (!stepIdent(true)) return false;
 
@@ -2520,9 +2647,12 @@ bool GmlanFlashEngine::runDownload() {
             }
             setState(FES_SAVE_DUMP, "Saving firmware to SD");
             crc   = flasherCrc32(dump, size);
-            saved = saveDumpBufferToSd(FLASHER_DUMP_DIR, stem, dump, size, outPath, sizeof(outPath));
+            const char* dumpDir = (strcasecmp(m_.protocol.type, FLASHER_PROTO_TRIONIC8_BIN) == 0)
+                                      ? "/ECU_DUMPS"
+                                      : FLASHER_DUMP_DIR;
+            saved = saveDumpBufferToSd(dumpDir, stem, dump, size, outPath, sizeof(outPath));
             heap_caps_free(dump);
-            if (!saved) return fail("SD write failed (%s)", FLASHER_DUMP_DIR);
+            if (!saved) return fail("SD write failed (%s)", dumpDir);
         } else {
             // Streaming fallback (32 KB PSRAM window)
             saved = streamDownloadToSd(FLASHER_DUMP_DIR, stem, base, size, dialect,
@@ -2780,7 +2910,7 @@ bool GmlanFlashEngine::runReadBackup() {
                 size_t wr;
                 {
                     Spi2Guard guard(true);
-                    wr = f.write(dump + w, c);
+                    wr = boardHalSdWriteChunked(f, dump + w, c);
                 }
                 saved = (wr == c);
                 w += c;
@@ -2868,7 +2998,28 @@ bool GmlanFlashEngine::runDryRun() {
 }
 
 bool GmlanFlashEngine::runPatch() {
+    if (!g_dongle.isUsbConnected()) {
+        return fail("WIRED USB-C CABLE REQUIRED FOR FLASHING - Bluetooth is for Diagnostics, Gauges & <1s Option Toggles only");
+    }
     if (m_.patchSigCount == 0U) return fail("manifest defines no patch_signatures");
+    {
+        const bool isPbus = (flasherBusIdFromName(m_.transport.bus) != ICM_BUS_IBUS);
+        const uint8_t gEcu = gd_studio::boot_guard::inferGuardEcuId(
+            static_cast<uint16_t>(m_.transport.txId), isPbus, m_.module);
+        char gErr[160]{};
+        if (m_.hasLoader && m_.loader.size > 0U &&
+            !gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                gEcu, m_.loader.addr, m_.loader.size,
+                gd_studio::boot_guard::GUNK_GUARD_MODE_RAM_LOADER, gErr, sizeof(gErr))) {
+            return fail("%s", gErr);
+        }
+        if (m_.app.size > 0U &&
+            !gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                gEcu, m_.app.addr, m_.app.size,
+                gd_studio::boot_guard::GUNK_GUARD_MODE_APP_PATCH, gErr, sizeof(gErr))) {
+            return fail("%s", gErr);
+        }
+    }
     if (m_.hasLoader && !stepPreload(true)) return false;
     if (!stepOpenBus(true)) return false;
     if (!stepIdent(true)) return false;
@@ -2956,12 +3107,266 @@ bool GmlanFlashEngine::runPatch() {
 }
 
 bool GmlanFlashEngine::runProgram() {
+    if (!g_dongle.isUsbConnected()) {
+        return fail("WIRED USB-C CABLE REQUIRED FOR FLASHING - Bluetooth is for Diagnostics, Gauges & <1s Option Toggles only");
+    }
     if (m_.previewOnly || !m_.programSupported) {
         return fail("REFUSED: package '%s' is preview-only", m_.id);
     }
+
+    const PowerlossFlashResumeSpec resumeSpec = powerlossGetFlashResumeSpec();
+    powerlossClearFlashResumeSpec();
+
     if (!stepPreload()) return false;
     FlashPackageManager& pm = flasherPkgManager();
+
+    // v2.4.6 Hard Bootloader Address Whitelist (Fail-Closed in RAM BEFORE $28 / $34!)
+    if (strcasecmp(m_.protocol.type, FLASHER_PROTO_TRIONIC7_BIN) != 0 &&
+        strcasecmp(m_.protocol.type, FLASHER_PROTO_TRIONIC8_BIN) != 0) {
+        const bool isPbus = (flasherBusIdFromName(m_.transport.bus) != ICM_BUS_IBUS);
+        const uint8_t gEcu = gd_studio::boot_guard::inferGuardEcuId(
+            static_cast<uint16_t>(m_.transport.txId), isPbus, m_.module);
+        char gErr[160]{};
+        if (m_.hasLoader && m_.loader.size > 0U &&
+            (gEcu == gd_studio::boot_guard::GUNK_GUARD_ECU_CIM ||
+             gEcu == gd_studio::boot_guard::GUNK_GUARD_ECU_ACC)) {
+            if (!gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                    gEcu, m_.loader.addr, m_.loader.size,
+                    gd_studio::boot_guard::GUNK_GUARD_MODE_RAM_LOADER, gErr, sizeof(gErr))) {
+                return fail("%s", gErr);
+            }
+        }
+        const uint8_t segMode = (gEcu == gd_studio::boot_guard::GUNK_GUARD_ECU_TCM &&
+                                 m_.segCount == 1U && m_.segs[0].addr == 0x070000UL)
+                                    ? gd_studio::boot_guard::GUNK_GUARD_MODE_TCM_CAL_ONLY
+                                    : gd_studio::boot_guard::GUNK_GUARD_MODE_STOCK_SPS;
+        for (uint8_t si = 0U; si < m_.segCount; ++si) {
+            if (!gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                    gEcu, m_.segs[si].addr, m_.segs[si].size, segMode, gErr, sizeof(gErr))) {
+                return fail("%s", gErr);
+            }
+        }
+        if (m_.segCount == 0U && m_.app.present && m_.app.size > 0U) {
+            if (!gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                    gEcu, m_.app.addr, m_.app.size,
+                    gd_studio::boot_guard::GUNK_GUARD_MODE_STOCK_SPS, gErr, sizeof(gErr))) {
+                return fail("%s", gErr);
+            }
+        }
+    }
+
+    // ---- 1. Trionic 7 (512 KB KWP-on-CAN) .bin Flash ----
+    if (strcasecmp(m_.protocol.type, FLASHER_PROTO_TRIONIC7_BIN) == 0) {
+        char fullSrc[196];
+        snprintf(fullSrc, sizeof(fullSrc), "%s/%s", m_.dirPath, m_.app.path);
+        String t7Err;
+        auto progCb = [](void* ctx, uint32_t done, uint32_t total, const char* stg, const char* stTxt) {
+            GmlanFlashEngine* self = static_cast<GmlanFlashEngine*>(ctx);
+            self->setState(FES_APP_TRANSFER, stg);
+            self->setStatus("%s", stTxt);
+            self->setProgress(done, total);
+            waitHook(self);
+        };
+        auto abtCb = [](void* ctx) -> bool {
+            return static_cast<GmlanFlashEngine*>(ctx)->abortRequested();
+        };
+        if (!trionicRunT7FlashFromBuf(pm.appBuf(), pm.appLen(), fullSrc,
+                                      resumeSpec.active ? resumeSpec.completedSegMask : 0U,
+                                      progCb, abtCb, this, t7Err)) {
+            return fail("%s", t7Err.c_str());
+        }
+        setStatus("Trionic 7 512 KB flashed & verified OK!");
+        return true;
+    }
+
+    // ---- 2. Trionic 8 (1,048,576 B / 1 MB) Raw .bin Safe Tune+OS / Full-Clone Flash ----
+    if (strcasecmp(m_.protocol.type, FLASHER_PROTO_TRIONIC8_BIN) == 0) {
+        TrionicBinMeta meta{};
+        String t8Err;
+        if (!trionicInspectT8Bin(pm.appBuf(), pm.appLen(), meta, t8Err)) {
+            return fail("T8 .bin integrity failed: %s", t8Err.c_str());
+        }
+        trionicCacheMeta(m_.id, meta);
+
+        const bool fullClone = resumeSpec.active ? resumeSpec.fullCloneUnlocked : trionicIsFullCloneUnlocked();
+        if (fullClone && !meta.hasValidBootVec) {
+            return fail("REFUSED: Full Clone requires valid 0x000000 MC68377 bootblock in .bin");
+        }
+        m_.security.level = fullClone ? 0xFBU : 0x01U;
+
+        char fullSrc[196];
+        snprintf(fullSrc, sizeof(fullSrc), "%s/%s", m_.dirPath, m_.app.path);
+        const uint32_t startAddr = fullClone ? 0x000000UL : 0x020000UL;
+        const uint32_t totalSpan = TRIONIC8_BIN_BYTES - startAddr;
+        setProgress(0, totalSpan);
+
+        // Case A: Dongle held $3E 00 ECU programming session alive across USB power loss!
+        if (resumeSpec.active && resumeSpec.liveExactBlockResume &&
+            resumeSpec.expectedCrc32 == meta.imageCrc32 &&
+            resumeSpec.resumeByteOffset >= startAddr &&
+            resumeSpec.resumeByteOffset < TRIONIC8_BIN_BYTES) {
+            if (!stepOpenBus(false)) return false;
+            progModeEntered_   = true;
+            ecuMayBeInBoot_    = true;
+            needNormalRestore_ = true;
+            setState(FES_APP_TRANSFER, "Resuming Live Held $36");
+
+            const uint32_t chunk = m_.protocol.chunkSize ? m_.protocol.chunkSize : 256U;
+            uint32_t off = resumeSpec.resumeByteOffset;
+            uint16_t blkSeq = resumeSpec.nextBlockSeq16;
+            uint32_t segMask = resumeSpec.completedSegMask;
+
+            while (off < TRIONIC8_BIN_BYTES) {
+                if (abortRequested()) return fail("T8 live resume aborted at 0x%06lX", static_cast<unsigned long>(off));
+                const uint32_t take = ((TRIONIC8_BIN_BYTES - off) > chunk) ? chunk : (TRIONIC8_BIN_BYTES - off);
+                const size_t n = buildTransferDataRequest(off, pm.appBuf() + off, take, reqBuf_, kWorkBufBytes);
+                uint8_t curPart = 7U;
+                TrionicPartitionDef parts[8];
+                trionicGetPartitions(true, parts);
+                for (uint8_t p = 0U; p < 8U; ++p) {
+                    if (off >= parts[p].addr && off < (parts[p].addr + parts[p].size)) { curPart = p; break; }
+                }
+                const bool partEnd = ((off + take) >= (parts[curPart].addr + parts[curPart].size));
+                if (partEnd) segMask |= (1UL << curPart);
+                powerlossTagProgress(blkSeq, off + take, segMask, curPart, curPart, 0x76U, partEnd);
+
+                if (!gmlanRequest(reqBuf_, n, "$36 live resume", m_.protocol.eraseTimeoutMs)) return false;
+                off += take;
+                blkSeq++;
+                setProgress(off - startAddr, totalSpan);
+                waitHook(this);
+            }
+            if (!stepFinalize()) return false;
+            closeBus();
+            powerlossDisarmJob();
+            trionicSweepTransientU21xxDtcs();
+            setStatus("Live power-loss resume completed & verified OK!");
+            return true;
+        }
+
+        // Normal or Case B (cold partition-skip) T8 1MB flash
+        if (!stepOpenBus(false)) return false;
+        if (!stepIdent(true)) return false;
+        if (!stepDisableComm()) return false;
+        if (!stepSecurity(true)) return false;
+
+        // Pre-flash rollback backup of per-car NVRAM (0x004000-0x007FFF, 16 KB) via $23 best-effort
+        char bakPath[96] = "";
+        {
+            Rm23Dialect d23{};
+            String pErr;
+            uint8_t* nvBuf = static_cast<uint8_t*>(heap_caps_malloc(0x4000U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (nvBuf && probeRm23Dialect(0x004000UL, 0x40U, d23, pErr) &&
+                readMemoryWindow23Ex(0x004000UL, nvBuf, 0x4000U, d23, 0UL, 0x4000U, pErr)) {
+                char prefBak[96];
+                snprintf(prefBak, sizeof(prefBak), "/FLASHER/BACKUPS/T8_%s_NVRAM.bak",
+                         liveVin_[0] ? liveVin_ : "ECU");
+                (void)backupStoreWrite(prefBak, nvBuf, 0x4000U, bakPath, sizeof(bakPath));
+            } else {
+                // Save BIN metadata header checkpoint so WAL always has a valid backup anchor
+                (void)backupStoreWrite("/FLASHER/BACKUPS/T8_PREFLASH_META.bak",
+                                       reinterpret_cast<const uint8_t*>(&meta), sizeof(meta),
+                                       bakPath, sizeof(bakPath));
+            }
+            heap_caps_free(nvBuf);
+        }
+
+        TrionicPartitionDef parts[8];
+        trionicGetPartitions(true, parts);
+        uint32_t segMask = resumeSpec.active ? resumeSpec.completedSegMask : 0U;
+        if (!fullClone) {
+            segMask |= 0x0FUL; // Protect P0..P3 (0x000000-0x01FFFF Boot + 0x004000-0x007FFF NVRAM)
+        }
+
+        // Probe live partition signatures via $23 to skip unchanged partitions!
+        {
+            String sErr;
+            uint8_t sample[64];
+            for (uint8_t p = (fullClone ? 0U : 4U); p < 8U; ++p) {
+                if ((segMask & (1UL << p)) != 0UL) continue;
+                const uint32_t pa = parts[p].addr;
+                const uint32_t ps = parts[p].size;
+                if (readMemoryWindow23(pa, sample, 64U, false, sErr) &&
+                    memcmp(sample, pm.appBuf() + pa, 64U) == 0 &&
+                    readMemoryWindow23(pa + (ps / 2UL), sample, 64U, false, sErr) &&
+                    memcmp(sample, pm.appBuf() + pa + (ps / 2UL), 64U) == 0 &&
+                    readMemoryWindow23(pa + ps - 64UL, sample, 64U, false, sErr) &&
+                    memcmp(sample, pm.appBuf() + pa + ps - 64UL, 64U) == 0) {
+                    log_.log("T8 Partition P%u (0x%06lX) matches live ECU — skipping erase", p, static_cast<unsigned long>(pa));
+                    segMask |= (1UL << p);
+                }
+            }
+        }
+
+        powerlossArmFlashJob(JOB_T8_BIN_FLASH, GD_BUS_PBUS_500K, 0x7E0UL, 0x7E8UL,
+                             fullSrc, bakPath, TRIONIC8_BIN_BYTES, meta.imageCrc32, segMask, fullClone);
+
+        if ((segMask & 0xFFUL) != 0xFFUL) {
+            if (!stepProgrammingMode()) return false;
+            const uint32_t chunk = m_.protocol.chunkSize ? m_.protocol.chunkSize : 256U;
+            uint16_t blkSeq = 0U;
+            uint32_t bytesWritten = 0UL;
+
+            for (uint8_t p = (fullClone ? 0U : 4U); p < 8U; ++p) {
+                if ((segMask & (1UL << p)) != 0UL) {
+                    bytesWritten += parts[p].size;
+                    setProgress(bytesWritten, totalSpan);
+                    continue;
+                }
+                FlashFileSpec pSpec{};
+                pSpec.present = true;
+                pSpec.addr    = parts[p].addr;
+                pSpec.size    = parts[p].size;
+                setState(FES_APP_ERASE, "Erasing T8 partition ($34)");
+                eraseStarted_ = true;
+                const size_t n34 = buildRd34ForProfile(pSpec.addr, pSpec.size, reqBuf_, kWorkBufBytes);
+                if (!gmlanRequest(reqBuf_, n34, "$34 T8 partition", m_.protocol.eraseTimeoutMs)) return false;
+
+                setState(FES_APP_TRANSFER, fullClone ? "Cloning T8 (Full)" : "Flashing T8 Safe Tune+OS");
+                uint32_t off = 0UL;
+                while (off < pSpec.size) {
+                    if (abortRequested()) return fail("T8 flash aborted at 0x%06lX", static_cast<unsigned long>(pSpec.addr + off));
+                    const uint32_t take = ((pSpec.size - off) > chunk) ? chunk : (pSpec.size - off);
+                    const uint32_t absAddr = pSpec.addr + off;
+                    const bool partDone = ((off + take) >= pSpec.size);
+                    if (partDone) segMask |= (1UL << p);
+                    blkSeq++;
+                    powerlossTagProgress(blkSeq, absAddr + take, segMask, p, p, 0x76U, partDone);
+
+                    const size_t n36 = buildTransferDataRequest(absAddr, pm.appBuf() + absAddr, take, reqBuf_, kWorkBufBytes);
+                    if (!gmlanRequest(reqBuf_, n36, "$36 T8 block", m_.protocol.eraseTimeoutMs)) return false;
+                    off += take;
+                    setProgress(bytesWritten + off, totalSpan);
+                    waitHook(this);
+                }
+                bytesWritten += pSpec.size;
+            }
+            if (!stepFinalize()) return false;
+        } else {
+            sendReturnToNormalSequence(false);
+        }
+
+        invalidateIdent(flasherBusIdFromName(m_.transport.bus), static_cast<uint16_t>(m_.transport.txId));
+        closeBus();
+        powerlossDisarmJob();
+        trionicSweepTransientU21xxDtcs();
+        setStatus("T8 %s verified OK & transient U21xx cleared!",
+                  fullClone ? "Full 1MB Clone" : "Safe Tune+OS (NVRAM preserved)");
+        return true;
+    }
+
+    // ---- 3. Standard GMLAN Manifest / GBF / TCM Flash + Power-Loss Guardian ----
     setProgress(0, flasherManifestFlashBytes(m_));
+    char pkgBak[96] = "";
+    (void)backupStoreWrite("/FLASHER/BACKUPS/GMLAN_PKG_HDR.bak",
+                           reinterpret_cast<const uint8_t*>(&m_), 256U, pkgBak, sizeof(pkgBak));
+    powerlossArmFlashJob(isTcmSh7055Profile() ? JOB_TCM_FLASH : JOB_GBF_FLASH,
+                         flasherBusIdFromName(m_.transport.bus) == ICM_BUS_IBUS ? GD_BUS_IBUS_SWCAN : GD_BUS_PBUS_500K,
+                         m_.transport.txId, m_.transport.rxId,
+                         m_.id, pkgBak, flasherManifestFlashBytes(m_),
+                         m_.app.present ? m_.app.crc32 : (m_.segCount > 0U ? m_.segs[0].crc32 : 0UL),
+                         resumeSpec.active ? resumeSpec.completedSegMask : 0U, false);
+
     if (!stepOpenBus(false)) return false;
     if (!stepIdent(true)) return false;
     if (flasherHwMismatch(m_, hasLiveEndModelPn_, liveEndModelPn_)) {
@@ -2983,6 +3388,8 @@ bool GmlanFlashEngine::runProgram() {
     if (!stepVerifyPostWrite()) return false;
     invalidateIdent(flasherBusIdFromName(m_.transport.bus), static_cast<uint16_t>(m_.transport.txId));
     closeBus();
+    powerlossDisarmJob();
+    trionicSweepTransientU21xxDtcs();
     char keep[sizeof(snap_.statusText)];
     portENTER_CRITICAL(&mux_);
     memcpy(keep, snap_.statusText, sizeof(keep));

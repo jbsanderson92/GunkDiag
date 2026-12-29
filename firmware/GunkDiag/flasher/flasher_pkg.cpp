@@ -16,6 +16,8 @@
 #include "flasher_log.h"
 #include "flasher_engine.h"
 #include "flasher_security.h"
+#include "trionic_bin.h"
+#include "../board_hal.h"
 #include "../shared_state.h"   // Spi2Guard (SD shares SPI2 with the LCD)
 #include "../sd_logger.h"      // sdEnsureMounted()
 
@@ -115,7 +117,7 @@ void* psCalloc(size_t cnt, size_t sz) {
     return heap_caps_calloc(cnt, sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
-// Bounded, chunked SD read: each chunk holds the SPI2 bus only briefly.
+// Bounded, chunked SD read: uses pre-allocated 64-byte-aligned 4 KB internal DMA bounce buffer.
 bool readFileChunked(File& f, uint8_t* dst, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -123,7 +125,7 @@ bool readFileChunked(File& f, uint8_t* dst, size_t len) {
         size_t got;
         {
             Spi2Guard guard(true);
-            got = f.read(dst + off, want);
+            got = boardHalSdReadChunked(f, dst + off, want);
         }
         if (got != want) return false;
         off += got;
@@ -508,7 +510,7 @@ bool flasherEnsureDirs() {
     if (!sdEnsureMounted()) return false;
     Spi2Guard guard(true);
     bool ok = true;
-    const char* dirs[] = {FLASHER_ROOT_DIR, FLASHER_LOG_DIR, FLASHER_DUMP_DIR, FLASHER_BACKUP_DIR};
+    const char* dirs[] = {"/GUNKYstuff", FLASHER_ROOT_DIR, FLASHER_LOG_DIR, FLASHER_DUMP_DIR, FLASHER_BACKUP_DIR, "/GUNKYstuff/ECU_TUNES"};
     for (const char* d : dirs) {
         if (!SD.exists(d) && !SD.mkdir(d)) ok = false;
     }
@@ -652,7 +654,17 @@ void FlashPackageManager::releaseBuffers() {
     loadedIdx_ = -1;
 }
 
+void FlashPackageManager::releaseAll() {
+    releaseBuffers();
+    clearScan();
+    heap_caps_free(pkgs_);
+    heap_caps_free(skipped_);
+    pkgs_    = nullptr;
+    skipped_ = nullptr;
+}
+
 FlashScanStatus FlashPackageManager::scan() {
+    trionicRegisterSecurityProvider();
     releaseBuffers();
     clearScan();
     if (!ensureTables()) return FLASH_SCAN_NO_MEMORY;
@@ -675,14 +687,12 @@ FlashScanStatus FlashPackageManager::scan() {
     File root;
     {
         Spi2Guard guard(true);
-        root = SD.open(FLASHER_ROOT_DIR);
-        if (root && !root.isDirectory()) root.close();
+        if (SD.exists(FLASHER_ROOT_DIR)) {
+            root = SD.open(FLASHER_ROOT_DIR);
+            if (root && !root.isDirectory()) root.close();
+        }
     }
-    if (!root) {
-        heap_caps_free(names);
-        heap_caps_free(jsonBuf);
-        return FLASH_SCAN_NO_ROOT;
-    }
+    if (root) {
     for (;;) {
         bool isDir = false;
         char nm[FLASHER_DIRNAME_LEN + 8];
@@ -712,6 +722,7 @@ FlashScanStatus FlashPackageManager::scan() {
         yield();
     }
     closeFileGuarded(root);
+    } // if (root)
 
     // ---- Phase 2: read + parse each manifest -------------------------------------
     for (size_t d = 0; d < nDirs; d++) {
@@ -756,6 +767,190 @@ FlashScanStatus FlashPackageManager::scan() {
     }
     heap_caps_free(names);
     heap_caps_free(jsonBuf);
+
+    // ---- Phase 3: Auto-discover raw Trionic 8 (1 MB) & Trionic 7 (512 KB) .bin images ----
+    static const char* const kBinDirs[] = { "/GUNKYstuff/ECU_TUNES", "/ECU_TUNES", "/ECU_DUMPS", "/FIRMWARE" };
+    bool haveAnyT8 = false;
+    bool haveAnyT7 = false;
+    for (const char* bdir : kBinDirs) {
+        File df;
+        {
+            Spi2Guard guard(true);
+            if (SD.exists(bdir)) df = SD.open(bdir);
+            if (df && !df.isDirectory()) df.close();
+        }
+        if (!df) continue;
+        for (;;) {
+            if (count_ >= FLASHER_MAX_PACKAGES) break;
+            char fn[FLASHER_FILENAME_LEN]{};
+            size_t fsz = 0U;
+            bool isDir = false;
+            {
+                Spi2Guard guard(true);
+                File ef = df.openNextFile();
+                if (!ef) break;
+                isDir = ef.isDirectory();
+                fsz   = ef.size();
+                const char* base = ef.name();
+                if (base) {
+                    const char* sl = strrchr(base, '/');
+                    if (sl) base = sl + 1;
+                    copyBounded(fn, sizeof(fn), base);
+                }
+                ef.close();
+            }
+            if (isDir || fn[0] == '\0' || fn[0] == '.' || fn[0] == '_') continue;
+            const size_t fnLen = strlen(fn);
+            if (fnLen < 5U || strcasecmp(fn + fnLen - 4U, ".bin") != 0) continue;
+            if (fsz != TRIONIC8_BIN_BYTES && fsz != TRIONIC7_BIN_BYTES) continue;
+
+            char fullPath[FLASHER_PATH_LEN + FLASHER_FILENAME_LEN + 4];
+            snprintf(fullPath, sizeof(fullPath), "%s/%s", bdir, fn);
+
+            TrionicBinMeta meta{};
+            String binErr;
+            if (!trionicInspectSdFile(fullPath, fsz, meta, binErr)) {
+                addSkipped(fn, binErr.c_str());
+                continue;
+            }
+
+            FlashManifest& m = pkgs_[count_];
+            memset(&m, 0, sizeof(m));
+            m.schema = FLASHER_SCHEMA_VERSION;
+            snprintf(m.id, sizeof(m.id), "%s_%s", meta.isTrionic8 ? "t8bin" : "t7bin", fn);
+            if (findById(m.id) != nullptr) continue;
+
+            snprintf(m.title, sizeof(m.title), "%s: %s", meta.isTrionic8 ? "T8 1MB" : "T7 512K", fn);
+            copyBounded(m.module, sizeof(m.module), meta.isTrionic8 ? "ECM" : "T7");
+            copyBounded(m.partNumber, sizeof(m.partNumber), meta.partNumber);
+            copyBounded(m.version, sizeof(m.version), meta.swId);
+            copyBounded(m.dirName, sizeof(m.dirName), bdir + 1);
+            copyBounded(m.dirPath, sizeof(m.dirPath), bdir);
+
+            copyBounded(m.transport.bus, sizeof(m.transport.bus), "P-BUS");
+            m.transport.bitrate         = 500000UL;
+            m.transport.progBitrate     = 500000UL;
+            m.transport.txId            = meta.isTrionic8 ? 0x7E0UL : 0x240UL;
+            m.transport.rxId            = meta.isTrionic8 ? 0x7E8UL : 0x258UL;
+            m.transport.funcId          = 0x101UL;
+            m.transport.hasFuncId       = meta.isTrionic8;
+            m.transport.disablePeers    = true;
+            m.transport.testerPresentMs = 2000U;
+
+            copyBounded(m.security.algo, sizeof(m.security.algo),
+                        meta.isTrionic8 ? "TRIONIC8_NATIVE" : "TRIONIC7_NATIVE");
+            m.security.level      = meta.isTrionic8 ? 0x01U : 0xFDU;
+            copyBounded(m.security.order, sizeof(m.security.order), "PRE_A5");
+            m.security.hasSecAlgo = meta.isTrionic8;
+            m.security.secAlgo    = meta.isTrionic8 ? 0x0339U : 0U;
+
+            copyBounded(m.protocol.type, sizeof(m.protocol.type),
+                        meta.isTrionic8 ? FLASHER_PROTO_TRIONIC8_BIN : FLASHER_PROTO_TRIONIC7_BIN);
+            m.protocol.enterProgSub   = 0x01U;
+            m.protocol.chunkSize      = 256U;
+            m.protocol.eraseTimeoutMs = 20000UL;
+            m.protocol.functionalA5   = false;
+
+            m.app.present = true;
+            copyBounded(m.app.path, sizeof(m.app.path), fn);
+            m.app.addr    = 0x000000UL;
+            m.app.size    = static_cast<uint32_t>(fsz);
+            m.app.crc32   = meta.imageCrc32;
+            copyBounded(m.app.internalCrc, sizeof(m.app.internalCrc), FLASHER_ICRC_NONE);
+
+            m.dlRegionCount     = 1U;
+            m.dlRegions[0].addr = 0x000000UL;
+            m.dlRegions[0].size = static_cast<uint32_t>(fsz);
+            m.programSupported  = true;
+            m.previewOnly       = false;
+            m.customImage       = true;
+
+            if (meta.isTrionic8) {
+                haveAnyT8 = true;
+                snprintf(m.description, sizeof(m.description),
+                         "P/N %s | SW %s | VIN %s | Default Safe Tune+OS (0x020000-0x0FFFFF, protects Boot & NVRAM).",
+                         meta.partNumber, meta.swId, meta.embeddedVin[0] ? meta.embeddedVin : "NONE");
+                copyBounded(m.warning, sizeof(m.warning),
+                            "Safe Tune+OS preserves 0x000000-0x01FFFF Boot/NVRAM. Tap VERIFY to toggle Full Clone.");
+            } else {
+                haveAnyT7 = true;
+                snprintf(m.description, sizeof(m.description),
+                         "Trionic 7 512KB KWP-CAN | P/N %s | SW %s | VIN %s.",
+                         meta.partNumber, meta.swId, meta.embeddedVin[0] ? meta.embeddedVin : "NONE");
+                copyBounded(m.warning, sizeof(m.warning),
+                            "Ensure stable 12.0V+ battery before flashing Trionic 7 512KB image.");
+            }
+
+            trionicCacheMeta(m.id, meta);
+            count_++;
+            yield();
+        }
+        closeFileGuarded(df);
+    }
+
+    // ---- Phase 4: Built-in Live T8 (1MB) & T7 (512KB) ECU Read/Dump entries ----
+    if (!haveAnyT8 && count_ < FLASHER_MAX_PACKAGES) {
+        FlashManifest& m = pkgs_[count_++];
+        memset(&m, 0, sizeof(m));
+        m.schema = FLASHER_SCHEMA_VERSION;
+        copyBounded(m.id, sizeof(m.id), "builtin_t8_read_1mb");
+        copyBounded(m.title, sizeof(m.title), "Trionic 8 ECU -> Dump 1MB .bin");
+        copyBounded(m.module, sizeof(m.module), "ECM");
+        copyBounded(m.partNumber, sizeof(m.partNumber), "T8_1MB");
+        copyBounded(m.version, sizeof(m.version), "LIVE");
+        copyBounded(m.dirName, sizeof(m.dirName), "ECU_DUMPS");
+        copyBounded(m.dirPath, sizeof(m.dirPath), "/ECU_DUMPS");
+        copyBounded(m.transport.bus, sizeof(m.transport.bus), "P-BUS");
+        m.transport.bitrate         = 500000UL;
+        m.transport.progBitrate     = 500000UL;
+        m.transport.txId            = 0x7E0UL;
+        m.transport.rxId            = 0x7E8UL;
+        m.transport.funcId          = 0x101UL;
+        m.transport.hasFuncId       = true;
+        m.transport.testerPresentMs = 2000U;
+        copyBounded(m.security.algo, sizeof(m.security.algo), "TRIONIC8_NATIVE");
+        m.security.level      = 0x01U;
+        copyBounded(m.security.order, sizeof(m.security.order), "PRE_A5");
+        m.security.hasSecAlgo = true;
+        m.security.secAlgo    = 0x0339U;
+        copyBounded(m.protocol.type, sizeof(m.protocol.type), FLASHER_PROTO_TRIONIC8_BIN);
+        m.dlRegionCount     = 1U;
+        m.dlRegions[0].addr = 0x000000UL;
+        m.dlRegions[0].size = TRIONIC8_BIN_BYTES;
+        m.previewOnly       = true;
+        m.programSupported  = false;
+        copyBounded(m.description, sizeof(m.description),
+                    "Reads full 1,048,576-byte (1 MB) Trionic 8 flash via $27+$23 to /ECU_DUMPS/ for T8Suite.");
+    }
+    if (!haveAnyT7 && count_ < FLASHER_MAX_PACKAGES) {
+        FlashManifest& m = pkgs_[count_++];
+        memset(&m, 0, sizeof(m));
+        m.schema = FLASHER_SCHEMA_VERSION;
+        copyBounded(m.id, sizeof(m.id), "builtin_t7_read_512k");
+        copyBounded(m.title, sizeof(m.title), "Trionic 7 ECU -> Dump 512KB .bin");
+        copyBounded(m.module, sizeof(m.module), "T7");
+        copyBounded(m.partNumber, sizeof(m.partNumber), "T7_512K");
+        copyBounded(m.version, sizeof(m.version), "LIVE");
+        copyBounded(m.dirName, sizeof(m.dirName), "ECU_DUMPS");
+        copyBounded(m.dirPath, sizeof(m.dirPath), "/ECU_DUMPS");
+        copyBounded(m.transport.bus, sizeof(m.transport.bus), "P-BUS");
+        m.transport.bitrate         = 500000UL;
+        m.transport.progBitrate     = 500000UL;
+        m.transport.txId            = 0x240UL;
+        m.transport.rxId            = 0x258UL;
+        m.transport.testerPresentMs = 2000U;
+        copyBounded(m.security.algo, sizeof(m.security.algo), "TRIONIC7_NATIVE");
+        m.security.level = 0xFDU;
+        copyBounded(m.security.order, sizeof(m.security.order), "PRE_A5");
+        copyBounded(m.protocol.type, sizeof(m.protocol.type), FLASHER_PROTO_TRIONIC7_BIN);
+        m.dlRegionCount     = 1U;
+        m.dlRegions[0].addr = 0x000000UL;
+        m.dlRegions[0].size = TRIONIC7_BIN_BYTES;
+        m.previewOnly       = true;
+        m.programSupported  = false;
+        copyBounded(m.description, sizeof(m.description),
+                    "Reads full 524,288-byte (512 KB) Trionic 7 flash via KWP-on-CAN to /ECU_DUMPS/ for T7Suite.");
+    }
 
     // ---- Stable, user-friendly order (insertion sort, n <= 32) --------------------
     if (count_ > 1U) {

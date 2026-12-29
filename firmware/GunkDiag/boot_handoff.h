@@ -14,7 +14,8 @@
 #include <stdint.h>
 #include "build_profile.h"
 
-#define ICM_BOOT_HANDOFF_MAGIC 0x47444833UL // 'GDH3'
+#define ICM_BOOT_HANDOFF_MAGIC     0x47444835UL // 'GDH5'
+#define ICM_BOOT_HANDOFF_MAGIC_INV (~0x47444835UL)
 
 enum IcmDoomCheatBits : uint8_t {
     ICM_DOOM_CHT_GOD     = (1U << 0),
@@ -42,13 +43,22 @@ enum IcmBootTarget : uint8_t {
     ICM_BOOT_TCM_MOD       = 8,
     ICM_BOOT_MARRIAGE      = 9,
     ICM_BOOT_KEYS          = 10,
-    ICM_BOOT_TARGET_MAX    = 10
+    ICM_BOOT_BENCH_REMAN    = 11,
+    ICM_BOOT_USB_MSC        = 12,
+    ICM_BOOT_WIFI_SD        = 13,
+    ICM_BOOT_SEC_USB        = 14,
+    ICM_BOOT_SETUP_EMU_USB   = 15,
+    ICM_BOOT_SETUP_EMU_WIFI  = 16,
+    ICM_BOOT_GAME_MICROTHEFT = 17,
+    ICM_BOOT_TARGET_MAX      = 18
 };
 #define BOOT_MODE_SAAB_DIAG ICM_BOOT_SAAB_DIAG
 
 struct IcmBootHandoff {
     uint32_t magic;
+    uint32_t magicInv;
     uint32_t xorChecksum;
+    uint32_t crc32;
     uint8_t  targetMode;
     uint8_t  returningFromStandalone;
     uint8_t  savedWasCarAwake;
@@ -66,11 +76,15 @@ struct IcmBootHandoff {
     int16_t  returnMenuScroll;
     int16_t  returnMenuSel;
     uint8_t  returnMenuValid;
+    uint8_t  returnGameId; // 0 = CubeBoy, 1 = Freedoom, 2 = OpenLara, 3 = Gunk City 3D, 0xFF = none
     char     gameRomName[64];
     uint8_t  doomCheatMask;
     uint8_t  laraCheatMask;
 };
 
+// Must be called as the VERY FIRST line of setup(): immediately zeroes & disarms
+// RTC_NOINIT + NVS handoff state on ESP_RST_POWERON / PANIC / WDT / BROWNOUT (any != ESP_RST_SW).
+void icmHandoffColdBootSanitize();
 uint8_t icmHandoffConsumeStandaloneTarget();
 bool icmHandoffConsumeReturn(bool& wasCarAwake, uint8_t& powerMode,
                              uint16_t* outMenuScreen = nullptr,
@@ -78,7 +92,8 @@ bool icmHandoffConsumeReturn(bool& wasCarAwake, uint8_t& powerMode,
                              int16_t* outMenuSel = nullptr,
                              bool* outMenuValid = nullptr);
 void icmHandoffPrepareReturnMenu(uint16_t screen, int16_t scrollPx, int16_t selIdx);
-void icmHandoffPrepareGameConfig(const char* romName, uint8_t doomCheats, uint8_t laraCheats);
+void icmHandoffPrepareGameConfig(const char* romName, uint8_t doomCheats, uint8_t laraCheats,
+                                 uint8_t activeGameId = 0xFFU);
 void icmHandoffPreserveForTech2Boot();
 const IcmBootHandoff& icmHandoffCurrent();
 bool icmHandoffApplySavedTime();

@@ -201,7 +201,7 @@ bool FlashSessionLog::flush() {
                     size_t w;
                     {
                         Spi2Guard guard(true);
-                        w = f.write(reinterpret_cast<const uint8_t*>(buf_[idx] + off), chunk);
+                        w = boardHalSdWriteChunked(f, reinterpret_cast<const uint8_t*>(buf_[idx] + off), chunk);
                     }
                     if (w != chunk) { ok = false; break; }
                     off += w;

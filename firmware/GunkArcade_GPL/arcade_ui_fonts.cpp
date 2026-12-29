@@ -1,6 +1,8 @@
 #include "icm2_ui.h"
 #include "ui_font_24.h"
 #include "ui_font_30.h"
+#include "audio_engine.h"
+#include "gunkdong_ble_client.h"
 
 namespace {
 lgfx::PointerWrapper s_wrap24;

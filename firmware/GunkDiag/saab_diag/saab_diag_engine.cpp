@@ -17,7 +17,6 @@
 #include <strings.h>
 #include <time.h>
 
-#include "../ssa_record_types.h"
 #include "../boot_handoff.h"
 #include "../build_profile.h"
 #include "../sec_vault.h"
@@ -28,10 +27,16 @@
 #include "../flasher/flasher_transport.h"
 #include "../games/game_boot.h"
 #include "../diag_launch_guard.h"
+#include "../cim_12842079_gunk_patches.h"
 #include "../icm2_ui.h"
 #include "../sd_logger.h"
 #include "../usb_slcan_cli.h"
-#include "cim_nvm_codec.cpp"
+#include "../gunkdong_usb_host.h"
+#include "../gunkdong_blkx_host.h"   // BLKX buffered BLE: staged CIM applet jobs + windowed $36
+#include "../backup_store.h"
+#include "../cim_nvm_93lc66.h"
+#include <Preferences.h>
+#include "cim_93lc66_codec.cpp"
 
 namespace {
 
@@ -78,6 +83,7 @@ enum SaabDiagCmdType : uint8_t {
     SD_CMD_READ_CFG3B,
     SD_CMD_WRITE_CFG3B,
     SD_CMD_EXIT_SESSION,
+    SD_CMD_SHUTDOWN_FREE_WS,
     SD_CMD_SEC_READ_MASKS,
     SD_CMD_SEC_WRITE_MASKS,
     SD_CMD_SEC_SYNC_VIN,
@@ -102,6 +108,23 @@ enum SaabDiagCmdType : uint8_t {
     SD_CMD_SEC_SAVE_VIRGIN,
     SD_CMD_SEC_INCAR_BACKUP23,
     SD_CMD_SEC_INCAR_RELEASE,
+    SD_CMD_SEC_CIM_APPLET_READ_NVM,
+    SD_CMD_SEC_CIM_APPLET_HEAL_NVM,
+    SD_CMD_SEC_CIM_APPLET_ROLLBACK_NVS,
+    SD_CMD_SEC_CIM_APPLET_WRITE_PIN,
+    SD_CMD_CIM_FW_WIZ_RESET,
+    SD_CMD_CIM_FW_WIZ_STEP1,
+    SD_CMD_CIM_FW_WIZ_STEP2,
+    SD_CMD_CIM_FW_WIZ_STEP2_SMART,
+    SD_CMD_CIM_FW_WIZ_STEP3,
+    SD_CMD_CIM_FW_WIZ_STEP4,
+    SD_CMD_CIM_WIZ_PREFLIGHT,
+    SD_CMD_CIM_MASTER_BACKUP,
+    SD_CMD_CIM_LIVE_EEP_READ,
+    SD_CMD_CIM_LIVE_EEP_COMMIT,
+    SD_CMD_CIM_SVC_EXEC,
+    SD_CMD_CIM_RESTORE_VERIFY,
+    SD_CMD_CIM_RESTORE_EXEC,
 };
 
 struct SaabDiagCmd {
@@ -112,6 +135,7 @@ struct SaabDiagCmd {
     bool            flag;
     uint8_t         extra[6];
     char            vinHint[18];
+    char            pathArg[96];
 };
 
 // ---- PSRAM ArduinoJson v7 allocator (keeps internal DRAM unfragmented) ------
@@ -315,7 +339,7 @@ void appendMasterDiagLog(const char*       action,
     if (f) {
         const size_t wrLen = static_cast<size_t>(
             (n < static_cast<int>(sizeof(s_logScratch.line))) ? n : (sizeof(s_logScratch.line) - 1));
-        f.write(reinterpret_cast<const uint8_t*>(s_logScratch.line), wrLen);
+        boardHalSdWriteChunked(f, reinterpret_cast<const uint8_t*>(s_logScratch.line), wrLen);
         f.flush();
         f.close();
     }
@@ -367,9 +391,8 @@ void activateBusSessionAndSettle(uint8_t busMask) {
     }
 }
 
-// ---- Clean-Room Service $27 SecurityAccess -> SsaRecordFmt::calcSeedKey ---
 // Ground-truth mappings extracted from all 193 entries of t3apps.dwn ecu_channel_t[] @ 0x05D28FE
-// and built-in solver @ 0x050AD66 (0xFF00 = ~seed, 0xFF01 = ~(seed ^ imm16), 0xFF02 = seed).
+// and built-in solver @ 0x050AD66 (0xFF00 = ~seed, 0xFF01 = ~(seed ^ 0x5C3A), 0xFF02 = seed).
 SaabDiag::VehicleEra currentDetectedEraForSas();
 void notifyWorkspaceSecDeny(const char* msg);
 
@@ -382,7 +405,7 @@ uint16_t resolveModuleSasAlgo(const char* moduleId, uint8_t accessLevel) {
     }
     if (strstr(moduleId, "_bcm_") != nullptr) return 0x0361U;
     if (strstr(moduleId, "_tcs_") != nullptr || strstr(moduleId, "_esp_") != nullptr) {
-        return 0xFF01U; // ecu_channel_t[170..181] P-Bus 0x243 TCS/ESP = 0xFF01 ~(seed ^ imm16)
+        return 0xFF01U; // ecu_channel_t[170..181] P-Bus 0x243 TCS/ESP = 0xFF01 ~(seed ^ 0x5C3A)
     }
     if (strstr(moduleId, "_ecm_") != nullptr ||
         strstr(moduleId, "_ddm_") != nullptr ||
@@ -713,6 +736,9 @@ private:
 // =============================================================================
 // PSRAM-Backed Workspace (zero static internal DRAM bloat)
 // =============================================================================
+struct CimNvmPsramSession;
+struct CimFwPsramSession;
+
 struct SaabDiagWorkspace {
     SaabCobsHal              hal;
     SaabDiag::SaabDiagVM     vm;
@@ -734,7 +760,7 @@ struct SaabDiagWorkspace {
     SaabDiagCfgEditView      scratchCfgEdit{};
     uint8_t                  scratchPdu[SaabDiag::SaabDiagVM::MAX_PDU_LEN]{};
 
-    // PSRAM-backed Security / Marriage / Keys / CIM NVM Provisioning state
+    // PSRAM-backed Security / Marriage / Keys / 93LC66 Provisioning state
     SaabDiagSecurityView     sec{};
     uint8_t                  secEepRaw[512]{};
     uint8_t                  secEepPlain[512]{};
@@ -745,6 +771,8 @@ struct SaabDiagWorkspace {
     uint8_t                  secKey32[32]{};
     bool                     secEepActiveLoaded = false;
     char                     secLoadedPath[72]{};
+    CimNvmPsramSession*      cimNvmPsram        = nullptr;
+    CimFwPsramSession*       cimFwPsram         = nullptr;
 
     SaabDiagWorkspace()
         : hal(),
@@ -765,6 +793,10 @@ struct SaabDiagWorkspace {
         sdCopyStr(status.statusText, sizeof(status.statusText), "SCANNING VEHICLE...");
         active.activeActIdx      = -1;
         active.cfgEdit.cfgIdx    = -1;
+        sec.fwWiz.stage          = SD_CIM_FW_STEP1_CONNECT;
+        sec.fwWiz.targetApplyMod = true;
+        sdCopyStr(sec.fwWiz.headline, sizeof(sec.fwWiz.headline), "Step 1/4: Connect Wired USB-C to Vehicle");
+        sdCopyStr(sec.fwWiz.detail, sizeof(sec.fwWiz.detail), "Tap Step 1 to verify USB-C link, voltage & 12842079AA ID");
     }
 };
 
@@ -926,7 +958,7 @@ bool loadJsonFromSdToPsram(const char* path, JsonDocument& outDoc, char* errOut,
         size_t got = 0U;
         {
             Spi2Guard guard(true);
-            got = f.read(reinterpret_cast<uint8_t*>(buf + offset), chunk);
+            got = boardHalSdReadChunked(f, reinterpret_cast<uint8_t*>(buf + offset), chunk);
         }
         if (got == 0U) {
             readOk = false;
@@ -2396,11 +2428,28 @@ void taskSaabDiagWorker(void* param) {
                     break;
                 case SD_CMD_EXIT_SESSION:
                     closeActiveModuleInWorker(true);
+                    secFreeAllCimPsramSessionsInWorker();
                     appendMasterDiagLog("SESSION_EXIT", SaabDiag::BusType::UNKNOWN, 0U, 0U, nullptr, 0U, nullptr, 0U, true, "SESSION CLOSED");
                     xSemaphoreTake(g_stateMux, portMAX_DELAY);
                     setStatusLocked(false, "SESSION CLOSED");
                     xSemaphoreGive(g_stateMux);
+                    g_sessionActive.store(false, std::memory_order_release);
                     break;
+                case SD_CMD_SHUTDOWN_FREE_WS:
+                    closeActiveModuleInWorker(true);
+                    secFreeAllCimPsramSessionsInWorker();
+                    g_activeBusMask.store(0U, std::memory_order_release);
+                    g_sessionActive.store(false, std::memory_order_release);
+                    if (g_stateMux) xSemaphoreTake(g_stateMux, portMAX_DELAY);
+                    if (g_ws) {
+                        g_ws->~SaabDiagWorkspace();
+                        heap_caps_free(g_ws);
+                        g_ws = nullptr;
+                    }
+                    if (g_stateMux) xSemaphoreGive(g_stateMux);
+                    g_workerTask = nullptr;
+                    vTaskDelete(nullptr);
+                    return;
                 case SD_CMD_SEC_READ_MASKS:
                     handleSecReadMasksInWorker();
                     break;
@@ -2478,10 +2527,67 @@ void taskSaabDiagWorker(void* param) {
                     handleSecProvisionSdEepromInWorker(cmd.flag, cmd.argA != 0U);
                     break;
                 case SD_CMD_SEC_INCAR_BACKUP23:
-                    handleSecInCarBackup23InWorker();
+                    handleSecCimAppletReadNvmInWorker();
                     break;
                 case SD_CMD_SEC_INCAR_RELEASE:
                     handleSecInCarReleaseInWorker(cmd.flag);
+                    break;
+                case SD_CMD_SEC_CIM_APPLET_READ_NVM:
+                    handleSecCimAppletReadNvmInWorker();
+                    break;
+                case SD_CMD_SEC_CIM_APPLET_HEAL_NVM:
+                    handleSecCimAppletHealNvmInWorker();
+                    break;
+                case SD_CMD_SEC_CIM_APPLET_ROLLBACK_NVS:
+                    handleSecCimAppletRollbackNvsInWorker();
+                    break;
+                case SD_CMD_SEC_CIM_APPLET_WRITE_PIN:
+                    handleSecCimAppletWritePinInWorker(cmd.extra);
+                    break;
+                case SD_CMD_CIM_FW_WIZ_RESET:
+                    handleCimFwWizResetInWorker(cmd.flag);
+                    break;
+                case SD_CMD_CIM_FW_WIZ_STEP1:
+                    handleCimFwWizStep1ConnectInWorker();
+                    break;
+                case SD_CMD_CIM_FW_WIZ_STEP2:
+                    handleCimFwWizStep2SmartInWorker(true);
+                    break;
+                case SD_CMD_CIM_FW_WIZ_STEP2_SMART:
+                    handleCimFwWizStep2SmartInWorker(cmd.flag);
+                    break;
+                case SD_CMD_CIM_FW_WIZ_STEP3:
+                    handleCimFwWizStep3PatchInWorker(cmd.flag);
+                    break;
+                case SD_CMD_CIM_FW_WIZ_STEP4:
+                    handleCimFwWizStep4FlashInWorker();
+                    break;
+                case SD_CMD_CIM_WIZ_PREFLIGHT:
+                    handleCimWizPreflightInWorker(cmd.flag);
+                    break;
+                case SD_CMD_CIM_MASTER_BACKUP:
+                    handleCimMasterBackupInWorker();
+                    break;
+                case SD_CMD_CIM_LIVE_EEP_READ:
+                    handleCimLiveEepReadInWorker();
+                    break;
+                case SD_CMD_CIM_LIVE_EEP_COMMIT:
+                    handleCimLiveEepCommitInWorker();
+                    break;
+                case SD_CMD_CIM_SVC_EXEC: {
+                    const uint32_t mArg = static_cast<uint32_t>(cmd.extra[0]) |
+                                          (static_cast<uint32_t>(cmd.extra[1]) << 8U) |
+                                          (static_cast<uint32_t>(cmd.extra[2]) << 16U) |
+                                          (static_cast<uint32_t>(cmd.extra[3]) << 24U);
+                    uint8_t b4[4] = { cmd.extra[0], cmd.extra[1], cmd.extra[2], cmd.extra[3] };
+                    handleCimServiceExecInWorker(cmd.argA, mArg, b4, cmd.flag);
+                    break;
+                }
+                case SD_CMD_CIM_RESTORE_VERIFY:
+                    handleCimRestoreVerifyInWorker(cmd.pathArg, cmd.flag);
+                    break;
+                case SD_CMD_CIM_RESTORE_EXEC:
+                    handleCimRestoreExecInWorker(cmd.pathArg, cmd.flag);
                     break;
                 default:
                     break;
@@ -2518,7 +2624,7 @@ bool ensureSaabDiagInitialized() {
     }
     if (!g_workerTask) {
         BaseType_t rc = xTaskCreatePinnedToCore(
-            taskSaabDiagWorker, "Task_SaabDiag", 12288, nullptr, 10, &g_workerTask, 1);
+            taskSaabDiagWorker, "Task_SaabDiag", 16384, nullptr, 10, &g_workerTask, 1);
         if (rc != pdPASS) {
             g_workerTask = nullptr;
             return false;
@@ -2573,9 +2679,18 @@ void saabDiagOnBroadcastVin(const char* vin17) {
     portEXIT_CRITICAL(&g_liveVinMux);
 }
 
+static std::atomic<int16_t>  g_liveSasRaw16{0};
+static std::atomic<uint32_t> g_liveSasRxMs{0U};
+
 void saabDiagOnCanRecord(const CanLogRecord& rec) {
     if ((rec.flags & (ICM_CAN_FLAG_SELF_TX | ICM_CAN_FLAG_SYNTH_TEST | ICM_CAN_FLAG_SLCAN_INJ)) != 0U) {
         return;
+    }
+    if (rec.bus_id == ICM_BUS_PBUS && rec.can_id == 0x1E5U && rec.dlc >= 3U) {
+        const int16_t raw16 = static_cast<int16_t>((static_cast<uint16_t>(rec.data[1]) << 8U) | rec.data[2]);
+        const uint32_t now  = millis();
+        g_liveSasRaw16.store(raw16, std::memory_order_relaxed);
+        g_liveSasRxMs.store((now != 0U) ? now : 1U, std::memory_order_release);
     }
     if (rec.bus_id == ICM_BUS_IBUS) {
         const uint32_t now = millis();
@@ -2713,6 +2828,28 @@ void saabDiagExitSession() {
     g_sessionActive.store(false, std::memory_order_release);
 }
 
+void saabDiagExitSessionAndFreePsram() {
+    if (!g_ws && !g_workerTask) {
+        g_activeBusMask.store(0U, std::memory_order_release);
+        g_sessionActive.store(false, std::memory_order_release);
+        return;
+    }
+    QueueHandle_t q = g_cmdQ.load(std::memory_order_acquire);
+    if (q) {
+        xQueueReset(q);
+        SaabDiagCmd cmd{};
+        cmd.type = SD_CMD_SHUTDOWN_FREE_WS;
+        if (xQueueSend(q, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
+            const uint32_t waitDl = millis() + 900UL;
+            while (g_workerTask != nullptr && static_cast<int32_t>(waitDl - millis()) > 0) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+    }
+    g_activeBusMask.store(0U, std::memory_order_release);
+    g_sessionActive.store(false, std::memory_order_release);
+}
+
 void saabDiagRequestLoadManifest(const char* hintVin) {
     SaabDiagCmd cmd{};
     cmd.type = SD_CMD_LOAD_MANIFEST;
@@ -2803,7 +2940,7 @@ void saabDiagRequestWriteCfg3B(uint8_t cfgIdx, uint8_t optIdx, bool forcePreview
 }
 
 // =============================================================================
-// Security / Marriage / Keys / CIM NVM Virginizer Public API
+// Security / Marriage / Keys / 93LC66 Virginizer Public API
 // =============================================================================
 void saabDiagCopySecurityView(SaabDiagSecurityView& out) {
     if (!g_ws || !g_stateMux) {
@@ -2970,12 +3107,168 @@ bool saabDiagRequestProvisionSdCimEeprom(bool keepVin, bool keepScl) {
 }
 
 bool saabDiagRequestInCarCimBackup23() {
-    SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_INCAR_BACKUP23;
-    return pushSaabDiagCmd(cmd);
+    return saabDiagRequestCimAppletReadNvm();
 }
 
 bool saabDiagRequestInCarCimRelease(bool keepScl) {
     SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_INCAR_RELEASE; cmd.flag = keepScl;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimAppletReadNvm() {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_CIM_APPLET_READ_NVM;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimAppletHealNvm() {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_CIM_APPLET_HEAL_NVM;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimAppletRollbackNvs() {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_CIM_APPLET_ROLLBACK_NVS;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimAppletWritePin(const uint8_t pin4[4]) {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_CIM_APPLET_WRITE_PIN;
+    if (pin4) memcpy(cmd.extra, pin4, 4U);
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagCimFwWizardReset(bool freePsram) {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_CIM_FW_WIZ_RESET; cmd.flag = freePsram;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimFwWizStep1Connect() {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_CIM_FW_WIZ_STEP1;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimFwWizStep2Download() {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_CIM_FW_WIZ_STEP2;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimFwWizStep3Patch(bool applyMod) {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_CIM_FW_WIZ_STEP3; cmd.flag = applyMod;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimFwWizStep4Flash() {
+    SaabDiagCmd cmd{}; cmd.type = SD_CMD_CIM_FW_WIZ_STEP4;
+    return pushSaabDiagCmd(cmd);
+}
+
+void saabDiagCimPageWizClearOpLog() {
+    if (!g_ws || !g_stateMux) return;
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
+    pw.opRunning       = false;
+    pw.opWriteActive   = false;
+    pw.opDone          = false;
+    pw.opSuccess       = false;
+    pw.fastPathMatched = false;
+    pw.opPercent       = 0U;
+    pw.opIndeterminate = false;
+    pw.logCount        = 0U;
+    memset(pw.logLines, 0, sizeof(pw.logLines));
+    bumpStateSeqLocked();
+    xSemaphoreGive(g_stateMux);
+}
+
+bool saabDiagCimIsWriteTransmitting() {
+    if (!g_ws || !g_stateMux) return false;
+    bool act = false;
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) == pdTRUE) {
+        if (g_ws) act = g_ws->sec.pageWiz.opWriteActive;
+        xSemaphoreGive(g_stateMux);
+    }
+    return act;
+}
+
+bool saabDiagGetLiveSteeringAngleDeg(float& outDeg) {
+    const uint32_t rxMs = g_liveSasRxMs.load(std::memory_order_acquire);
+    if (rxMs == 0U || (millis() - rxMs) > 2200UL) {
+        outDeg = 0.0f;
+        return false;
+    }
+    outDeg = static_cast<float>(g_liveSasRaw16.load(std::memory_order_relaxed)) * 0.0625f;
+    return true;
+}
+
+bool saabDiagRequestCimWizPreflight(bool withAutoEepromBackup) {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_WIZ_PREFLIGHT;
+    cmd.flag = withAutoEepromBackup;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimMasterBackup() {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_MASTER_BACKUP;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimFwWizStep2Smart(bool forceFullRead) {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_FW_WIZ_STEP2_SMART;
+    cmd.flag = forceFullRead;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimLiveEepromRead() {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_LIVE_EEP_READ;
+    return pushSaabDiagCmd(cmd);
+}
+
+void saabDiagStageCimNvmAdjustment(uint8_t fieldId, int deltaOrVal) {
+    if (!g_ws || !g_stateMux) return;
+    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    if (g_ws) {
+        secStageCimNvmAdjustmentLocked(fieldId, deltaOrVal);
+        bumpStateSeqLocked();
+    }
+    xSemaphoreGive(g_stateMux);
+}
+
+bool saabDiagRequestCimLiveEepromCommit() {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_LIVE_EEP_COMMIT;
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimServiceExec(uint8_t svcKind, uint32_t maskArg, const uint8_t bytes4[4], bool boolFlag) {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_SVC_EXEC;
+    cmd.argA = svcKind;
+    cmd.flag = boolFlag;
+    if (bytes4 && (svcKind == SD_CIM_SVC_VERIFY_PIN || svcKind == SD_CIM_SVC_WRITE_PIN_EEP)) {
+        memcpy(cmd.extra, bytes4, 4U);
+    } else {
+        cmd.extra[0] = static_cast<uint8_t>(maskArg & 0xFFU);
+        cmd.extra[1] = static_cast<uint8_t>((maskArg >> 8U) & 0xFFU);
+        cmd.extra[2] = static_cast<uint8_t>((maskArg >> 16U) & 0xFFU);
+        cmd.extra[3] = static_cast<uint8_t>((maskArg >> 24U) & 0xFFU);
+    }
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimRestoreVerify(const char* path, bool isFlash179k) {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_RESTORE_VERIFY;
+    cmd.flag = isFlash179k;
+    sdCopyStr(cmd.pathArg, sizeof(cmd.pathArg), path);
+    return pushSaabDiagCmd(cmd);
+}
+
+bool saabDiagRequestCimRestoreExecute(const char* path, bool isFlash179k) {
+    SaabDiagCmd cmd{};
+    cmd.type = SD_CMD_CIM_RESTORE_EXEC;
+    cmd.flag = isFlash179k;
+    sdCopyStr(cmd.pathArg, sizeof(cmd.pathArg), path);
     return pushSaabDiagCmd(cmd);
 }
 

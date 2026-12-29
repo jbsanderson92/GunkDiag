@@ -56,9 +56,9 @@ SdLoggingMode    g_savedModeBeforeUsb = LOG_OFF;
 File                 g_selfTestFile;
 DtcEntry*            s_sdDtcSnap = nullptr;
 VehicleStateSnapshot s_sdVehSnap{};
-char                 s_sdLineBuf[96]{};
-CanLogRecord         s_sdRecTmp{};
-DiagLogRecord        s_sdDiagTmp{};
+EXT_RAM_BSS_ATTR char                 s_sdLineBuf[96];
+EXT_RAM_BSS_ATTR CanLogRecord         s_sdRecTmp;
+EXT_RAM_BSS_ATTR DiagLogRecord        s_sdDiagTmp;
 
 uint32_t      g_dtcSaveSeq        = 0;
 bool          g_dtcLastSavedOk    = false;
@@ -216,7 +216,7 @@ void flushStages(bool syncDir) {
 
     Spi2Guard guard(true);
     if (g_stageILen > 0U && g_ibusFile) {
-        const size_t w = g_ibusFile.write(reinterpret_cast<const uint8_t*>(g_stageI), g_stageILen);
+        const size_t w = boardHalSdWriteChunked(g_ibusFile, reinterpret_cast<const uint8_t*>(g_stageI), g_stageILen);
         g_ibusBytes += static_cast<uint32_t>(w);
         if (w != g_stageILen) {
             g_sdDrops++;
@@ -226,7 +226,7 @@ void flushStages(bool syncDir) {
         g_stageILen = 0U;
     }
     if (g_stagePLen > 0U && g_pbusFile) {
-        const size_t w = g_pbusFile.write(reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
+        const size_t w = boardHalSdWriteChunked(g_pbusFile, reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
         g_pbusBytes += static_cast<uint32_t>(w);
         if (w != g_stagePLen) {
             g_sdDrops++;
@@ -827,7 +827,7 @@ void taskSdLogger(void* param) {
                 if (g_sdReady && g_selfTestFile) {
                     Spi2Guard guard(true);
                     if (g_stagePLen > 0U && g_stageP) {
-                        const size_t w = g_selfTestFile.write(reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
+                        const size_t w = boardHalSdWriteChunked(g_selfTestFile, reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
                         if (w != g_stagePLen) g_selfTestWriteFail = true;
                         g_stagePLen = 0U;
                     }
@@ -860,7 +860,7 @@ void taskSdLogger(void* param) {
                                 g_stagePLen += len;
                             } else if (g_pbusFile) {
                                 Spi2Guard guard(true);
-                                g_pbusBytes += static_cast<uint32_t>(g_pbusFile.write(reinterpret_cast<const uint8_t*>(s_sdLineBuf), len));
+                                g_pbusBytes += static_cast<uint32_t>(boardHalSdWriteChunked(g_pbusFile, reinterpret_cast<const uint8_t*>(s_sdLineBuf), len));
                             }
                         }
                     }
@@ -879,7 +879,7 @@ void taskSdLogger(void* param) {
                                 g_stageILen += len;
                             } else if (g_ibusFile) {
                                 Spi2Guard guard(true);
-                                g_ibusBytes += static_cast<uint32_t>(g_ibusFile.write(reinterpret_cast<const uint8_t*>(s_sdLineBuf), len));
+                                g_ibusBytes += static_cast<uint32_t>(boardHalSdWriteChunked(g_ibusFile, reinterpret_cast<const uint8_t*>(s_sdLineBuf), len));
                             }
                         }
                     }
@@ -981,7 +981,7 @@ void taskSdLogger(void* param) {
                         if (g_stageP && g_stageCap > 0U) {
                             if (g_stagePLen + len > g_stageCap) {
                                 Spi2Guard guard(true);
-                                const size_t w = g_selfTestFile.write(reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
+                                const size_t w = boardHalSdWriteChunked(g_selfTestFile, reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
                                 if (w != g_stagePLen) g_selfTestWriteFail = true;
                                 g_stagePLen = 0U;
                             }
@@ -989,13 +989,13 @@ void taskSdLogger(void* param) {
                             g_stagePLen += len;
                             if (g_stagePLen >= SD_FLUSH_CHUNK_BYTES) {
                                 Spi2Guard guard(true);
-                                const size_t w = g_selfTestFile.write(reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
+                                const size_t w = boardHalSdWriteChunked(g_selfTestFile, reinterpret_cast<const uint8_t*>(g_stageP), g_stagePLen);
                                 if (w != g_stagePLen) g_selfTestWriteFail = true;
                                 g_stagePLen = 0U;
                             }
                         } else {
                             Spi2Guard guard(true);
-                            const size_t w = g_selfTestFile.write(reinterpret_cast<const uint8_t*>(s_sdLineBuf), len);
+                            const size_t w = boardHalSdWriteChunked(g_selfTestFile, reinterpret_cast<const uint8_t*>(s_sdLineBuf), len);
                             if (w != len) g_selfTestWriteFail = true;
                         }
                     }
@@ -1042,7 +1042,7 @@ void taskSdLogger(void* param) {
                         }
                     } else if (g_pbusFile) {
                         Spi2Guard guard(true);
-                        const size_t w = g_pbusFile.write(reinterpret_cast<const uint8_t*>(s_sdLineBuf), len);
+                        const size_t w = boardHalSdWriteChunked(g_pbusFile, reinterpret_cast<const uint8_t*>(s_sdLineBuf), len);
                         g_pbusBytes += static_cast<uint32_t>(w);
                         if (w != len) {
                             g_sdDrops++;
@@ -1074,7 +1074,7 @@ void taskSdLogger(void* param) {
                         }
                     } else if (g_ibusFile) {
                         Spi2Guard guard(true);
-                        const size_t w = g_ibusFile.write(reinterpret_cast<const uint8_t*>(s_sdLineBuf), len);
+                        const size_t w = boardHalSdWriteChunked(g_ibusFile, reinterpret_cast<const uint8_t*>(s_sdLineBuf), len);
                         g_ibusBytes += static_cast<uint32_t>(w);
                         if (w != len) {
                             g_sdDrops++;

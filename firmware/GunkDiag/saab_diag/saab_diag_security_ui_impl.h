@@ -1,16 +1,15 @@
 // =============================================================================
-// saab_diag_security_ui_impl.h - Headerless CIM ADJUSTMENT (with M16C SCL Delete
-// ROM Patcher) Saab Matte UI
+// saab_diag_security_ui_impl.h - Headerless CIM Adjustments (100% In-PSRAM
 // -----------------------------------------------------------------------------
 // #included inside saab_diag_ui.cpp (inside icm2_ui.cpp's anonymous namespace).
-//   - SAAB_ROLE_MARRIAGE / SAAB_ROLE_KEYS -> Consolidated Headerless CIM Adjustment
+//   - SAAB_ROLE_MARRIAGE / SAAB_ROLE_KEYS -> Consolidated Headerless CIM Adjustments
 //       * Strict y = 15..319 viewport (y = 0..14 solid black bezel, zero top banner,
 //         zero bottom 78 px < / > dock, distinct matte [ EXIT ] at bottom of Home
 //         and [ < BACK ] inside sub-views).
-//       * 1. Module Marriage & Divorce (plain-English + "Pair Stock Column Lock (Factory SCL)")
-//       * 2. Keys & Remotes (live count, PIN check, Add Key/Sync Remote, Erase Lost Keys, Sync T8)
-//       * 3. CIM Firmware Mod (SCL Delete Builder -> /FLASHER/CIM_12842079AA_SCL_DEL/ + 1-tap Flasher)
-//       * 4. Steering Zero & CIM Backup (0 deg SAS calibration + /CIM_EEPROM/ backup)
+//       * 1. Module Marriage & Divorce (plain-English + live 93LC66A PSRAM applets)
+//       * 2. Keys & Remotes (live 93LC66A count, PIN check/write, Add Key, Erase, Sync T8)
+//       * 3. CIM Firmware Mod (4-Step In-PSRAM Guided Firmware Wizard — zero SD files)
+//       * 4. Steering Zero & Live NVM (0 deg SAS cal, live 93LC66A PSRAM read/heal & 544B NVS rollback)
 //       * [ EXIT ]
 // =============================================================================
 
@@ -23,7 +22,7 @@ enum SduiCimAdjustView : uint8_t {
     SDUI_CIM_PIN_EDIT    = 11U, //    -> Check / Enter Security PIN
     SDUI_CIM_SCL_BUILDER = 12U, // 3. CIM Firmware Mod (SCL Delete Builder)
     SDUI_CIM_SAS_BACKUP  = 13U, // 4. Steering Zero & CIM Backup
-    SDUI_CIM_EEP_INSPECT = 14U  //    -> CIM NVM Saved Backup Inspector
+    SDUI_CIM_EEP_INSPECT = 14U  //    -> 93LC66A Saved Backup Inspector
 };
 
 static inline bool sduiIsCimAdjustMode(uint8_t mode) {
@@ -74,950 +73,19 @@ static const char* sduiPlainBusModuleName(uint8_t didOffset, uint8_t bit) {
 }
 
 // =============================================================================
-// PSRAM-Backed CIM 12842079 M16C SCL Delete ROM Patcher & Package Builder
+// Lifecycle & Hardware Readiness Hash Helpers (Zero SD Card Files)
 // =============================================================================
-// Verified M16C (0x0D0000..0x0FBDFF, 179,712 bytes = 0x02BE00) patch sites:
-//   1) 0x0E0578 (file +0x10578, 11 B) — SCL Unlock immobilizer gate:
-//      Stock  : EC 68 D8 02 80 00 6A 0F 97 FD 12
-//      Patched: 97 FD 12 12 B7 17 0D C4 01 B3 F3
-//               (AND.b #0xFD,0x1212; MOV.b #0,0x0D17; MOV.b #1,R0L; MOV.b #0,R0H; RTS)
-//   2) 0x0E0A02 (file +0x10A02, 7 B)  — SCL Lock dispatcher:
-//      Stock  : EC 68 D8 02 80 00 6A
-//      Patched: B7 17 0D C4 01 B3 F3
-//               (MOV.b #0,0x0D17; MOV.b #1,R0L; MOV.b #0,R0H; RTS)
-// =============================================================================
-static constexpr uint32_t kCim12842079FlashBase = 0x0D0000UL;
-static constexpr size_t   kCim12842079AppSize   = FLASHER_CIM_APP_SIZE; // 179,712 (0x02BE00)
-static constexpr size_t   kCim12842079OffUnlock = 0x10578U;             // 0x0E0578 - 0x0D0000
-static constexpr size_t   kCim12842079OffLock   = 0x10A02U;             // 0x0E0A02 - 0x0D0000
-static constexpr const char* kCimSclDelOutDir   = "/FLASHER/CIM_12842079AA_SCL_DEL";
-
-static constexpr uint8_t kCimSclUnlockStock[11] = {
-    0xEC, 0x68, 0xD8, 0x02, 0x80, 0x00, 0x6A, 0x0F, 0x97, 0xFD, 0x12
-};
-static constexpr uint8_t kCimSclUnlockPatch[11] = {
-    0x97, 0xFD, 0x12, 0x12, 0xB7, 0x17, 0x0D, 0xC4, 0x01, 0xB3, 0xF3
-};
-static constexpr uint8_t kCimSclLockStock[7] = {
-    0xEC, 0x68, 0xD8, 0x02, 0x80, 0x00, 0x6A
-};
-static constexpr uint8_t kCimSclLockPatch[7] = {
-    0xB7, 0x17, 0x0D, 0xC4, 0x01, 0xB3, 0xF3
-};
-
-// Default OEM 12842079AA / 12789509AA 20-byte GM SPS GBF headers
-static constexpr uint8_t kDefaultCimAppGbfHdr[20] = {
-    0xC5, 0xA8, 0x00, 0x01, 0x21, 0x00, 0xC3, 0xF4, 0x5F, 0x41,
-    0x41, 0x01, 0x00, 0x0D, 0x00, 0x00, 0x00, 0x02, 0xBE, 0x00
-};
-static constexpr uint8_t kDefaultCimLoaderGbfHdr[20] = {
-    0xA6, 0x94, 0x00, 0x02, 0x21, 0x78, 0x69, 0xD6, 0x24, 0x62,
-    0x62, 0x01, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x03, 0x63
-};
-
-struct CimSclSourceItem {
-    bool isGbf;
-    bool isPkgDir;
-    char label[40];
-    char appPath[96];
-    char dirPath[80];
-};
-
-struct CimSclModWorkspace {
-    uint32_t         uiSeq;
-    uint8_t          sourceCount;
-    int8_t           selectedSrc;
-    CimSclSourceItem sources[10];
-
-    bool             scanned;
-    bool             loaded;
-    bool             supportedSw;
-    bool             hasLoader;
-    bool             sclDeleteOn;
-    bool             crcVerified;
-    bool             outPkgExists;
-    bool             savedThisSession;
-
-    uint16_t         stockBankCrcs[3];
-    uint16_t         workBankCrcs[3];
-    uint32_t         loaderCrc32;
-    uint32_t         workAppCrc32;
-    uint16_t         workGbfCsum;
-
-    char             partNumber[20];
-    char             headline[56];
-    char             detail[64];
-
-    size_t           loaderLen;
-    size_t           utilityLen;
-    uint8_t          baseAppGbfHdr[20];
-    uint8_t          workAppGbfHdr[20];
-    uint8_t          loaderGbfHdr[20];
-    uint8_t          loaderBuf[2048];
-    uint8_t          utilityBuf[1024];
-    uint8_t          ioChunk[FLASHER_SD_READ_CHUNK];
-    char             manifestBuf[4096];
-    uint8_t          stockApp[kCim12842079AppSize];
-    uint8_t          workApp[kCim12842079AppSize];
-};
-
-CimSclModWorkspace* s_cimSclWs = nullptr;
-
-CimSclModWorkspace* sduiEnsureCimSclWs() {
-    if (s_cimSclWs) return s_cimSclWs;
-    void* mem = heap_caps_calloc(1U, sizeof(CimSclModWorkspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!mem) return nullptr;
-    s_cimSclWs = static_cast<CimSclModWorkspace*>(mem);
-    s_cimSclWs->uiSeq = 1U;
-    return s_cimSclWs;
-}
-
-void sduiFreeCimSclWs() {
-    if (s_cimSclWs) {
-        heap_caps_free(s_cimSclWs);
-        s_cimSclWs = nullptr;
-    }
-}
-
-uint32_t sduiSumBytesU32(const uint8_t* p, size_t n) {
-    uint32_t s = 0UL;
-    for (size_t i = 0U; i < n; ++i) s += p[i];
-    return s;
-}
-
-void sduiSha256Hex(const uint8_t* data, size_t len, char outHex[65]) {
-    uint8_t digest[32]{};
-    mbedtls_sha256(data, len, digest, 0);
-    for (size_t i = 0U; i < 32U; ++i) {
-        snprintf(outHex + i * 2U, 3U, "%02x", digest[i]);
-    }
-    outHex[64] = '\0';
-}
-
-void sduiBytesToUpperHex(const uint8_t* data, size_t len, char* outHex, size_t cap) {
-    if (!outHex || cap == 0U) return;
-    size_t pos = 0U;
-    for (size_t i = 0U; i < len && (pos + 2U) < cap; ++i) {
-        snprintf(outHex + pos, cap - pos, "%02X", data[i]);
-        pos += 2U;
-    }
-    outHex[pos] = '\0';
-}
-
-bool sduiHexToBytes20(const char* hex40, uint8_t out20[20]) {
-    if (!hex40) return false;
-    while (*hex40 == ' ' || *hex40 == '"') hex40++;
-    for (size_t i = 0U; i < 20U; ++i) {
-        auto nib = [](char ch, uint8_t& v) -> bool {
-            if (ch >= '0' && ch <= '9') { v = static_cast<uint8_t>(ch - '0'); return true; }
-            if (ch >= 'a' && ch <= 'f') { v = static_cast<uint8_t>(ch - 'a' + 10); return true; }
-            if (ch >= 'A' && ch <= 'F') { v = static_cast<uint8_t>(ch - 'A' + 10); return true; }
-            return false;
-        };
-        uint8_t hi = 0U, lo = 0U;
-        if (!nib(hex40[i * 2U], hi) || !nib(hex40[i * 2U + 1U], lo)) return false;
-        out20[i] = static_cast<uint8_t>((hi << 4U) | lo);
-    }
-    return out20[4] == 0x21U;
-}
-
-bool sduiReadSdFileChunked(const char* path, uint8_t* dst, size_t maxBytes, size_t& outLen) {
-    outLen = 0U;
-    if (!path || !dst || !sdEnsureMounted()) return false;
-    File f;
-    size_t fsz = 0U;
-    {
-        Spi2Guard guard(true);
-        if (!SD.exists(path)) return false;
-        f = SD.open(path, FILE_READ);
-        if (f && !f.isDirectory()) fsz = f.size();
-    }
-    if (!f || fsz == 0U || fsz > maxBytes) {
-        if (f) { Spi2Guard guard(true); f.close(); }
-        return false;
-    }
-    size_t off = 0U;
-    bool ok = true;
-    while (off < fsz) {
-        const size_t take = ((fsz - off) > FLASHER_SD_READ_CHUNK) ? FLASHER_SD_READ_CHUNK : (fsz - off);
-        size_t got = 0U;
-        {
-            Spi2Guard guard(true);
-            got = f.read(dst + off, take);
-        }
-        if (got != take) { ok = false; break; }
-        off += got;
-        yield();
-    }
-    {
-        Spi2Guard guard(true);
-        f.close();
-    }
-    if (!ok) return false;
-    outLen = fsz;
-    return true;
-}
-
-bool sduiWriteAndVerifySdFile(const char* path, const uint8_t* src, size_t len, uint8_t* verifyChunk) {
-    if (!path || (!src && len > 0U) || !verifyChunk || !sdEnsureMounted()) return false;
-    File f;
-    {
-        Spi2Guard guard(true);
-        if (SD.exists(path)) SD.remove(path);
-        f = SD.open(path, FILE_WRITE);
-    }
-    if (!f) return false;
-
-    size_t off = 0U;
-    bool ok = true;
-    while (off < len) {
-        const size_t take = ((len - off) > FLASHER_SD_READ_CHUNK) ? FLASHER_SD_READ_CHUNK : (len - off);
-        size_t wr = 0U;
-        {
-            Spi2Guard guard(true);
-            wr = f.write(src + off, take);
-        }
-        if (wr != take) { ok = false; break; }
-        off += wr;
-        yield();
-    }
-    {
-        Spi2Guard guard(true);
-        f.flush();
-        f.close();
-    }
-    if (!ok) return false;
-
-    // Full byte-for-byte readback verification
-    File rf;
-    size_t rsz = 0U;
-    {
-        Spi2Guard guard(true);
-        rf = SD.open(path, FILE_READ);
-        if (rf) rsz = rf.size();
-    }
-    if (!rf || rsz != len) {
-        if (rf) { Spi2Guard guard(true); rf.close(); }
-        return false;
-    }
-    off = 0U;
-    while (off < len) {
-        const size_t take = ((len - off) > FLASHER_SD_READ_CHUNK) ? FLASHER_SD_READ_CHUNK : (len - off);
-        size_t got = 0U;
-        {
-            Spi2Guard guard(true);
-            got = rf.read(verifyChunk, take);
-        }
-        if (got != take || memcmp(verifyChunk, src + off, take) != 0) {
-            ok = false;
-            break;
-        }
-        off += got;
-        yield();
-    }
-    {
-        Spi2Guard guard(true);
-        rf.close();
-    }
-    return ok;
-}
-
-void sduiComputeCim3BankCrcs(const uint8_t* app, uint16_t outBanks[3]) {
-    outBanks[0] = flasherCrc16Mcrf4xx(app + 0x00006U, 0x10000U - 0x00006U);
-    outBanks[1] = flasherCrc16Mcrf4xx(app + 0x10000U, 0x20000U - 0x10000U);
-    outBanks[2] = flasherCrc16Mcrf4xx(app + 0x20000U, kCim12842079AppSize - 0x20000U);
-}
-
-void sduiWriteCim3BankHeader(uint8_t* app, const uint16_t banks[3]) {
-    for (uint8_t i = 0U; i < 3U; ++i) {
-        app[i * 2U]      = static_cast<uint8_t>((banks[i] >> 8U) & 0xFFU);
-        app[i * 2U + 1U] = static_cast<uint8_t>(banks[i] & 0xFFU);
-    }
-}
-
-void sduiRebuildCimSclWorkImage(CimSclModWorkspace& ws) {
-    ws.uiSeq++;
-    if (!ws.loaded || !ws.supportedSw) {
-        ws.crcVerified = false;
-        return;
-    }
-
-    // 1. Copy verified clean stock 12842079AA baseline -> workApp
-    memcpy(ws.workApp, ws.stockApp, kCim12842079AppSize);
-
-    // 2. Apply verified M16C SCL unlock/lock bypass patches when enabled
-    if (ws.sclDeleteOn) {
-        memcpy(ws.workApp + kCim12842079OffUnlock, kCimSclUnlockPatch, sizeof(kCimSclUnlockPatch));
-        memcpy(ws.workApp + kCim12842079OffLock,   kCimSclLockPatch,   sizeof(kCimSclLockPatch));
-    }
-
-    // 3. Recalculate M16C 3-bank CRC-16/MCRF4XX flash header (6-byte big-endian [crc0, crc1, crc2])
-    sduiComputeCim3BankCrcs(ws.workApp, ws.workBankCrcs);
-    sduiWriteCim3BankHeader(ws.workApp, ws.workBankCrcs);
-
-    String crcErr;
-    ws.crcVerified = FlashPackageManager::verifyInternalChecksum(
-        FLASHER_ICRC_CIM_3BANK, ws.workApp, kCim12842079AppSize, crcErr);
-    ws.workAppCrc32 = flasherCrc32(ws.workApp, kCim12842079AppSize);
-
-    // 4. Recalculate 20-byte GM SPS GBF header checksum
-    memcpy(ws.workAppGbfHdr, ws.baseAppGbfHdr, 20U);
-    const uint16_t baseCs = static_cast<uint16_t>((static_cast<uint16_t>(ws.baseAppGbfHdr[0]) << 8U) | ws.baseAppGbfHdr[1]);
-    const uint32_t sStock = sduiSumBytesU32(ws.stockApp, kCim12842079AppSize);
-    const uint32_t sWork  = sduiSumBytesU32(ws.workApp,  kCim12842079AppSize);
-    ws.workGbfCsum        = static_cast<uint16_t>((static_cast<uint32_t>(baseCs) + (sStock - sWork)) & 0xFFFFUL);
-    ws.workAppGbfHdr[0]   = static_cast<uint8_t>((ws.workGbfCsum >> 8U) & 0xFFU);
-    ws.workAppGbfHdr[1]   = static_cast<uint8_t>(ws.workGbfCsum & 0xFFU);
-
-    snprintf(ws.headline, sizeof(ws.headline), "CIM %s  |  %s",
-             ws.partNumber,
-             ws.sclDeleteOn ? "SCL DELETE ON (PATCHED)" : "FACTORY SCL (STOCK)");
-    snprintf(ws.detail, sizeof(ws.detail), "M16C Banks: %04X / %04X / %04X (%s)",
-             ws.workBankCrcs[0], ws.workBankCrcs[1], ws.workBankCrcs[2],
-             ws.crcVerified ? "CRC OK" : "CRC ERR");
-}
-
-bool sduiFindFallbackCimLoader(CimSclModWorkspace& ws) {
-    const char* candidates[] = {
-        "/FLASHER/CIM_12842079AA_SPS/loader.bin",
-        "/FLASHER/CIM_12842079_STOCK/loader.bin",
-        "/FLASHER/CIM_12842079_SCL_DELETE/loader.bin",
-        "/FLASHER/CIM_12842079AA_SCL_DEL/loader.bin"
-    };
-    for (const char* p : candidates) {
-        size_t got = 0U;
-        if (sduiReadSdFileChunked(p, ws.loaderBuf, sizeof(ws.loaderBuf), got) && got == 867U) {
-            ws.loaderLen   = got;
-            ws.loaderCrc32 = flasherCrc32(ws.loaderBuf, got);
-            ws.hasLoader   = true;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool sduiLoadCimSclSourceIndex(CimSclModWorkspace& ws, int idx) {
-    ws.uiSeq++;
-    ws.loaded      = false;
-    ws.supportedSw = false;
-    ws.crcVerified = false;
-    ws.hasLoader   = false;
-    ws.loaderLen   = 0U;
-    ws.utilityLen  = 0U;
-    memcpy(ws.baseAppGbfHdr, kDefaultCimAppGbfHdr, 20U);
-    memcpy(ws.loaderGbfHdr,  kDefaultCimLoaderGbfHdr, 20U);
-    strncpy(ws.partNumber, "UNKNOWN", sizeof(ws.partNumber) - 1U);
-
-    if (idx < 0 || idx >= static_cast<int>(ws.sourceCount)) {
-        strncpy(ws.headline, "NO CIM PACKAGE FOUND ON SD", sizeof(ws.headline) - 1U);
-        strncpy(ws.detail, "Place /FLASHER/CIM_12842079AA_SPS/ on MicroSD", sizeof(ws.detail) - 1U);
-        return false;
-    }
-
-    ws.selectedSrc = static_cast<int8_t>(idx);
-    const CimSclSourceItem& src = ws.sources[idx];
-
-    // Read manifest metadata + loader.bin if loading from a /FLASHER/CIM_* package directory
-    if (src.isPkgDir && src.dirPath[0]) {
-        char mPath[112];
-        snprintf(mPath, sizeof(mPath), "%s/manifest.json", src.dirPath);
-        size_t mLen = 0U;
-        if (sduiReadSdFileChunked(mPath, reinterpret_cast<uint8_t*>(ws.manifestBuf), sizeof(ws.manifestBuf) - 1U, mLen)) {
-            ws.manifestBuf[mLen] = '\0';
-            FlashManifest parsed{};
-            String mErr;
-            if (FlashPackageManager::parseManifest(ws.manifestBuf, mLen, parsed, mErr)) {
-                if (parsed.partNumber[0]) {
-                    strncpy(ws.partNumber, parsed.partNumber, sizeof(ws.partNumber) - 1U);
-                    ws.partNumber[sizeof(ws.partNumber) - 1U] = '\0';
-                }
-                if (parsed.loader.gbfHdrLen == 20U) {
-                    memcpy(ws.loaderGbfHdr, parsed.loader.gbfHdr, 20U);
-                }
-                if (parsed.segCount > 0U && parsed.segs[0].gbfHdrLen == 20U) {
-                    memcpy(ws.baseAppGbfHdr, parsed.segs[0].gbfHdr, 20U);
-                }
-            }
-        }
-        char lPath[112];
-        snprintf(lPath, sizeof(lPath), "%s/loader.bin", src.dirPath);
-        size_t lGot = 0U;
-        if (sduiReadSdFileChunked(lPath, ws.loaderBuf, sizeof(ws.loaderBuf), lGot) && lGot == 867U) {
-            ws.loaderLen   = lGot;
-            ws.loaderCrc32 = flasherCrc32(ws.loaderBuf, lGot);
-            ws.hasLoader   = true;
-        }
-        char uPath[112];
-        snprintf(uPath, sizeof(uPath), "%s/utility.bin", src.dirPath);
-        size_t uGot = 0U;
-        if (sduiReadSdFileChunked(uPath, ws.utilityBuf, sizeof(ws.utilityBuf), uGot) && uGot > 0U) {
-            ws.utilityLen = uGot;
-        }
-    }
-    if (!ws.hasLoader) {
-        (void)sduiFindFallbackCimLoader(ws);
-    }
-
-    // Read raw .bin (179,712 B) or .gbf (20 B header + 179,712 B = 179,732 B)
-    bool appOk = false;
-    if (src.isGbf) {
-        uint8_t hdr20[20]{};
-        File gf;
-        size_t gsz = 0U;
-        {
-            Spi2Guard guard(true);
-            gf = SD.open(src.appPath, FILE_READ);
-            if (gf) gsz = gf.size();
-        }
-        if (gf && gsz == (20U + kCim12842079AppSize)) {
-            size_t hGot = 0U;
-            {
-                Spi2Guard guard(true);
-                hGot = gf.read(hdr20, 20U);
-            }
-            size_t off = 0U;
-            bool rdOk = (hGot == 20U && hdr20[4] == 0x21U);
-            while (rdOk && off < kCim12842079AppSize) {
-                const size_t take = ((kCim12842079AppSize - off) > FLASHER_SD_READ_CHUNK)
-                                        ? FLASHER_SD_READ_CHUNK
-                                        : (kCim12842079AppSize - off);
-                size_t got = 0U;
-                {
-                    Spi2Guard guard(true);
-                    got = gf.read(ws.stockApp + off, take);
-                }
-                if (got != take) { rdOk = false; break; }
-                off += got;
-                yield();
-            }
-            if (rdOk) {
-                memcpy(ws.baseAppGbfHdr, hdr20, 20U);
-                const uint32_t pnNum = (static_cast<uint32_t>(hdr20[5]) << 24U) |
-                                       (static_cast<uint32_t>(hdr20[6]) << 16U) |
-                                       (static_cast<uint32_t>(hdr20[7]) << 8U)  |
-                                       static_cast<uint32_t>(hdr20[8]);
-                const char a0 = (hdr20[9] >= 'A' && hdr20[9] <= 'Z') ? static_cast<char>(hdr20[9]) : '\0';
-                const char a1 = (hdr20[10] >= 'A' && hdr20[10] <= 'Z') ? static_cast<char>(hdr20[10]) : '\0';
-                if (pnNum > 0UL) {
-                    snprintf(ws.partNumber, sizeof(ws.partNumber), "%lu%c%c",
-                             static_cast<unsigned long>(pnNum),
-                             a0 ? a0 : ' ', a1 ? a1 : ' ');
-                    // trim trailing spaces
-                    for (int k = static_cast<int>(strlen(ws.partNumber)) - 1; k >= 0 && ws.partNumber[k] == ' '; --k) {
-                        ws.partNumber[k] = '\0';
-                    }
-                }
-                appOk = true;
-            }
-        } else if (gf) {
-            // Unrecognized .gbf size -> fail closed as Unsupported CIM SW Version
-            ws.loaded      = true;
-            ws.supportedSw = false;
-            strncpy(ws.headline, "Unsupported CIM SW Version", sizeof(ws.headline) - 1U);
-            snprintf(ws.detail, sizeof(ws.detail), "Size %lu B != 12842079AA (179,732 B)",
-                     static_cast<unsigned long>(gsz));
-            { Spi2Guard guard(true); gf.close(); }
-            return false;
-        }
-        if (gf) { Spi2Guard guard(true); gf.close(); }
-    } else {
-        size_t got = 0U;
-        File bf;
-        size_t bsz = 0U;
-        {
-            Spi2Guard guard(true);
-            bf = SD.open(src.appPath, FILE_READ);
-            if (bf) bsz = bf.size();
-            if (bf) bf.close();
-        }
-        if (bsz != kCim12842079AppSize) {
-            ws.loaded      = true;
-            ws.supportedSw = false;
-            strncpy(ws.headline, "Unsupported CIM SW Version", sizeof(ws.headline) - 1U);
-            snprintf(ws.detail, sizeof(ws.detail), "ROM %s (%lu B) not supported",
-                     ws.partNumber, static_cast<unsigned long>(bsz));
-            return false;
-        }
-        appOk = sduiReadSdFileChunked(src.appPath, ws.stockApp, kCim12842079AppSize, got) &&
-                (got == kCim12842079AppSize);
-    }
-
-    if (!appOk) {
-        strncpy(ws.headline, "FAILED READING CIM ROM FILE", sizeof(ws.headline) - 1U);
-        strncpy(ws.detail, src.appPath, sizeof(ws.detail) - 1U);
-        return false;
-    }
-    ws.loaded = true;
-
-    // Fail-closed 1: input must pass M16C 3-bank CRC-16/MCRF4XX check
-    String inCrcErr;
-    if (!FlashPackageManager::verifyInternalChecksum(
-            FLASHER_ICRC_CIM_3BANK, ws.stockApp, kCim12842079AppSize, inCrcErr)) {
-        ws.supportedSw = false;
-        strncpy(ws.headline, "Unsupported CIM SW Version", sizeof(ws.headline) - 1U);
-        strncpy(ws.detail, "M16C 3-bank CRC check failed (not 12842079)", sizeof(ws.detail) - 1U);
-        return false;
-    }
-
-    // Fail-closed 2: verify exact instruction bytes at BOTH 0x0E0578 (11B) and 0x0E0A02 (7B)
-    const bool unlkIsStock = (memcmp(ws.stockApp + kCim12842079OffUnlock, kCimSclUnlockStock, sizeof(kCimSclUnlockStock)) == 0);
-    const bool unlkIsPatch = (memcmp(ws.stockApp + kCim12842079OffUnlock, kCimSclUnlockPatch, sizeof(kCimSclUnlockPatch)) == 0);
-    const bool lockIsStock = (memcmp(ws.stockApp + kCim12842079OffLock,   kCimSclLockStock,   sizeof(kCimSclLockStock)) == 0);
-    const bool lockIsPatch = (memcmp(ws.stockApp + kCim12842079OffLock,   kCimSclLockPatch,   sizeof(kCimSclLockPatch)) == 0);
-
-    if (!((unlkIsStock && lockIsStock) || (unlkIsPatch && lockIsPatch))) {
-        ws.supportedSw = false;
-        strncpy(ws.headline, "Unsupported CIM SW Version", sizeof(ws.headline) - 1U);
-        strncpy(ws.detail, "0x0E0578 / 0x0E0A02 signature mismatch — refusing patch", sizeof(ws.detail) - 1U);
-        return false;
-    }
-
-    if (strcmp(ws.partNumber, "UNKNOWN") == 0) {
-        strncpy(ws.partNumber, "12842079AA", sizeof(ws.partNumber) - 1U);
-    }
-
-    // Normalize stockApp to unmodified 12842079AA stock baseline so toggling ON <-> OFF is 100% lossless
-    if (unlkIsPatch) {
-        const uint8_t origPatchedHdr[2] = { ws.baseAppGbfHdr[0], ws.baseAppGbfHdr[1] };
-        const uint32_t sumPatched = sduiSumBytesU32(ws.stockApp, kCim12842079AppSize);
-        memcpy(ws.stockApp + kCim12842079OffUnlock, kCimSclUnlockStock, sizeof(kCimSclUnlockStock));
-        memcpy(ws.stockApp + kCim12842079OffLock,   kCimSclLockStock,   sizeof(kCimSclLockStock));
-        sduiComputeCim3BankCrcs(ws.stockApp, ws.stockBankCrcs);
-        sduiWriteCim3BankHeader(ws.stockApp, ws.stockBankCrcs);
-        const uint32_t sumRestored = sduiSumBytesU32(ws.stockApp, kCim12842079AppSize);
-        const uint16_t patCs = static_cast<uint16_t>((static_cast<uint16_t>(origPatchedHdr[0]) << 8U) | origPatchedHdr[1]);
-        const uint16_t stkCs = static_cast<uint16_t>((static_cast<uint32_t>(patCs) + (sumPatched - sumRestored)) & 0xFFFFUL);
-        ws.baseAppGbfHdr[0]  = static_cast<uint8_t>((stkCs >> 8U) & 0xFFU);
-        ws.baseAppGbfHdr[1]  = static_cast<uint8_t>(stkCs & 0xFFU);
-    } else {
-        sduiComputeCim3BankCrcs(ws.stockApp, ws.stockBankCrcs);
-    }
-
-    // Final sanity check: normalized stock baseline must match verified 12842079AA 3-bank CRCs (5CE8 / F4EC / 5294)
-    if (ws.stockBankCrcs[0] != 0x5CE8U || ws.stockBankCrcs[1] != 0xF4ECU || ws.stockBankCrcs[2] != 0x5294U) {
-        ws.supportedSw = false;
-        strncpy(ws.headline, "Unsupported CIM SW Version", sizeof(ws.headline) - 1U);
-        strncpy(ws.detail, "Bank CRCs do not match 12842079AA baseline", sizeof(ws.detail) - 1U);
-        return false;
-    }
-
-    ws.supportedSw = true;
-    ws.sclDeleteOn = true; // Default ready to build SCL Delete
-    sduiRebuildCimSclWorkImage(ws);
-    return true;
-}
-
-void sduiScanCimSclSources(bool forceReload = false) {
-    CimSclModWorkspace* ws = sduiEnsureCimSclWs();
-    if (!ws) {
-        showToast("PSRAM ALLOC FAILED");
-        return;
-    }
-    if (ws->scanned && !forceReload) return;
-
-    UiBusyLockScope busyLock("SCANNING CIM FIRMWARE...", "Inspecting /FLASHER/CIM_* packages on MicroSD");
-    ws->scanned        = true;
-    ws->sourceCount    = 0U;
-    ws->selectedSrc    = -1;
-    ws->loaded         = false;
-    ws->supportedSw    = false;
-    ws->outPkgExists   = false;
-    ws->uiSeq++;
-
-    if (!sdEnsureMounted()) {
-        strncpy(ws->headline, "MICROSD CARD NOT MOUNTED", sizeof(ws->headline) - 1U);
-        strncpy(ws->detail, "Insert MicroSD with /FLASHER/CIM_12842079AA_SPS", sizeof(ws->detail) - 1U);
-        return;
-    }
-
-    {
-        Spi2Guard guard(true);
-        ws->outPkgExists = SD.exists("/FLASHER/CIM_12842079AA_SCL_DEL/manifest.json");
-    }
-
-    File root;
-    {
-        Spi2Guard guard(true);
-        root = SD.open(FLASHER_ROOT_DIR);
-    }
-    if (!root) {
-        strncpy(ws->headline, "MISSING /FLASHER/ DIRECTORY", sizeof(ws->headline) - 1U);
-        strncpy(ws->detail, "Copy /FLASHER/CIM_12842079AA_SPS/ to MicroSD", sizeof(ws->detail) - 1U);
-        return;
-    }
-
-    int bestIdx      = -1;
-    int bestPriority = -1;
-    for (;;) {
-        bool isDir = false;
-        size_t fsz = 0U;
-        char baseName[64]{};
-        {
-            Spi2Guard guard(true);
-            File e = root.openNextFile();
-            if (!e) break;
-            isDir = e.isDirectory();
-            fsz   = isDir ? 0U : e.size();
-            const char* nm = e.name();
-            if (nm) {
-                const char* sl = strrchr(nm, '/');
-                nm = sl ? (sl + 1) : nm;
-                strncpy(baseName, nm, sizeof(baseName) - 1U);
-            }
-            e.close();
-        }
-        if (baseName[0] == '\0' || baseName[0] == '.' || baseName[0] == '_') continue;
-        if (ws->sourceCount >= 10U) break;
-
-        if (isDir) {
-            if (strncasecmp(baseName, "CIM_", 4) != 0) continue;
-            // Never use our own output folder as the primary stock input when stock SPS exists
-            if (strcasecmp(baseName, "CIM_12842079AA_SCL_DEL") == 0) continue;
-
-            char appCand[96];
-            snprintf(appCand, sizeof(appCand), "/FLASHER/%s/app.bin", baseName);
-            bool hasApp = false;
-            {
-                Spi2Guard guard(true);
-                hasApp = SD.exists(appCand);
-            }
-            if (!hasApp) continue;
-
-            const uint8_t slot = ws->sourceCount++;
-            CimSclSourceItem& it = ws->sources[slot];
-            it.isGbf    = false;
-            it.isPkgDir = true;
-            strncpy(it.label, baseName, sizeof(it.label) - 1U);
-            strncpy(it.appPath, appCand, sizeof(it.appPath) - 1U);
-            snprintf(it.dirPath, sizeof(it.dirPath), "/FLASHER/%s", baseName);
-
-            int prio = 10;
-            if (strstr(baseName, "12842079") != nullptr && strstr(baseName, "_SPS") != nullptr) prio = 100;
-            else if (strstr(baseName, "12842079") != nullptr && strstr(baseName, "STOCK") != nullptr) prio = 90;
-            else if (strstr(baseName, "12842079") != nullptr) prio = 70;
-            if (prio > bestPriority) {
-                bestPriority = prio;
-                bestIdx      = static_cast<int>(slot);
-            }
-        } else {
-            const size_t bl = strlen(baseName);
-            const bool isGbf = (bl > 4U && strcasecmp(baseName + bl - 4U, ".gbf") == 0);
-            const bool isBin = (bl > 4U && strcasecmp(baseName + bl - 4U, ".bin") == 0);
-            if ((!isGbf && !isBin) || (strncasecmp(baseName, "CIM", 3) != 0 && strstr(baseName, "12842079") == nullptr)) {
-                continue;
-            }
-            if (isGbf && fsz != (20U + kCim12842079AppSize) && strstr(baseName, "12842079") == nullptr) continue;
-            if (isBin && fsz != kCim12842079AppSize && strstr(baseName, "12842079") == nullptr) continue;
-
-            const uint8_t slot = ws->sourceCount++;
-            CimSclSourceItem& it = ws->sources[slot];
-            it.isGbf    = isGbf;
-            it.isPkgDir = false;
-            strncpy(it.label, baseName, sizeof(it.label) - 1U);
-            snprintf(it.appPath, sizeof(it.appPath), "/FLASHER/%s", baseName);
-            it.dirPath[0] = '\0';
-            const int prio = (strstr(baseName, "12842079") != nullptr) ? 80 : 5;
-            if (prio > bestPriority) {
-                bestPriority = prio;
-                bestIdx      = static_cast<int>(slot);
-            }
-        }
-        yield();
-    }
-    {
-        Spi2Guard guard(true);
-        root.close();
-    }
-
-    if (ws->sourceCount == 0U) {
-        strncpy(ws->headline, "NO CIM_12842079 PACKAGE ON SD", sizeof(ws->headline) - 1U);
-        strncpy(ws->detail, "Place /FLASHER/CIM_12842079AA_SPS/ on MicroSD", sizeof(ws->detail) - 1U);
-        return;
-    }
-
-    sduiLoadCimSclSourceIndex(*ws, (bestIdx >= 0) ? bestIdx : 0);
-}
-
-bool sduiBuildAndSaveCimSclPackage() {
-    CimSclModWorkspace* ws = sduiEnsureCimSclWs();
-    if (!ws || !ws->loaded || !ws->supportedSw) {
-        showToast("UNSUPPORTED CIM SW VERSION", 2400UL);
-        return false;
-    }
-    if (!ws->sclDeleteOn) {
-        showToast("TURN SCL DELETE ON TO BUILD", 2200UL);
-        return false;
-    }
-    if (!ws->hasLoader || ws->loaderLen != 867U) {
-        showToast("MISSING CIM RAM LOADER (867B)", 2400UL);
-        return false;
-    }
-
-    UiBusyLockScope busyLock("BUILDING SCL DELETE...", "Patching M16C ROM, CRCs & /FLASHER/CIM_12842079AA_SCL_DEL");
-
-    // Hard safety guard: NEVER write to a stock *_SPS or *_STOCK folder!
-    if (strstr(kCimSclDelOutDir, "_SPS") != nullptr || strstr(kCimSclDelOutDir, "_STOCK") != nullptr) {
-        return false;
-    }
-    if (ws->selectedSrc >= 0 && ws->selectedSrc < static_cast<int8_t>(ws->sourceCount) &&
-        strcasecmp(ws->sources[ws->selectedSrc].dirPath, kCimSclDelOutDir) == 0) {
-        showToast("REFUSED: SOURCE == OUTPUT DIR", 2400UL);
-        return false;
-    }
-
-    sduiRebuildCimSclWorkImage(*ws);
-    if (!ws->crcVerified) {
-        strncpy(ws->detail, "INTERNAL 3-BANK CRC VERIFY FAILED", sizeof(ws->detail) - 1U);
-        showToast("M16C 3-BANK CRC ERROR", 2400UL);
-        return false;
-    }
-
-    if (!flasherEnsureDirs()) {
-        showToast("MICROSD NOT MOUNTED", 2400UL);
-        return false;
-    }
-    {
-        Spi2Guard guard(true);
-        if (!SD.exists(kCimSclDelOutDir) && !SD.mkdir(kCimSclDelOutDir)) {
-            showToast("MKDIR FAILED ON SD", 2400UL);
-            return false;
-        }
-    }
-
-    // 1. Write & verify loader.bin (867 B)
-    if (!sduiWriteAndVerifySdFile("/FLASHER/CIM_12842079AA_SCL_DEL/loader.bin",
-                                  ws->loaderBuf, ws->loaderLen, ws->ioChunk)) {
-        strncpy(ws->detail, "SD WRITE/VERIFY FAILED: loader.bin", sizeof(ws->detail) - 1U);
-        showToast("SD WRITE FAILED (LOADER)", 2400UL);
-        return false;
-    }
-
-    // 2. Write & verify patched app.bin (179,712 B)
-    if (!sduiWriteAndVerifySdFile("/FLASHER/CIM_12842079AA_SCL_DEL/app.bin",
-                                  ws->workApp, kCim12842079AppSize, ws->ioChunk)) {
-        strncpy(ws->detail, "SD WRITE/VERIFY FAILED: app.bin", sizeof(ws->detail) - 1U);
-        showToast("SD WRITE FAILED (APP.BIN)", 2400UL);
-        return false;
-    }
-
-    // 3. Optional utility.bin (host SPS metadata companion if present in source)
-    if (ws->utilityLen > 0U) {
-        (void)sduiWriteAndVerifySdFile("/FLASHER/CIM_12842079AA_SCL_DEL/utility.bin",
-                                       ws->utilityBuf, ws->utilityLen, ws->ioChunk);
-    }
-
-    // 4. Write standalone 12842079AA_SCL_DEL.gbf (20 B updated GBF header + 179,712 B patched app.bin)
-    {
-        const char* gbfOutPath = "/FLASHER/CIM_12842079AA_SCL_DEL/12842079AA_SCL_DEL.gbf";
-        File gf;
-        {
-            Spi2Guard guard(true);
-            if (SD.exists(gbfOutPath)) SD.remove(gbfOutPath);
-            gf = SD.open(gbfOutPath, FILE_WRITE);
-        }
-        bool gOk = static_cast<bool>(gf);
-        if (gOk) {
-            size_t hw = 0U;
-            {
-                Spi2Guard guard(true);
-                hw = gf.write(ws->workAppGbfHdr, 20U);
-            }
-            gOk = (hw == 20U);
-            size_t off = 0U;
-            while (gOk && off < kCim12842079AppSize) {
-                const size_t take = ((kCim12842079AppSize - off) > FLASHER_SD_READ_CHUNK)
-                                        ? FLASHER_SD_READ_CHUNK
-                                        : (kCim12842079AppSize - off);
-                size_t bw = 0U;
-                {
-                    Spi2Guard guard(true);
-                    bw = gf.write(ws->workApp + off, take);
-                }
-                if (bw != take) { gOk = false; break; }
-                off += bw;
-                yield();
-            }
-            {
-                Spi2Guard guard(true);
-                gf.flush();
-                gf.close();
-            }
-        }
-        if (!gOk) {
-            strncpy(ws->detail, "SD WRITE FAILED: 12842079AA_SCL_DEL.gbf", sizeof(ws->detail) - 1U);
-            showToast("SD WRITE FAILED (.GBF)", 2400UL);
-            return false;
-        }
-    }
-
-    // 5. Build & pre-validate schema-1 HCS12_GBF_STREAM manifest.json (matches FlashPackageManager 100%)
-    char ldrSha[65]{}, appSha[65]{};
-    char ldrGbfHex[42]{}, appGbfHex[42]{};
-    sduiSha256Hex(ws->loaderBuf, ws->loaderLen, ldrSha);
-    sduiSha256Hex(ws->workApp, kCim12842079AppSize, appSha);
-    sduiBytesToUpperHex(ws->loaderGbfHdr, 20U, ldrGbfHex, sizeof(ldrGbfHex));
-    sduiBytesToUpperHex(ws->workAppGbfHdr, 20U, appGbfHex, sizeof(appGbfHex));
-    uint32_t gbfCrc32 = flasherCrc32Update(0U, ws->workAppGbfHdr, 20U);
-    gbfCrc32 = flasherCrc32Update(gbfCrc32, ws->workApp, kCim12842079AppSize);
-
-    const int mLen = snprintf(
-        ws->manifestBuf, sizeof(ws->manifestBuf),
-        "{\n"
-        "  \"schema\": 1,\n"
-        "  \"id\": \"cim_12842079aa_scl_del\",\n"
-        "  \"title\": \"CIM 12842079AA - SCL Delete\",\n"
-        "  \"module\": \"CIM\",\n"
-        "  \"part_number\": \"12842079AA\",\n"
-        "  \"version\": \"1.0\",\n"
-        "  \"description\": \"Permanently disables Steering Column Lock (SCL) lock/unlock checks (0x0E0578 & 0x0E0A02) with recalculated M16C 3-bank MCRF4XX CRCs. Keeps key auth, stalks & CAN gateway stock.\",\n"
-        "  \"warning\": \"Remove or retract physical SCL bolt before driving. Keep battery > 12.2V during flash.\",\n"
-        "  \"program_supported\": true,\n"
-        "  \"preview_only\": false,\n"
-        "  \"custom\": true,\n"
-        "  \"compatible_hw\": [\"12761345\"],\n"
-        "  \"transport\": {\n"
-        "    \"bus\": \"P-BUS\",\n"
-        "    \"bitrate\": 500000,\n"
-        "    \"prog_bitrate\": 500000,\n"
-        "    \"tx_id\": \"0x245\",\n"
-        "    \"rx_id\": \"0x645\",\n"
-        "    \"func_id\": \"0x101\",\n"
-        "    \"disable_peers\": true,\n"
-        "    \"tester_present_ms\": 2000\n"
-        "  },\n"
-        "  \"security\": {\n"
-        "    \"algo\": \"0x0365\",\n"
-        "    \"sec_algo\": \"0x0365\",\n"
-        "    \"algo_id\": \"0x0365\",\n"
-        "    \"level\": \"0x01\",\n"
-        "    \"order\": \"POST_A5\"\n"
-        "  },\n"
-        "  \"protocol\": {\n"
-        "    \"type\": \"HCS12_GBF_STREAM\",\n"
-        "    \"enter_prog_sub\": \"0x03\",\n"
-        "    \"chunk_size\": 256,\n"
-        "    \"erase_timeout_ms\": 15000,\n"
-        "    \"functional_a5\": true\n"
-        "  },\n"
-        "  \"patch_signatures\": [\n"
-        "    {\n"
-        "      \"name\": \"SCL_UNLOCK_0E0578\",\n"
-        "      \"addr\": \"0x0E0578\",\n"
-        "      \"expected\": \"EC68D80280006A0F97FD12\",\n"
-        "      \"patched\": \"97FD1212B7170DC401B3F3\"\n"
-        "    },\n"
-        "    {\n"
-        "      \"name\": \"SCL_LOCK_0E0A02\",\n"
-        "      \"addr\": \"0x0E0A02\",\n"
-        "      \"expected\": \"EC68D80280006A\",\n"
-        "      \"patched\": \"B7170DC401B3F3\"\n"
-        "    }\n"
-        "  ],\n"
-        "  \"segments\": [\n"
-        "    {\n"
-        "      \"order\": 1,\n"
-        "      \"role\": \"driver\",\n"
-        "      \"stage\": \"ram_driver\",\n"
-        "      \"module_id\": 2,\n"
-        "      \"region\": 0,\n"
-        "      \"path\": \"loader.bin\",\n"
-        "      \"addr\": \"0x0C0000\",\n"
-        "      \"size\": %u,\n"
-        "      \"crc32\": \"0x%08lX\",\n"
-        "      \"sha256\": \"%s\",\n"
-        "      \"pn\": \"12789509\",\n"
-        "      \"gbf_header\": \"%s\",\n"
-        "      \"xfer_base\": \"0x0C0000\",\n"
-        "      \"rd34_size\": \"0x000363\",\n"
-        "      \"rd34_size_bytes\": 4,\n"
-        "      \"td36_sub\": \"0x80\"\n"
-        "    },\n"
-        "    {\n"
-        "      \"order\": 2,\n"
-        "      \"role\": \"app\",\n"
-        "      \"stage\": \"flash_app\",\n"
-        "      \"module_id\": 1,\n"
-        "      \"region\": 0,\n"
-        "      \"path\": \"app.bin\",\n"
-        "      \"addr\": \"0x0D0000\",\n"
-        "      \"size\": %u,\n"
-        "      \"crc32\": \"0x%08lX\",\n"
-        "      \"sha256\": \"%s\",\n"
-        "      \"pn\": \"12842079AA\",\n"
-        "      \"internal_crc\": \"CIM_3BANK_MCRF4XX\",\n"
-        "      \"bank_crcs\": [\"0x%04X\", \"0x%04X\", \"0x%04X\"],\n"
-        "      \"source\": {\n"
-        "        \"file\": \"12842079AA_SCL_DEL.gbf\",\n"
-        "        \"container\": \"GBF\",\n"
-        "        \"crc32\": \"0x%08lX\",\n"
-        "        \"gbf_module_id\": 1,\n"
-        "        \"gbf_checksum\": \"0x%04X\"\n"
-        "      },\n"
-        "      \"gbf_header\": \"%s\",\n"
-        "      \"xfer_base\": \"0x0D0000\",\n"
-        "      \"rd34_size\": \"0x02BE00\",\n"
-        "      \"rd34_size_bytes\": 4,\n"
-        "      \"td36_sub\": \"0x80\"\n"
-        "    }\n"
-        "  ]\n"
-        "}\n",
-        static_cast<unsigned>(ws->loaderLen),
-        static_cast<unsigned long>(ws->loaderCrc32),
-        ldrSha,
-        ldrGbfHex,
-        static_cast<unsigned>(kCim12842079AppSize),
-        static_cast<unsigned long>(ws->workAppCrc32),
-        appSha,
-        static_cast<unsigned>(ws->workBankCrcs[0]),
-        static_cast<unsigned>(ws->workBankCrcs[1]),
-        static_cast<unsigned>(ws->workBankCrcs[2]),
-        static_cast<unsigned long>(gbfCrc32),
-        static_cast<unsigned>(ws->workGbfCsum),
-        appGbfHex);
-
-    if (mLen <= 0 || static_cast<size_t>(mLen) >= sizeof(ws->manifestBuf)) {
-        showToast("MANIFEST FORMAT OVERFLOW", 2400UL);
-        return false;
-    }
-
-    FlashManifest checkManifest{};
-    String checkErr;
-    if (!FlashPackageManager::parseManifest(ws->manifestBuf, static_cast<size_t>(mLen), checkManifest, checkErr)) {
-        snprintf(ws->detail, sizeof(ws->detail), "MANIFEST ERR: %.46s", checkErr.c_str());
-        showToast("MANIFEST VERIFY FAILED", 2400UL);
-        return false;
-    }
-
-    if (!sduiWriteAndVerifySdFile("/FLASHER/CIM_12842079AA_SCL_DEL/manifest.json",
-                                  reinterpret_cast<const uint8_t*>(ws->manifestBuf),
-                                  static_cast<size_t>(mLen), ws->ioChunk)) {
-        strncpy(ws->detail, "SD WRITE/VERIFY FAILED: manifest.json", sizeof(ws->detail) - 1U);
-        showToast("SD WRITE FAILED (MANIFEST)", 2400UL);
-        return false;
-    }
-
-    ws->outPkgExists     = true;
-    ws->savedThisSession = true;
-    ws->uiSeq++;
-    strncpy(ws->headline, "SAVED: /FLASHER/CIM_12842079AA_SCL_DEL", sizeof(ws->headline) - 1U);
-    snprintf(ws->detail, sizeof(ws->detail), "Banks %04X/%04X/%04X · CRC32 %08lX",
-             ws->workBankCrcs[0], ws->workBankCrcs[1], ws->workBankCrcs[2],
-             static_cast<unsigned long>(ws->workAppCrc32));
-    showToast("SCL DELETE PACKAGE READY!", 2400UL);
-    return true;
-}
-
 void sduiSecOnModeExit(uint8_t prevMode, uint8_t nextMode) {
     if (prevMode == SDUI_CIM_SCL_BUILDER && nextMode != SDUI_CIM_SCL_BUILDER) {
-        sduiFreeCimSclWs();
+        (void)saabDiagCimFwWizardReset(true); // Frees 179,712-byte PSRAM buffer on exit
     }
 }
 
 uint32_t sduiSecExtraUiHash() {
-    return s_cimSclWs ? s_cimSclWs->uiSeq : 0UL;
+    return g_dongle.isFlashTransportReady() ? 1UL : 0UL;
 }
 
-// Navigation helper inside headerless CIM Adjustment (pushes onto g_ui.stack so
+// Navigation helper inside headerless CIM Adjustments (pushes onto g_ui.stack so
 // both on-screen [ < BACK ] cards and physical < button pop cleanly).
 void sduiCimPushView(uint8_t nextView, ScreenId targetScr = SCR_SAAB_DIAG_CFG3B) {
     s_sdui.secArmAction = 0U;
@@ -1033,6 +101,10 @@ void sduiCimPushView(uint8_t nextView, ScreenId targetScr = SCR_SAAB_DIAG_CFG3B)
 }
 
 void sduiCimPopView() {
+    if (s_sdui.cache && (s_sdui.cache->sec.fwWiz.running || s_sdui.cache->status.busy)) {
+        showToast("WAIT FOR ACTIVE OPERATION");
+        return;
+    }
     s_sdui.secArmAction = 0U;
     s_sdui.secArmUntil  = 0U;
     if (g_ui.depth > 1U) {
@@ -1049,6 +121,10 @@ void sduiCimPopView() {
 }
 
 void sduiCimDirectExitToApps() {
+    if (s_sdui.cache && (s_sdui.cache->sec.fwWiz.running || s_sdui.cache->status.busy)) {
+        showToast("WAIT FOR ACTIVE OPERATION");
+        return;
+    }
     icmHandoffPrepareVisual(g_ux.transStyle, g_ui.manualBrt, g_ui.pal.primary);
     if (s_shellExitHandler) {
         s_shellExitHandler();   // saabDiagExitSession + Flash-Safe release + icmPrepareUart1ForAppRestart + esp_restart
@@ -1076,7 +152,7 @@ void sduiDrawBackOrExitRow(StripCanvas& c, int ry, int rowW, int rowH, bool sel,
 // =============================================================================
 const char* sduiSecTitle(ScreenId scr) {
     if (sduiIsCimAdjustMode(s_sdui.secWizMode)) {
-        return "CIM ADJUSTMENT";
+        return CIM_UI_APP_TITLE;
     }
     (void)scr;
     return saabDiagUiShellHeaderTitle();
@@ -1090,9 +166,9 @@ int sduiSecListTop(ScreenId scr) {
         case SDUI_CIM_BUS_MODS:    return UI_CONTENT_TOP + 40; // 55 (under 36 px mask summary @ y=16..52)
         case SDUI_CIM_KEYS:        return UI_CONTENT_TOP + 52; // 67 (under 48 px key/prompt card @ y=16..64)
         case SDUI_CIM_PIN_EDIT:    return UI_CONTENT_TOP + 48; // 63 (under 44 px PIN card @ y=16..60)
-        case SDUI_CIM_SCL_BUILDER: return UI_CONTENT_TOP + 62; // 77 (under 58 px ROM/CRC card @ y=16..74)
-        case SDUI_CIM_SAS_BACKUP:  return UI_CONTENT_TOP + 52; // 67 (under 48 px SAS/Backup card @ y=16..64)
-        case SDUI_CIM_EEP_INSPECT: return UI_CONTENT_TOP + 64; // 79 (under 60 px CIM NVM header @ y=16..76)
+        case SDUI_CIM_SCL_BUILDER: return UI_CONTENT_TOP + 68; // 83 (under 64 px wizard banner + progress bar @ y=16..80)
+        case SDUI_CIM_SAS_BACKUP:  return UI_CONTENT_TOP + 52; // 67 (under 48 px SAS/NVM card @ y=16..64)
+        case SDUI_CIM_EEP_INSPECT: return UI_CONTENT_TOP + 64; // 79 (under 60 px 93LC66A header @ y=16..76)
         default: break;
     }
     (void)scr;
@@ -1119,13 +195,15 @@ int sduiSecItemCount(ScreenId scr, const SaabDiagUiCache* c) {
         case SDUI_CIM_KEYS:
             return 16; // [ < BACK ], Read, PIN, 4 wizard steps, Sync T8, Erase, 5 slots, Tech Hex, [ < BACK ]
         case SDUI_CIM_PIN_EDIT:
-            return 7;  // [ < BACK ], 4 byte steppers, Verify PIN, [ < BACK ]
+            return 8;  // [ < BACK ], 4 byte steppers, Verify PIN, Write PIN to 93LC66A, [ < BACK ]
         case SDUI_CIM_SCL_BUILDER:
-            return s_sdui.secShowTechHex ? 11 : 8;
+            return s_sdui.secShowTechHex
+                       ? (7 + static_cast<int>(CIM_FW_PATCH_HUNK_COUNT) + 1)
+                       : 7; // [ < BACK ], Step 1..4, Tech toggle, (optional hunks + 3-bank CRC), [ < BACK ]
         case SDUI_CIM_SAS_BACKUP:
-            return 4 + static_cast<int>(c->sec.eepFileCount) + 1;
+            return 7;  // [ < BACK ], 0 deg SAS cal, Read Live 93LC66A, Inspect 16-Slot NVM, Heal CRCs, NVS Rollback, [ < BACK ]
         case SDUI_CIM_EEP_INSPECT:
-            return 24; // [ < BACK ] + 22 decoded CIM NVM items + [ < BACK ]
+            return 24; // [ < BACK ] + 22 93LC66A items + [ < BACK ]
         default:
             break;
     }
@@ -1148,10 +226,10 @@ bool sduiSecIsArmed(uint8_t actionId, uint32_t nowMs) {
 }
 
 // =============================================================================
-// Shared CIM NVM Inspector Renderer (supports both Headerless CIM Adjustment
-// and Headered CIM Adjustment)
+// Shared 93LC66A Inspector Renderer (supports both Headerless CIM Adjustment
+// and Headered BENCH TOOLBOX)
 // =============================================================================
-void sduiDrawNvmInspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY,
+void sduiDraw93Lc66Inspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY,
                              int listTop, int visH, int rowH, int scrollY, int rowW,
                              uint32_t matteBg, uint32_t nowMs, bool headerlessMode) {
     const UiThemePalette& p = g_ui.pal;
@@ -1183,8 +261,10 @@ void sduiDrawNvmInspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY
         c.drawString(l2, 14, topCardY + 34, &fonts::Font2);
         c.setClipRect(14, topCardY + 45, ICM_LCD_WIDTH - 28, 14);
         c.setTextColor(uiSubtleTextCol(p));
-        c.drawString(s.lastVirginSavedPath[0] ? s.lastVirginSavedPath : d.status.statusText,
-                     14, topCardY + 52, &fonts::Font0);
+        const char* line3 = headerlessMode
+                                ? (s.inCarReleaseStatus[0] ? s.inCarReleaseStatus : d.status.statusText)
+                                : (s.lastVirginSavedPath[0] ? s.lastVirginSavedPath : d.status.statusText);
+        c.drawString(line3, 14, topCardY + 52, &fonts::Font0);
         c.clearClipRect();
     }
 
@@ -1206,7 +286,7 @@ void sduiDrawNvmInspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY
             uint32_t bdC = p.primary;
             if (i == 0) {
                 snprintf(t, sizeof(t), "Security PIN (4-Byte Code)");
-                snprintf(sub, sizeof(sub), "ASCII: %c%c%c%c  |  Block 02",
+                snprintf(sub, sizeof(sub), "ASCII: %c%c%c%c  |  rec_04",
                          (s.eepPin4[0] >= 32 && s.eepPin4[0] < 127) ? s.eepPin4[0] : '.',
                          (s.eepPin4[1] >= 32 && s.eepPin4[1] < 127) ? s.eepPin4[1] : '.',
                          (s.eepPin4[2] >= 32 && s.eepPin4[2] < 127) ? s.eepPin4[2] : '.',
@@ -1216,14 +296,21 @@ void sduiDrawNvmInspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY
                 const int kIdx = i - 1;
                 const uint8_t* k = s.eepKeyIds[kIdx];
                 snprintf(t, sizeof(t), "Transponder Key Slot %d", kIdx + 1);
-                snprintf(sub, sizeof(sub), "Stored Hitag2 PCF7946 ID");
+                snprintf(sub, sizeof(sub), "rec_08 +0x%02X (4-Byte Slot)", static_cast<unsigned>(4U + kIdx * 4U));
                 snprintf(bdTxt, sizeof(bdTxt), "%02X%02X%02X%02X", k[0], k[1], k[2], k[3]);
             } else {
-                const SaabDiagNvmBlockView& b = s.blocks[i - 6];
-                const bool clr = b.clearedOnVirgin && !(b.blockId == 0x0D && s_sdui.secOptKeepScl);
-                snprintf(t, sizeof(t), "Block %02X  %s", b.blockId, b.label);
-                snprintf(sub, sizeof(sub), "Len %u B  |  %s",
-                         b.len, b.dualCopy ? "Dual Redundant Copy" : (clr ? "Single Copy" : "Factory Cal"));
+                const SaabDiag93Lc66BlockView& b = s.blocks[i - 6];
+                if (headerlessMode) {
+                    snprintf(t, sizeof(t), "rec_%02X  %s", b.blockId, b.label);
+                    snprintf(sub, sizeof(sub), "Len %u B @ 0x%03X  |  %s",
+                             b.len, static_cast<unsigned>(b.ee1),
+                             b.dualCopy ? "Primary + Mirror CRC16" : "Primary CRC16");
+                } else {
+                    const bool clr = b.clearedOnVirgin && !(b.blockId == 0x0D && s_sdui.secOptKeepScl);
+                    snprintf(t, sizeof(t), "Block %02X  %s", b.blockId, b.label);
+                    snprintf(sub, sizeof(sub), "Len %u B  |  %s",
+                             b.len, b.dualCopy ? "Dual Redundant Copy" : (clr ? "Single Copy" : "Factory Cal"));
+                }
                 const bool ok = b.crc1Ok && (!b.dualCopy || b.crc2Ok);
                 snprintf(bdTxt, sizeof(bdTxt), ok ? "CRC OK" : (b.crc1Ok || b.crc2Ok ? "1/2 OK" : "CRC ERR"));
                 bdC = ok ? p.primary : (b.crc1Ok || b.crc2Ok ? COL_AMBER : COL_RED);
@@ -1245,7 +332,7 @@ void sduiDrawNvmInspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY
 }
 
 // =============================================================================
-// Headerless CIM Adjustment & CIM Adjustment Renderer
+// Headerless CIM Adjustment & BENCH TOOLBOX Renderer
 // =============================================================================
 void sduiDrawTopStatusBanner(StripCanvas& c, int y, int h, const char* line1, const char* line2,
                              uint32_t borderCol, const char* optPill = nullptr, uint32_t pillCol = 0U) {
@@ -1291,7 +378,7 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
     const uint32_t matteBg = uiBlendRgb(0x0E1318UL, p.panel, 80U);
     const bool showHex = s_sdui.secShowTechHex;
 
-    // ---- CIM Adjustment Home (Headerless y = 15..319, 4 Cards + Bottom [ EXIT ]) ----
+    // ---- CIM Adjustments Home (Headerless y = 15..319, 4 Cards + Bottom [ EXIT ]) ----
     if (s_sdui.secWizMode == SDUI_CIM_HOME) {
         char keyBadge[16];
         if (s.keysValid) {
@@ -1302,20 +389,20 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
         const char* titles[4] = {
             "1. Module Marriage & Divorce",
             "2. Keys & Remotes",
-            "3. CIM Firmware Mod (SCL Delete)",
-            "4. Steering Zero & CIM Backup"
+            CIM_UI_OPT3_MENU_LABEL,
+            "4. Steering Zero & Live NVM"
         };
         const char* subs[4] = {
-            "Pair ECM/CIM, sync VIN, add/remove modules & divorce",
-            "Live key count, PIN check, add keys/remotes & sync T8",
-            "Build flashable SCL-Delete ROM package on MicroSD",
-            "0 deg Steering Angle Sensor cal & /CIM_EEPROM/ backup"
+            "Pair ECM/CIM, sync VIN, edit 93LC66A modules & divorce",
+            "Live 93LC66A key count, PIN check/write, add keys & sync T8",
+            "4-Step live PSRAM read, patch & flash wizard (zero SD files)",
+            "0 deg SAS cal, live 93LC66A PSRAM read, CRC heal & NVS rollback"
         };
         const char* badges[4] = {
             "OPEN >",
             keyBadge,
-            "PATCHER >",
-            "OPEN >"
+            "WIZARD >",
+            s.nvsSnapshotValid ? "NVS BKP" : "OPEN >"
         };
 
         if (c.intersectsY(listTop, visH)) {
@@ -1443,8 +530,8 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                 } else if (i == 7) {
                     const bool armed = sduiSecIsArmed(31U, nowMs);
                     title = "In-Car CIM Divorce / Release";
-                    sub   = showHex ? "Auto 512B $23 SD backup -> $3B 60/62/42/6D release"
-                                    : "Backs up CIM to MicroSD first, then divorces CIM";
+                    sub   = showHex ? "544B NVS snapshot -> 93LC66A RAM applet divorce & 24/24 CRC"
+                                    : "Saves 544B NVS snapshot, then divorces 93LC66A via RAM applet";
                     badge = armed ? "TAP CONFIRM" : "DIVORCE";
                     bdC   = armed ? COL_RED : COL_AMBER;
                 }
@@ -1589,8 +676,8 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                     const uint32_t bc = armed ? COL_RED : (s_sdui.secMaskDirty ? COL_EMERALD : p.primary);
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
                                      "Save Module List to CIM",
-                                     showHex ? "Writes DIDs $3B 4A, 4B & 4C to CIM"
-                                             : "Saves your added/removed module changes to the car",
+                                     showHex ? "Writes 93LC66A rec_13 + Primary/Mirror CRCs via RAM applet"
+                                             : "Saves your added/removed module changes to CIM 93LC66A",
                                      &g_font24, &fonts::Font2, armed ? "TAP CONFIRM" : "SAVE",
                                      armed ? 0x260A0CUL : matteBg, bc, bc, false, 0U, listTop, listTop + visH);
                 } else {
@@ -1691,11 +778,13 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
 
                 if (i == 1) {
                     strcpy(t, "Read Live Key & Remote Count");
-                    strcpy(sub, showHex ? "Reads CIM DIDs $1A 44 & $1A 45" : "Reads programmed keys & remotes from car");
+                    strcpy(sub, showHex ? "Reads live 93LC66A rec_08/rec_09 into PSRAM via RAM applet"
+                                        : "Reads programmed keys & remotes straight from CIM 93LC66A");
                     strcpy(bdTxt, "READ");
                 } else if (i == 2) {
                     strcpy(t, "Check / Enter Security PIN");
-                    strcpy(sub, showHex ? "Edit & verify 4-byte PIN ($3B 60)" : "Verify 4-byte immobilizer security PIN");
+                    strcpy(sub, showHex ? "Edit, verify ($3B 60) or write rec_04 PIN via RAM applet"
+                                        : "Verify or update 4-byte immobilizer security PIN");
                     strcpy(bdTxt, s.pinAuthed ? "VERIFIED" : "PIN >");
                     hasArrow = true;
                 } else if (i == 3) {
@@ -1726,7 +815,8 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                 } else if (i == 8) {
                     const bool armed = sduiSecIsArmed(20U, nowMs);
                     strcpy(t, "Erase Lost Keys");
-                    strcpy(sub, showHex ? "Sends $3B 42 reset — re-add remaining keys!" : "Clears all 5 slots so lost keys cannot start car");
+                    strcpy(sub, showHex ? "544B NVS snapshot -> clears 93LC66A rec_08/rec_09 via applet"
+                                        : "Clears all 5 key slots in 93LC66A (saves NVS rollback)");
                     strcpy(bdTxt, armed ? "TAP CONFIRM" : "ERASE");
                     bdC = COL_RED;
                 } else {
@@ -1809,6 +899,15 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                                      showHex ? "Sends GMLAN $3B 60 PIN check" : "Checks whether CIM accepts this 4-byte PIN",
                                      &g_font24, &fonts::Font2, "VERIFY",
                                      matteBg, COL_EMERALD, COL_EMERALD, false, 0U, listTop, listTop + visH);
+                } else if (i == 6) {
+                    const bool armed = sduiSecIsArmed(25U, nowMs);
+                    const uint32_t bc = armed ? COL_RED : COL_AMBER;
+                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
+                                     "Write PIN to CIM 93LC66A",
+                                     showHex ? "544B NVS snapshot -> writes rec_04 PIN + CRCs via RAM applet"
+                                             : "Commits this 4-byte PIN into CIM 93LC66A via RAM applet",
+                                     &g_font24, &fonts::Font2, armed ? "TAP CONFIRM" : "WRITE PIN",
+                                     armed ? 0x260A0CUL : matteBg, bc, bc, false, 0U, listTop, listTop + visH);
                 }
             }
             c.clearClipRect();
@@ -1817,23 +916,73 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
         return;
     }
 
-    // ---- Card 3: 3. CIM Firmware Mod (SCL Delete Builder) -------------------
+    // ---- Card 3: Option 3 — 4-Step In-PSRAM Guided Firmware Wizard ----------
     if (s_sdui.secWizMode == SDUI_CIM_SCL_BUILDER) {
-        const CimSclModWorkspace* ws = s_cimSclWs;
-        const bool okSw = ws && ws->loaded && ws->supportedSw;
-        const uint32_t banCol = !ws ? p.line
-                              : (!ws->loaded ? COL_AMBER
-                              : (!ws->supportedSw ? COL_RED
-                              : (ws->savedThisSession ? COL_EMERALD : p.primary)));
-        const char* l1 = ws ? ws->headline : "Loading CIM Firmware Patcher...";
-        const char* l2 = ws ? ws->detail   : "Tap Rescan MicroSD /FLASHER/";
-        const char* pill = !ws ? "WAIT"
-                         : (!ws->loaded ? "NO PKG"
-                         : (!ws->supportedSw ? "UNSUPPORTED"
-                         : (ws->savedThisSession ? "PKG READY" : (ws->crcVerified ? "CRC OK" : "CHECK"))));
+        const SaabDiagCimFwWizardView& fw = s.fwWiz;
+        char usbErr[48] = {0};
+        const bool usbOk = g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr));
+        const bool isModDetected = (fw.detectedState == static_cast<uint8_t>(CIM_FW_STATE_MODIFIED));
+        const bool isStockDetected = (fw.detectedState == static_cast<uint8_t>(CIM_FW_STATE_STOCK));
 
-        if (c.intersectsY(UI_CONTENT_TOP + 1, 60)) {
-            sduiDrawTopStatusBanner(c, UI_CONTENT_TOP + 1, 58, l1, l2, banCol, pill, banCol);
+        const uint32_t banCol = (!usbOk && !fw.running) ? COL_RED
+                              : (fw.stage == SD_CIM_FW_ERROR) ? COL_RED
+                              : (fw.running) ? COL_AMBER
+                              : (fw.stage == SD_CIM_FW_DONE || fw.stage == SD_CIM_FW_STEP4_FLASH) ? COL_EMERALD
+                              : p.primary;
+
+        char pill[16];
+        if (!usbOk && !fw.running) {
+            strcpy(pill, "USB-C REQ");
+        } else if (fw.running) {
+            snprintf(pill, sizeof(pill), "%u%%", static_cast<unsigned>(fw.percent));
+        } else if (fw.stage == SD_CIM_FW_DONE) {
+            strcpy(pill, "COMPLETE");
+        } else if (fw.stage == SD_CIM_FW_ERROR) {
+            strcpy(pill, "ABORTED");
+        } else if (fw.stage == SD_CIM_FW_STEP4_FLASH) {
+            strcpy(pill, "STEP 4/4");
+        } else if (fw.stage == SD_CIM_FW_STEP3_PATCH) {
+            strcpy(pill, isModDetected ? "MODIFIED" : "STEP 3/4");
+        } else if (fw.stage == SD_CIM_FW_STEP2_DOWNLOAD) {
+            strcpy(pill, "STEP 2/4");
+        } else {
+            strcpy(pill, "STEP 1/4");
+        }
+
+        const char* l1 = (!usbOk && !fw.running)
+                             ? "CONNECT GUNKDONG USB-C"
+                             : (fw.headline[0] ? fw.headline : "Step 1/4: Connect Wired USB-C & Turn Ignition ON");
+        const char* l2 = (!usbOk && !fw.running)
+                             ? (usbErr[0] ? usbErr : "Connect handheld directly to diagnostic dongle via USB-C")
+                             : (fw.detail[0] ? fw.detail : "Tap 1. Connect to Car to check voltage & query $1A");
+
+        const int banY = UI_CONTENT_TOP + 1;
+        const int banH = 64;
+        if (c.intersectsY(banY, banH + 2)) {
+            uiDrawIcmRecessedPanel(c, 8, banY, ICM_LCD_WIDTH - 16, banH, p, nullptr, banCol, 6);
+            c.fillRoundRect(11, banY + 5, 3, banH - 10, 1, banCol);
+            const int pw = min(116, static_cast<int>(c.textWidth(pill, &fonts::Font2)) + 14);
+            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 14 - pw, banY + 5, pw, 18, pill,
+                               uiRecessedWellCol(p), banCol, banCol, &fonts::Font2, 4);
+
+            const int maxL1W = (ICM_LCD_WIDTH - 14 - pw) - 22;
+            c.setClipRect(18, banY + 3, maxL1W, 20);
+            c.setTextDatum(ML_DATUM);
+            c.setTextColor(p.bright);
+            c.drawString(l1, 18, banY + 13, &fonts::Font2);
+            c.clearClipRect();
+
+            c.setClipRect(18, banY + 23, ICM_LCD_WIDTH - 32, 18);
+            c.setTextDatum(ML_DATUM);
+            c.setTextColor(p.primary);
+            c.drawString(l2, 18, banY + 32, &fonts::Font2);
+            c.clearClipRect();
+
+            const uint8_t barPct = (fw.stage == SD_CIM_FW_DONE) ? 100U : fw.percent;
+            const bool indet = fw.running && (barPct == 0U);
+            const uint8_t phase = static_cast<uint8_t>((nowMs / 8UL) & 0xFFU);
+            uiDrawIcmProgressBar(c, 18, banY + 47, ICM_LCD_WIDTH - 36, 10,
+                                 barPct, indet, phase, p, banCol);
         }
 
         const int cnt = sduiSecItemCount(scr, &d);
@@ -1849,108 +998,163 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                     sduiDrawBackOrExitRow(c, ry, rowW, rowH, sel, false, listTop, listTop + visH);
                     continue;
                 }
+
                 if (i == 1) {
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Disable Steering Column Lock (SCL Delete)",
-                                     okSw ? "Bypasses M16C column lock gate with zero SCL DTCs"
-                                          : "Requires supported 12842079 CIM package on MicroSD",
-                                     &g_font24, &fonts::Font2,
-                                     (okSw && ws->sclDeleteOn) ? "ON" : "OFF",
-                                     0U, 0U, 0U, false, 0U, listTop, listTop + visH);
-                    continue;
-                }
-                if (i == 2) {
-                    const bool canBuild = okSw && ws->sclDeleteOn && ws->hasLoader && ws->crcVerified;
-                    const uint32_t bc = !canBuild ? p.dim : (ws->savedThisSession ? COL_EMERALD : COL_AMBER);
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Build SCL Delete Package on MicroSD",
-                                     "Writes /FLASHER/CIM_12842079AA_SCL_DEL (keeps stock intact)",
-                                     &g_font24, &fonts::Font2,
-                                     ws && ws->savedThisSession ? "REBUILD" : "BUILD",
-                                     canBuild ? 0x221706UL : matteBg, bc, bc,
-                                     false, 0U, listTop, listTop + visH);
-                    continue;
-                }
-                if (i == 3) {
-                    const bool pkgReady = ws && ws->outPkgExists;
-                    const uint32_t bc   = pkgReady ? COL_EMERALD : p.primary;
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Launch Module Flasher",
-                                     pkgReady ? "Ready: /FLASHER/CIM_12842079AA_SCL_DEL -> 1-tap handoff"
-                                              : "Build package above first, or open Module Flasher",
-                                     &g_font24, &fonts::Font2, "FLASH >",
-                                     matteBg, bc, bc, true, 0U, listTop, listTop + visH);
-                    continue;
-                }
-                if (i == 4) {
-                    char srcSub[64];
-                    char srcBdg[16];
-                    if (ws && ws->sourceCount > 0U && ws->selectedSrc >= 0) {
-                        snprintf(srcSub, sizeof(srcSub), "Input: %s (tap to cycle)",
-                                 ws->sources[ws->selectedSrc].label);
-                        snprintf(srcBdg, sizeof(srcBdg), "%d/%u",
-                                 static_cast<int>(ws->selectedSrc) + 1,
-                                 static_cast<unsigned>(ws->sourceCount));
+                    char s1Sub[68];
+                    if (!usbOk) {
+                        snprintf(s1Sub, sizeof(s1Sub), "%s",
+                                 usbErr[0] ? usbErr : "Plug in wired USB-C cable to diagnostic dongle");
+                    } else if (fw.compatOk) {
+                        snprintf(s1Sub, sizeof(s1Sub), "USB-C OK · %.2fV · PN %s (%s) · VIN %s",
+                                 static_cast<double>(fw.vbatMv) / 1000.0,
+                                 fw.endModelPn[0] ? fw.endModelPn : "CIM",
+                                 fw.swCalPn[0] ? fw.swCalPn : "12842079AA",
+                                 fw.vin[0] ? fw.vin : "-");
                     } else {
-                        strcpy(srcSub, "No /FLASHER/CIM_* packages found on MicroSD");
-                        strcpy(srcBdg, "0/0");
+                        strcpy(s1Sub, "Checks wired USB-C, battery voltage & $1A 12842079AA ID");
                     }
+                    const char* s1Bdg = !usbOk ? "USB-C"
+                                      : (fw.running && fw.stage == SD_CIM_FW_STEP1_CONNECT) ? "PROBING"
+                                      : (fw.compatOk ? "LINK OK" : "STEP 1");
+                    const uint32_t s1Col = !usbOk ? COL_RED : (fw.compatOk ? COL_EMERALD : p.primary);
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Source Stock CIM Package", srcSub,
-                                     &g_font24, &fonts::Font2, srcBdg,
-                                     matteBg, p.primary, p.primary, false, 0U, listTop, listTop + visH);
+                                     "1. Connect to Car", s1Sub,
+                                     &g_font24, &fonts::Font2, s1Bdg,
+                                     matteBg, s1Col, s1Col, false, 0U, listTop, listTop + visH);
                     continue;
                 }
+
+                if (i == 2) {
+                    char s2Sub[68];
+                    if (fw.running && fw.stage == SD_CIM_FW_STEP2_DOWNLOAD) {
+                        snprintf(s2Sub, sizeof(s2Sub), "Window %u/%u (%lu / 179,712 B) · Retries: %u",
+                                 static_cast<unsigned>(fw.winDone),
+                                 static_cast<unsigned>(fw.winTotal),
+                                 static_cast<unsigned long>(fw.bytesDone),
+                                 static_cast<unsigned>(fw.winRetries));
+                    } else if (fw.bankCrcsOk && (isStockDetected || isModDetected)) {
+                        snprintf(s2Sub, sizeof(s2Sub), "%s · Banks %04X/%04X/%04X (Retries: %u)",
+                                 isModDetected ? "Already Modified in CIM" : "Stock 12842079AA Verified",
+                                 fw.calcBankCrcs[0], fw.calcBankCrcs[1], fw.calcBankCrcs[2],
+                                 static_cast<unsigned>(fw.winRetries));
+                    } else {
+                        strcpy(s2Sub, "Live 179,712 B read (175x1KB + 512B) into PSRAM via 0x646");
+                    }
+                    const bool canStep2 = usbOk && fw.compatOk && !fw.running;
+                    const char* s2Bdg = (fw.running && fw.stage == SD_CIM_FW_STEP2_DOWNLOAD) ? "READING"
+                                      : isModDetected ? "MODIFIED"
+                                      : isStockDetected ? "STOCK OK"
+                                      : (canStep2 ? "STEP 2" : "WAIT 1");
+                    const uint32_t s2Col = isModDetected ? COL_AMBER
+                                         : isStockDetected ? COL_EMERALD
+                                         : (canStep2 ? p.primary : p.dim);
+                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
+                                     "2. Download Current CIM Binary", s2Sub,
+                                     &g_font24, &fonts::Font2, s2Bdg,
+                                     matteBg, s2Col, s2Col, false, 0U, listTop, listTop + visH);
+                    continue;
+                }
+
+                if (i == 3) {
+                    const bool step3Ready = !fw.running && fw.bankCrcsOk &&
+                                            (fw.stage == SD_CIM_FW_STEP3_PATCH || fw.stage == SD_CIM_FW_STEP4_FLASH);
+                    const bool patchedInPsram = (fw.stage == SD_CIM_FW_STEP4_FLASH);
+                    const char* s3Title = isModDetected ? "3. RESTORE STOCK FIRMWARE"
+                                                        : "3. " CIM_UI_WIZ_STEP3_BTN;
+                    const char* s3Sub = isModDetected
+                        ? "Already Modified — revert hunks & update 3-bank CRCs in PSRAM"
+                        : "Applies patch hunks & recalculates 3-bank MCRF4XX CRCs in PSRAM";
+                    const char* s3Bdg = patchedInPsram ? "CRC OK"
+                                      : (step3Ready ? (isModDetected ? "RESTORE" : "PATCH")
+                                                    : (fw.stage == SD_CIM_FW_DONE ? "DONE" : "WAIT 2"));
+                    const uint32_t s3Col = patchedInPsram ? COL_EMERALD
+                                         : (step3Ready ? COL_AMBER : p.dim);
+                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
+                                     s3Title, s3Sub,
+                                     sduiRowTitleFont(c, s3Title, 304), &fonts::Font2, s3Bdg,
+                                     step3Ready && !patchedInPsram ? 0x221706UL : matteBg,
+                                     s3Col, s3Col, false, 0U, listTop, listTop + visH);
+                    continue;
+                }
+
+                if (i == 4) {
+                    const bool readyToFlash = usbOk && !fw.running && (fw.stage == SD_CIM_FW_STEP4_FLASH);
+                    const bool isFlashing   = fw.running && (fw.stage == SD_CIM_FW_STEP4_FLASH);
+                    char s4Sub[68];
+                    if (isFlashing) {
+                        snprintf(s4Sub, sizeof(s4Sub), "Programming chunk %u/%u (%u%%) — keep ignition ON",
+                                 static_cast<unsigned>(fw.winDone),
+                                 static_cast<unsigned>(fw.winTotal),
+                                 static_cast<unsigned>(fw.percent));
+                    } else if (readyToFlash) {
+                        snprintf(s4Sub, sizeof(s4Sub), "%s",
+                                 fw.targetApplyMod
+                                     ? "Tap once to confirm & flash modified PSRAM image (256B $36)"
+                                     : "Tap once to confirm & flash restored stock PSRAM image");
+                    } else if (fw.stage == SD_CIM_FW_DONE) {
+                        strcpy(s4Sub, "NOR programmed, CIM rebooted, $14 DTCs cleared & PSRAM freed");
+                    } else {
+                        strcpy(s4Sub, "Complete Steps 1-3 in PSRAM to unlock MOD749 flashing");
+                    }
+                    const char* s4Bdg = isFlashing ? "FLASHING"
+                                      : (fw.stage == SD_CIM_FW_DONE) ? "COMPLETE"
+                                      : (readyToFlash ? "CONFIRM" : "LOCKED");
+                    const uint32_t s4Col = isFlashing ? COL_AMBER
+                                         : (fw.stage == SD_CIM_FW_DONE || readyToFlash) ? COL_EMERALD
+                                         : p.dim;
+                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
+                                     "4. Flash Updated Module", s4Sub,
+                                     &g_font24, &fonts::Font2, s4Bdg,
+                                     readyToFlash ? 0x092416UL : matteBg, s4Col, s4Col,
+                                     false, readyToFlash ? COL_EMERALD : 0U, listTop, listTop + visH);
+                    continue;
+                }
+
                 if (i == 5) {
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Rescan MicroSD /FLASHER/",
-                                     "Reloads stock CIM SPS packages from SD card",
-                                     &g_font24, &fonts::Font2, "RESCAN",
-                                     matteBg, p.line, p.bright, false, 0U, listTop, listTop + visH);
-                    continue;
-                }
-                if (i == 6) {
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Show Technical Patch Details",
-                                     "Inspect M16C addresses, CRC32 & GBF checksum",
+                                     "Show Technical Bank CRC & Hunk Details",
+                                     "Inspect 3-bank CIM_3BANK_MCRF4XX CRCs & hunk addresses",
                                      &g_font24, &fonts::Font2,
                                      showHex ? "ON" : "OFF",
                                      0U, 0U, 0U, false, 0U, listTop, listTop + visH);
                     continue;
                 }
-                if (showHex && i == 7) {
+
+                if (showHex && i >= 6 && (i - 6) < static_cast<int>(CIM_FW_PATCH_HUNK_COUNT)) {
+                    const size_t hIdx = static_cast<size_t>(i - 6);
+                    const cim_fw_patch_hunk_t& hk = g_cim_12842079_patch_hunks[hIdx];
+                    char hTitle[48], hSub[64];
+                    snprintf(hTitle, sizeof(hTitle), "Patch Hunk #%u @ 0x%06lX (%u B)",
+                             static_cast<unsigned>(hIdx + 1U),
+                             static_cast<unsigned long>(hk.flash_addr),
+                             static_cast<unsigned>(hk.length));
+                    snprintf(hSub, sizeof(hSub), "App offset +0x%05lX · Reversible opaque calibration hunk",
+                             static_cast<unsigned long>(hk.file_offset));
+                    const bool activeMod = (fw.stage == SD_CIM_FW_STEP4_FLASH || fw.stage == SD_CIM_FW_DONE)
+                                               ? fw.targetApplyMod
+                                               : isModDetected;
+                    const char* hBdg = (fw.bankCrcsOk || fw.stage == SD_CIM_FW_DONE)
+                                           ? (activeMod ? "MOD" : "STOCK")
+                                           : "HUNK";
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Unlock Gate @ 0x0E0578 (11B)",
-                                     (okSw && ws->sclDeleteOn) ? "Patched: 97 FD 12 12 B7 17 0D C4 01 B3 F3"
-                                                               : "Stock:   EC 68 D8 02 80 00 6A 0F 97 FD 12",
-                                     &g_font24, &fonts::Font2,
-                                     (okSw && ws->sclDeleteOn) ? "PATCH" : "STOCK",
+                                     hTitle, hSub, &g_font24, &fonts::Font2, hBdg,
                                      matteBg, p.primary, p.primary, false, 0U, listTop, listTop + visH);
                     continue;
                 }
-                if (showHex && i == 8) {
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Lock Gate @ 0x0E0A02 (7B)",
-                                     (okSw && ws->sclDeleteOn) ? "Patched: B7 17 0D C4 01 B3 F3"
-                                                               : "Stock:   EC 68 D8 02 80 00 6A",
-                                     &g_font24, &fonts::Font2,
-                                     (okSw && ws->sclDeleteOn) ? "PATCH" : "STOCK",
-                                     matteBg, p.primary, p.primary, false, 0U, listTop, listTop + visH);
-                    continue;
-                }
-                if (showHex && i == 9) {
-                    char crcLine[64];
-                    if (okSw) {
-                        snprintf(crcLine, sizeof(crcLine), "CRC32: 0x%08lX  |  GBF CSUM: 0x%04X",
-                                 static_cast<unsigned long>(ws->workAppCrc32),
-                                 static_cast<unsigned>(ws->workGbfCsum));
+
+                if (showHex && i == (6 + static_cast<int>(CIM_FW_PATCH_HUNK_COUNT))) {
+                    char crcLine[68];
+                    if (fw.appCrc32 != 0UL) {
+                        snprintf(crcLine, sizeof(crcLine), "Banks %04X / %04X / %04X  |  CRC32 0x%08lX",
+                                 fw.calcBankCrcs[0], fw.calcBankCrcs[1], fw.calcBankCrcs[2],
+                                 static_cast<unsigned long>(fw.appCrc32));
                     } else {
-                        strcpy(crcLine, "Load supported 12842079AA ROM to inspect CRCs");
+                        strcpy(crcLine, "Run Step 2 Download to verify 3-bank CIM_3BANK_MCRF4XX");
                     }
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Container & Flash Integrity", crcLine,
+                                     "3-Bank MCRF4XX & App Integrity", crcLine,
                                      &g_font24, &fonts::Font2,
-                                     okSw && ws->crcVerified ? "3/3 OK" : "--",
+                                     fw.bankCrcsOk ? "3/3 OK" : "--",
                                      matteBg, p.primary, p.primary, false, 0U, listTop, listTop + visH);
                     continue;
                 }
@@ -1961,14 +1165,15 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
         return;
     }
 
-    // ---- Card 4: 4. Steering Zero & CIM Backup ------------------------------
+    // ---- Card 4: 4. Steering Zero & Live NVM (Zero SD Card Files) -----------
     if (s_sdui.secWizMode == SDUI_CIM_SAS_BACKUP) {
-        const char* l1 = "Park on level ground with front wheels straight ahead (0 deg)";
+        const char* l1 = s.eepLoaded
+                             ? "Live 93LC66A (512B + 32B XOR) Loaded in PSRAM"
+                             : "Park on level ground with front wheels straight ahead (0 deg)";
         const char* l2 = s.inCarReleaseStatus[0] ? s.inCarReleaseStatus : d.status.statusText;
-        sduiDrawTopStatusBanner(c, UI_CONTENT_TOP + 1, 48, l1, l2,
-                                d.status.busy ? COL_AMBER : (s.inCarBackupVerified ? COL_EMERALD : p.primary),
-                                s.inCarBackupVerified ? "BKP OK" : "READY",
-                                s.inCarBackupVerified ? COL_EMERALD : p.primary);
+        const uint32_t bCol = d.status.busy ? COL_AMBER : (s.eepLoaded ? COL_EMERALD : p.primary);
+        const char* pill = s.nvsSnapshotValid ? "NVS 544B" : (s.eepLoaded ? "PSRAM OK" : "READY");
+        sduiDrawTopStatusBanner(c, UI_CONTENT_TOP + 1, 48, l1, l2, bCol, pill, bCol);
 
         const int cnt = sduiSecItemCount(scr, &d);
         if (c.intersectsY(listTop, visH)) {
@@ -1993,26 +1198,43 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                                      armed ? 0x260A0CUL : matteBg, bc, bc, false, 0U, listTop, listTop + visH);
                 } else if (i == 2) {
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Back Up CIM EEPROM to MicroSD",
-                                     showHex ? "3-pt interlock -> $23 512B shadow -> 24/24 CRC -> /CIM_EEPROM/"
-                                             : "Saves a verified 512-byte CIM NVM backup to /CIM_EEPROM/",
-                                     &g_font24, &fonts::Font2, "BACKUP",
+                                     "Read Live CIM 93LC66A to PSRAM",
+                                     showHex ? "Uploads eeprom_read_loader (867B) -> 80x 0x646 burst -> PSRAM"
+                                             : "Loads live 512B NVM + 32B XOR mask into PSRAM (zero SD files)",
+                                     &g_font24, &fonts::Font2, s.eepLoaded ? "RELOAD" : "READ",
                                      matteBg, p.primary, p.primary, false, 0U, listTop, listTop + visH);
                 } else if (i == 3) {
                     char bdg[16];
-                    snprintf(bdg, sizeof(bdg), "%u FILE%s",
-                             static_cast<unsigned>(s.eepFileCount), s.eepFileCount == 1U ? "" : "S");
+                    if (s.eepLoaded) {
+                        snprintf(bdg, sizeof(bdg), "%u/24 CRC", static_cast<unsigned>(s.eepValidCrcs24));
+                    } else {
+                        strcpy(bdg, "INSPECT >");
+                    }
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Refresh /CIM_EEPROM/ Backups",
-                                     "Tap a saved backup below to inspect VIN, PIN & CRCs",
+                                     "Inspect Live 16-Slot NVM & CRCs",
+                                     "View unmasked rec_01..rec_13 Primary + Mirror CRC16 status",
                                      &g_font24, &fonts::Font2, bdg,
-                                     matteBg, p.line, p.bright, false, 0U, listTop, listTop + visH);
-                } else {
-                    const int fIdx = i - 4;
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     s.eepFiles[fIdx], "Saved 512-byte CIM NVM backup (tap to inspect)",
-                                     sduiRowTitleFont(c, s.eepFiles[fIdx], 306), &fonts::Font2, "INSPECT >",
                                      matteBg, p.primary, p.primary, true, 0U, listTop, listTop + visH);
+                } else if (i == 4) {
+                    const bool armed = sduiSecIsArmed(16U, nowMs);
+                    const uint32_t bc = armed ? COL_RED : COL_EMERALD;
+                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
+                                     "Heal & Sync All 16 NVM Slot CRCs",
+                                     showHex ? "Repacks 16 Primary+Mirror MCRF4XX CRCs -> eeprom_write_loader"
+                                             : "Repairs degraded mirror CRCs & commits changed bytes to CIM",
+                                     &g_font24, &fonts::Font2, armed ? "TAP CONFIRM" : "HEAL CRC",
+                                     armed ? 0x260A0CUL : matteBg, bc, bc, false, 0U, listTop, listTop + visH);
+                } else if (i == 5) {
+                    const bool armed = sduiSecIsArmed(17U, nowMs);
+                    const uint32_t bc = armed ? COL_RED : (s.nvsSnapshotValid ? COL_AMBER : p.dim);
+                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
+                                     "Restore Pre-Write NVS Snapshot (544B)",
+                                     s.nvsSnapshotValid
+                                         ? "Emergency rollback of last pre-write raw512 + xor32 state"
+                                         : "Saved automatically in internal NVS before any 93LC66A write",
+                                     &g_font24, &fonts::Font2,
+                                     armed ? "TAP CONFIRM" : (s.nvsSnapshotValid ? "ROLLBACK" : "EMPTY"),
+                                     armed ? 0x260A0CUL : matteBg, bc, bc, false, 0U, listTop, listTop + visH);
                 }
             }
             c.clearClipRect();
@@ -2021,9 +1243,9 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
         return;
     }
 
-    // ---- Card 4A: Headerless CIM NVM Backup Inspector -----------------------
+    // ---- Card 4A: Headerless 93LC66A Backup Inspector -----------------------
     if (s_sdui.secWizMode == SDUI_CIM_EEP_INSPECT) {
-        sduiDrawNvmInspector(c, d, UI_CONTENT_TOP + 1, listTop, visH, rowH, scrollY, rowW, matteBg, nowMs, true);
+        sduiDraw93Lc66Inspector(c, d, UI_CONTENT_TOP + 1, listTop, visH, rowH, scrollY, rowW, matteBg, nowMs, true);
         return;
     }
 
@@ -2040,7 +1262,7 @@ void sduiSecActivateRowWithTapX(ScreenId scr, const VehicleStateSnapshot& st, in
     const int sel = curFrame().selectedIdx;
     const int cnt = sduiSecItemCount(scr, c);
 
-    // ---- CIM Adjustment Home ------------------------------------------------
+    // ---- CIM Adjustments Home -----------------------------------------------
     if (s_sdui.secWizMode == SDUI_CIM_HOME) {
         if (sel == 0) {
             sduiCimPushView(SDUI_CIM_MARRIAGE);
@@ -2054,13 +1276,12 @@ void sduiSecActivateRowWithTapX(ScreenId scr, const VehicleStateSnapshot& st, in
             }
         } else if (sel == 2) {
             sduiCimPushView(SDUI_CIM_SCL_BUILDER);
-            sduiScanCimSclSources(false);
+            if (!c->sec.fwWiz.running && !c->sec.fwWiz.compatOk && g_dongle.isFlashTransportReady()) {
+                saabDiagRequestCimFwWizStep1Connect();
+            }
             markDirtyAll();
         } else if (sel == 3) {
             sduiCimPushView(SDUI_CIM_SAS_BACKUP);
-            if (c->sec.eepFileCount == 0U && !c->status.busy) {
-                saabDiagRequestScanCimEepromDir();
-            }
         } else if (sel == 4) {
             sduiCimDirectExitToApps();
         }
@@ -2278,57 +1499,80 @@ void sduiSecActivateRowWithTapX(ScreenId scr, const VehicleStateSnapshot& st, in
             const int step = (tapX >= 0 && tapX < (ICM_LCD_WIDTH / 2)) ? -1 : +1;
             s_sdui.secPinBytes[bIdx] = static_cast<uint8_t>(static_cast<int>(s_sdui.secPinBytes[bIdx]) + step);
             s_sdui.secPinDirty = true;
+            s_sdui.secArmAction = 0U;
             markDirtyBody();
         } else if (sel == 5) {
             saabDiagRequestAuthCimPin(s_sdui.secPinBytes);
             showToast("VERIFYING PIN WITH CIM...");
+        } else if (sel == 6) {
+            char usbErr[48] = {0};
+            if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+                showToast(usbErr[0] ? usbErr : "CONNECT GUNKDONG USB-C");
+            } else if (sduiSecIsArmed(25U, nowMs)) {
+                s_sdui.secArmAction = 0U;
+                saabDiagRequestCimAppletWritePin(s_sdui.secPinBytes);
+                showToast("WRITING PIN TO 93LC66A...");
+            } else {
+                sduiSecArm(25U, "TAP AGAIN TO WRITE 93LC66A PIN");
+            }
         }
         return;
     }
 
-    // ---- Card 3: 3. CIM Firmware Mod (SCL Delete Builder) -------------------
+    // ---- Card 3: Option 3 — 4-Step In-PSRAM Guided Firmware Wizard ----------
     if (s_sdui.secWizMode == SDUI_CIM_SCL_BUILDER) {
-        CimSclModWorkspace* ws = sduiEnsureCimSclWs();
+        const SaabDiagCimFwWizardView& fw = c->sec.fwWiz;
         if (sel == 0 || sel == (cnt - 1)) {
             sduiCimPopView();
-        } else if (sel == 1) {
-            if (!ws || !ws->loaded || !ws->supportedSw) {
-                showToast("UNSUPPORTED CIM SW VERSION", 2200UL);
-            } else {
-                ws->sclDeleteOn = !ws->sclDeleteOn;
-                sduiRebuildCimSclWorkImage(*ws);
-                markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
-            }
-        } else if (sel == 2) {
-            (void)sduiBuildAndSaveCimSclPackage();
-            markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
-        } else if (sel == 3) {
-            icmHandoffPrepareVisual(g_ux.transStyle, g_ui.manualBrt, g_ui.pal.primary);
-            saabDiagStandaloneLaunchFlasher();
-        } else if (sel == 4) {
-            if (ws && ws->sourceCount > 1U) {
-                const int nextIdx = (static_cast<int>(ws->selectedSrc) + 1) % static_cast<int>(ws->sourceCount);
-                {
-                    UiBusyLockScope busyLock("LOADING CIM PACKAGE...", ws->sources[nextIdx].label);
-                    sduiLoadCimSclSourceIndex(*ws, nextIdx);
-                }
-                markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
-            } else {
-                sduiScanCimSclSources(true);
-                markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
-            }
-        } else if (sel == 5) {
-            sduiScanCimSclSources(true);
-            markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
-        } else if (sel == 6) {
+            return;
+        }
+        if (sel == 5) {
             s_sdui.secShowTechHex = !s_sdui.secShowTechHex;
             sduiEnsureRowVisible(scr);
             markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
+            return;
         }
+        if (fw.running || c->status.busy) {
+            showToast("WAIT FOR ACTIVE STEP...");
+            return;
+        }
+        char usbErr[48] = {0};
+        if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+            showToast(usbErr[0] ? usbErr : "CONNECT GUNKDONG USB-C", 2400UL);
+            return;
+        }
+
+        if (sel == 1) {
+            saabDiagRequestCimFwWizStep1Connect();
+            showToast("STEP 1: CONNECTING TO CIM...");
+        } else if (sel == 2) {
+            if (!fw.compatOk) {
+                showToast("RUN STEP 1 CONNECT FIRST");
+            } else {
+                saabDiagRequestCimFwWizStep2Download();
+                showToast("STEP 2: DOWNLOADING TO PSRAM...");
+            }
+        } else if (sel == 3) {
+            if (!fw.bankCrcsOk || (fw.stage != SD_CIM_FW_STEP3_PATCH && fw.stage != SD_CIM_FW_STEP4_FLASH)) {
+                showToast("RUN STEP 2 DOWNLOAD FIRST");
+            } else {
+                const bool applyMod = (fw.detectedState != static_cast<uint8_t>(CIM_FW_STATE_MODIFIED));
+                saabDiagRequestCimFwWizStep3Patch(applyMod);
+                showToast(applyMod ? "APPLYING MOD IN PSRAM..." : "RESTORING STOCK IN PSRAM...");
+            }
+        } else if (sel == 4) {
+            if (fw.stage != SD_CIM_FW_STEP4_FLASH) {
+                showToast("COMPLETE STEP 3 IN PSRAM FIRST");
+            } else {
+                saabDiagRequestCimFwWizStep4Flash();
+                showToast("STEP 4: FLASHING CIM MODULE...");
+            }
+        }
+        markDirtyYRange(UI_CONTENT_TOP, ICM_LCD_HEIGHT);
         return;
     }
 
-    // ---- Card 4: 4. Steering Zero & CIM Backup ------------------------------
+    // ---- Card 4: 4. Steering Zero & Live NVM (Zero SD Card Files) -----------
     if (s_sdui.secWizMode == SDUI_CIM_SAS_BACKUP) {
         if (sel == 0 || sel == (cnt - 1)) {
             sduiCimPopView();
@@ -2341,19 +1585,55 @@ void sduiSecActivateRowWithTapX(ScreenId scr, const VehicleStateSnapshot& st, in
                 sduiSecArm(15U, "WHEELS STRAIGHT -> TAP AGAIN");
             }
         } else if (sel == 2) {
-            saabDiagRequestInCarCimBackup23();
-            showToast("BACKING UP CIM TO MICROSD...");
+            char usbErr[48] = {0};
+            if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+                showToast(usbErr[0] ? usbErr : "CONNECT GUNKDONG USB-C");
+            } else {
+                saabDiagRequestCimAppletReadNvm();
+                showToast("READING LIVE 93LC66A TO PSRAM...");
+            }
         } else if (sel == 3) {
-            saabDiagRequestScanCimEepromDir();
-            showToast("SCANNING /CIM_EEPROM/...");
-        } else if (sel >= 4 && (sel - 4) < static_cast<int>(c->sec.eepFileCount)) {
-            saabDiagRequestLoadCimEepromFile(static_cast<uint8_t>(sel - 4));
+            if (!c->sec.eepLoaded && !c->status.busy) {
+                char usbErr[48] = {0};
+                if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+                    showToast(usbErr[0] ? usbErr : "CONNECT GUNKDONG USB-C");
+                    return;
+                }
+                saabDiagRequestCimAppletReadNvm();
+                showToast("READING LIVE 93LC66A...");
+            }
             sduiCimPushView(SDUI_CIM_EEP_INSPECT, SCR_SAAB_DIAG_CFG3B_EDIT);
+        } else if (sel == 4) {
+            char usbErr[48] = {0};
+            if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+                showToast(usbErr[0] ? usbErr : "CONNECT GUNKDONG USB-C");
+            } else if (sduiSecIsArmed(16U, nowMs)) {
+                s_sdui.secArmAction = 0U;
+                saabDiagRequestCimAppletHealNvm();
+                showToast("HEALING & SYNCING 16 SLOTS...");
+            } else {
+                sduiSecArm(16U, "TAP AGAIN TO HEAL 93LC66A CRCS");
+            }
+        } else if (sel == 5) {
+            if (!c->sec.nvsSnapshotValid) {
+                showToast("NO PRE-WRITE NVS SNAPSHOT YET");
+            } else {
+                char usbErr[48] = {0};
+                if (!g_dongle.isFlashTransportReady(usbErr, sizeof(usbErr))) {
+                    showToast(usbErr[0] ? usbErr : "CONNECT GUNKDONG USB-C");
+                } else if (sduiSecIsArmed(17U, nowMs)) {
+                    s_sdui.secArmAction = 0U;
+                    saabDiagRequestCimAppletRollbackNvs();
+                    showToast("RESTORING 544B NVS SNAPSHOT...");
+                } else {
+                    sduiSecArm(17U, "TAP AGAIN TO RESTORE NVS SNAPSHOT");
+                }
+            }
         }
         return;
     }
 
-    // ---- Card 4A: Headerless CIM NVM Backup Inspector -----------------------
+    // ---- Card 4A: Headerless 93LC66A Backup Inspector -----------------------
     if (s_sdui.secWizMode == SDUI_CIM_EEP_INSPECT) {
         if (sel == 0 || sel == (cnt - 1)) {
             sduiCimPopView();

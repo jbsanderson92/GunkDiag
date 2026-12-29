@@ -14,9 +14,40 @@
 #ifndef GUNKDIAG_LED_ENABLE_STANDALONE_H_
 #define GUNKDIAG_LED_ENABLE_STANDALONE_H_
 
+#include <stddef.h>
+#include <stdint.h>
+
 class IcmLinkPort;
 class IcmRouter;
 
 void ledEnableStandaloneRun(IcmLinkPort* port, IcmRouter* router);
+
+// ---- In-Process Session API (PSRAM-allocated on entry, freed on exit to SCR_CAT_APPS) ----
+bool        ledEnableInProcOpen();
+void        ledEnableInProcClose();
+bool        ledEnableInProcIsOpen();
+bool        ledEnableInProcIsBusy();
+bool        ledEnableInProcIsWriteActive();
+uint32_t    ledEnableInProcStateSeq();
+
+bool        ledEnableInProcIsLoaded();
+bool        ledEnableInProcHasUnsavedEdits();
+bool        ledEnableInProcHasStockBackup();
+bool        ledEnableInProcTowbarDetected();
+const char* ledEnableInProcVin();
+const char* ledEnableInProcStatusText();
+
+int         ledEnableInProcLampCount();
+const char* ledEnableInProcLampLabel(int idx);
+bool        ledEnableInProcLampAvailable(int idx);
+bool        ledEnableInProcLampIsLed(int idx);
+bool        ledEnableInProcLampChanged(int idx);
+void        ledEnableInProcToggleLamp(int idx);
+void        ledEnableInProcSetAllLamps(bool enableLed);
+
+bool        ledEnableInProcRequestRead();
+bool        ledEnableInProcRequestSave();
+bool        ledEnableInProcRequestPreview3s();
+bool        ledEnableInProcRestoreStockToEdit(char* msgOut, size_t msgCap);
 
 #endif // GUNKDIAG_LED_ENABLE_STANDALONE_H_

@@ -17,10 +17,10 @@
 #include <stdint.h>
 
 // ---- SD paths ---------------------------------------------------------------
-#define FLASHER_ROOT_DIR             "/FLASHER"
-#define FLASHER_LOG_DIR              "/FLASHER/LOGS"
-#define FLASHER_DUMP_DIR             "/FLASHER/DUMPS"
-#define FLASHER_BACKUP_DIR           "/FLASHER/BACKUPS"
+#define FLASHER_ROOT_DIR             "/GUNKYstuff/FLASHER"
+#define FLASHER_LOG_DIR              "/GUNKYstuff/FLASHER/LOGS"
+#define FLASHER_DUMP_DIR             "/GUNKYstuff/FLASHER/DUMPS"
+#define FLASHER_BACKUP_DIR           "/GUNKYstuff/FLASHER/BACKUPS"
 #define FLASHER_MANIFEST_NAME        "manifest.json"
 
 // ---- Limits -----------------------------------------------------------------

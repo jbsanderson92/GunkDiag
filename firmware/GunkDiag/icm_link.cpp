@@ -8,6 +8,8 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include <string.h>
 
@@ -18,8 +20,12 @@ struct ShimPacket {
     uint8_t         payload[ICM_MAX_PAYLOAD_LEN];
 };
 
-constexpr size_t kIngressQueueDepth = 160U;
-QueueHandle_t    s_ingressQ         = nullptr;
+constexpr size_t  kIngressQueueDepth = 160U;
+SemaphoreHandle_t s_ingMtx           = nullptr;
+ShimPacket*       s_ingRing          = nullptr;
+size_t            s_ingHead          = 0U;
+size_t            s_ingTail          = 0U;
+size_t            s_ingCount         = 0U;
 IcmLinkPort*     s_activePort       = nullptr;
 uint8_t          s_seqGen           = 1U;
 portMUX_TYPE     s_telemMux         = portMUX_INITIALIZER_UNLOCKED;
@@ -282,17 +288,39 @@ void onDongleRawCanRx(const GunkRawCanFrame& f) {
 }
 
 void ensureShimQueue() {
-    if (!s_ingressQ) {
-        s_ingressQ = xQueueCreate(kIngressQueueDepth, sizeof(ShimPacket));
+    if (!s_ingMtx) {
+        s_ingMtx = xSemaphoreCreateMutex();
+    }
+    if (!s_ingRing) {
+        s_ingRing = static_cast<ShimPacket*>(
+            heap_caps_calloc(kIngressQueueDepth, sizeof(ShimPacket), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!s_ingRing) {
+            s_ingRing = static_cast<ShimPacket*>(
+                heap_caps_calloc(kIngressQueueDepth, sizeof(ShimPacket), MALLOC_CAP_8BIT));
+        }
     }
     ensureTelemDefaults();
     g_dongle.setRawCanRxHook(onDongleRawCanRx);
 }
 
+bool popIngressPacket(ShimPacket& out) {
+    if (!s_ingMtx || !s_ingRing) return false;
+    if (xSemaphoreTake(s_ingMtx, pdMS_TO_TICKS(5)) != pdTRUE) return false;
+    bool got = false;
+    if (s_ingCount > 0U) {
+        out = s_ingRing[s_ingTail];
+        s_ingTail = (s_ingTail + 1U) % kIngressQueueDepth;
+        s_ingCount--;
+        got = true;
+    }
+    xSemaphoreGive(s_ingMtx);
+    return got;
+}
+
 } // namespace
 
 bool icmInjectIngressPacket(uint8_t srcNode, uint8_t msgType, const void* payload, uint8_t payloadLen) {
-    if (!s_ingressQ || payloadLen > ICM_MAX_PAYLOAD_LEN) return false;
+    if (!s_ingMtx || !s_ingRing || payloadLen > ICM_MAX_PAYLOAD_LEN) return false;
     ShimPacket pkt{};
     pkt.hdr.ver_flags   = ICM_VER_FLAGS(ICM_PROTO_VERSION, ICM_FLAG_NONE);
     pkt.hdr.msg_type    = msgType;
@@ -303,11 +331,16 @@ bool icmInjectIngressPacket(uint8_t srcNode, uint8_t msgType, const void* payloa
     if (payload && payloadLen > 0U) {
         memcpy(pkt.payload, payload, payloadLen);
     }
-    if (uxQueueSpacesAvailable(s_ingressQ) == 0U) {
-        ShimPacket drop{};
-        (void)xQueueReceive(s_ingressQ, &drop, 0);
+    if (xSemaphoreTake(s_ingMtx, pdMS_TO_TICKS(5)) != pdTRUE) return false;
+    if (s_ingCount >= kIngressQueueDepth) {
+        s_ingTail = (s_ingTail + 1U) % kIngressQueueDepth;
+        s_ingCount--;
     }
-    return xQueueSend(s_ingressQ, &pkt, 0) == pdTRUE;
+    s_ingRing[s_ingHead] = pkt;
+    s_ingHead = (s_ingHead + 1U) % kIngressQueueDepth;
+    s_ingCount++;
+    xSemaphoreGive(s_ingMtx);
+    return true;
 }
 
 void icmSetCard7PollingAllowed(bool allow) {
@@ -558,7 +591,7 @@ void IcmRouter::poll(RxCallback onLocalPacket, void* ctx) {
     // Drain queued packets to caller
     ShimPacket pkt{};
     uint8_t budget = 64U;
-    while (budget-- > 0U && xQueueReceive(s_ingressQ, &pkt, 0) == pdTRUE) {
+    while (budget-- > 0U && popIngressPacket(pkt)) {
         if (onLocalPacket) {
             onLocalPacket(pkt.hdr, pkt.payload, ctx);
         }

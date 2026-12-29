@@ -34,16 +34,30 @@
 #include "icm2_ui.h"
 #include "dtc_decoder.h"
 #include "err_notify.h"
+#include "error_log.h"
 #include "tech2_mode.h"
 #include "flasher/flasher_transport.h"
 #include "saab_diag/saab_diag_engine.h"
 #include "boot_handoff.h"
+#include "sd_auto_organizer.h"
 #include "games/game_boot.h"
 #include "sas_card_helper.h"
 #include "diag_launch_guard.h"
 #include "saab_diag/saab_diag_standalone.h"
 #include "led_enable_standalone.h"
+#include "sd_card_suite.h"
+#include "sec_nvs_provision.h"
+#include "sec_vault.h"
+#include "backup_store.h"
+#include "powerloss_recovery.h"
+#include "setup_emu_access.h"
+#include "gunkdong_ble_client.h"
+#include "gunkdong_blkx_host.h"
 #include "tcm_mod/tcm_mod_standalone.h"
+#include "audio_engine.h"
+
+extern void icm2UiPostNonFaultToast(const char* msg);
+volatile int16_t g_dongleMcuTempC10 = -999;
 
 // =============================================================================
 // Honest P-Bus / I-Bus link states fed by GunkDong USB-C Host heartbeats
@@ -86,11 +100,27 @@ void icmS3LinkService(uint32_t nowMs, bool c1Online, bool c2Online) {
 }
 
 uint8_t icmS3BusLinkState(uint8_t busId) {
-    const GunkDongSnapshot ds = g_dongle.snapshot();
-    if (!ds.usbConnected || !ds.protoReady) {
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool linkReady = (ls.usbAttached || ls.bleConnected) && ls.protoReady;
+    if (!linkReady) {
         return ICM_LINK_ST_NO_C6;
     }
-    return (busId == ICM_BUS_PBUS) ? s_linkP.state : s_linkI.state;
+    const bool isP = (busId == ICM_BUS_PBUS);
+    const IcmBusLinkTrack& legacy = isP ? s_linkP : s_linkI;
+    if (legacy.seen) {
+        return legacy.state;   // legacy ICM C6 node heartbeats (when present) stay authoritative
+    }
+    // GunkDong USB-C / BLE: bus-off / controller error -> ERR, live TX/RX -> LIVE, else QUIET
+    const uint8_t errFlags = isP ? ls.pbusErrFlags : ls.ibusErrFlags;
+    if (errFlags != 0U) {
+        return ICM_LINK_ST_ERR;
+    }
+    const uint32_t now   = millis();
+    const uint32_t until = isP ? ls.pbusActiveUntilMs : ls.ibusActiveUntilMs;
+    const bool active    = (isP ? ls.pbusActive : ls.ibusActive) ||
+                           (until != 0U && static_cast<int32_t>(until - now) > 0);
+    return active ? ICM_LINK_ST_LIVE : ICM_LINK_ST_QUIET;
 }
 
 void icmS3RequestBusDiagPoll() {
@@ -114,7 +144,7 @@ VehicleStateSnapshot g_core0Snap;
 bool                 g_core0WasCarAwake  = false;
 uint32_t             g_logStartUartDrops = 0;
 EXT_RAM_BSS_ATTR IcmCanLogBatchPayload s_uartBatchTmp;
-SdLoggerStats        s_uartSdStatsTmp{};
+EXT_RAM_BSS_ATTR SdLoggerStats         s_uartSdStatsTmp;
 
 uint16_t g_lastDirectPbusRpm   = 0;
 uint32_t g_lastDirectPbusRpmMs = 0;
@@ -218,7 +248,7 @@ void updateParkedTelemetryTrack(VehicleStateSnapshot& snap, uint16_t speedKph10,
     snap.lastTelemMs = stamp;
     if (speedKph10 == 0U) {
         if (snap.zeroSpeedSinceMs == 0U) {
-            snap.zeroSpeedSinceMs = stamp;
+            snap.zeroSpeedSinceMs = stamp; 
         }
     } else {
         snap.zeroSpeedSinceMs = 0U;
@@ -435,6 +465,43 @@ constexpr QuickDtcEcuDef kQuickDtcEcus[] = {
 volatile bool    s_qdtcWorkerActive = false;
 IcmDiagCmdPayload s_qdtcJob{};
 
+bool qdtcTransceiveIsotp(bool useBlkxBle, uint8_t gdBus, uint16_t reqId, uint16_t respId,
+                         const uint8_t* txPdu, uint16_t txLen,
+                         uint8_t* rxBuf, uint16_t rxCap, uint16_t& outRxLen,
+                         uint16_t p2Ms, uint8_t* outNrc = nullptr) {
+    outRxLen = 0U;
+    if (outNrc) *outNrc = 0U;
+    if (useBlkxBle && gdBlkxHostIsVerified()) {
+        GdBlkxIsoParams bp{};
+        bp.bus      = gdBus;
+        bp.txId     = reqId;
+        bp.rxId     = respId;
+        bp.funcId   = 0x101U;
+        bp.p2Ms     = p2Ms;
+        bp.p2StarMs = 2200UL;
+        bp.padByte  = 0x00U;
+        GdBlkxIsoResult br{};
+        const bool ok = gdBlkxIsotpRequest(bp, txPdu, txLen, rxBuf, rxCap, br);
+        if (outNrc) *outNrc = br.nrc;
+        if (ok && br.status == GD_BLKX_OK && br.respLen >= 1U) {
+            outRxLen = br.respLen;
+            return true;
+        }
+        if (br.status == GD_BLKX_ERR_NRC) {
+            if (rxCap >= 3U && rxBuf) {
+                rxBuf[0] = 0x7FU;
+                rxBuf[1] = txPdu[0];
+                rxBuf[2] = br.nrc;
+                outRxLen = 3U;
+            }
+            return true;
+        }
+        return false;
+    }
+    return g_dongle.transceiveHwIsotp(gdBus, reqId, respId, txPdu, txLen,
+                                      rxBuf, rxCap, outRxLen, p2Ms, true, outNrc);
+}
+
 void taskQuickDtcWorker(void* param) {
     (void)param;
     const IcmDiagCmdPayload job = s_qdtcJob;
@@ -445,13 +512,27 @@ void taskQuickDtcWorker(void* param) {
     uint8_t heardI = 0U;
     uint8_t opRes  = 0U;
 
-    const GunkDongSnapshot ds = g_dongle.snapshot();
-    if (!ds.usbConnected || !ds.protoReady) {
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool linkReady = (ls.usbAttached || ls.bleConnected) && ls.protoReady;
+    const bool elmPhoneLock = !ls.usbAttached && ls.bleConnected &&
+                              ((ls.hbFlags & GD_HB_FLG_ELM_BLE_MODE) != 0U);
+    if (!linkReady) {
         opRes = 2U;
-        icm2_notify_error(ERR_SRC_C6_LINK, 0xA9U, "CONNECT GUNKDONG USB-C", true);
+        icm2_notify_error(ERR_SRC_C6_LINK, 0xA9U, "CONNECT GUNKDONG USB-C OR BLE", true);
+    } else if (elmPhoneLock) {
+        opRes = 2U;   // 0xFFF0 ELM327 phone owns the dongle's CAN routing (read-only for us)
+    } else if (!ls.pbusActive && !ls.ibusActive && ls.vehProfile == VEH_DISCONNECTED) {
+        opRes = 3U;   // Desk / ignition-off with no vehicle on OBD bus: do NOT latch a hardware I-Bus fault!
+        icm2UiPostNonFaultToast("NO VEHICLE ON OBD BUS");
     } else if (doClear && g_core0Snap.rpm != 0U) {
         opRes = 1U;
     } else {
+        const bool useBlkxBle = g_dongle.isBleLinkActive() && ((ls.capFlags & GD_CAP_BLKX) != 0U);
+        if (useBlkxBle && !gdBlkxHostIsVerified()) {
+            (void)gdBlkxHostHello(true);
+        }
+
         if ((job.bus_mask & 0x02U) != 0U) {
             (void)g_dongle.pulseHvwu(100U);
             vTaskDelay(pdMS_TO_TICKS(60));
@@ -471,24 +552,38 @@ void taskQuickDtcWorker(void* param) {
                     break;
                 }
                 uint16_t rxLen = 0U;
+                uint8_t  nrc   = 0U;
+                bool     cleared = false;
                 const uint8_t reqA4[1] = { 0xA4U };
-                if (g_dongle.transceiveHwIsotp(gdBus, ecu.reqId, ecu.respId, reqA4, 1U,
-                                               rxBuf, sizeof(rxBuf), rxLen, 180U) && rxLen >= 1U) {
-                    if (ecu.busId == ICM_BUS_PBUS) heardP++;
-                    else                           heardI++;
+                if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, reqA4, 1U,
+                                        rxBuf, sizeof(rxBuf), rxLen, 180U, &nrc) && rxLen >= 1U) {
+                    cleared = true;
+                    if (nrc == 0x11U) {
+                        const uint8_t req14[3] = { 0x14U, 0xFFU, 0x00U };
+                        rxLen = 0U;
+                        (void)qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, req14, 3U,
+                                                  rxBuf, sizeof(rxBuf), rxLen, 180U);
+                    }
                 }
                 if (ecu.tryObd03) {
                     const uint8_t req04[1] = { 0x04U };
                     rxLen = 0U;
-                    (void)g_dongle.transceiveHwIsotp(gdBus, ecu.reqId, ecu.respId, req04, 1U,
-                                                     rxBuf, sizeof(rxBuf), rxLen, 160U);
+                    if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, req04, 1U,
+                                            rxBuf, sizeof(rxBuf), rxLen, 160U) && rxLen >= 1U) {
+                        cleared = true;
+                    }
+                }
+                if (cleared) {
+                    if (ecu.busId == ICM_BUS_PBUS) heardP++;
+                    else                           heardI++;
                 }
             } else {
-                uint16_t rxLen = 0U;
-                bool ecuHeard  = false;
+                uint16_t rxLen    = 0U;
+                uint8_t  nrc      = 0U;
+                bool     ecuHeard = false;
                 const uint8_t reqA9[3] = { 0xA9U, 0x81U, stMask };
-                if (g_dongle.transceiveHwIsotp(gdBus, ecu.reqId, ecu.respId, reqA9, 3U,
-                                               rxBuf, sizeof(rxBuf), rxLen, 180U) && rxLen >= 1U) {
+                if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, reqA9, 3U,
+                                        rxBuf, sizeof(rxBuf), rxLen, 180U, &nrc) && rxLen >= 1U) {
                     ecuHeard = true;
                     if (rxBuf[0] == 0xE9U) {
                         for (uint16_t pos = 1U; (pos + 4U) <= rxLen; pos += 4U) {
@@ -504,13 +599,53 @@ void taskQuickDtcWorker(void* param) {
                             d.status       = rxBuf[pos + 3U];
                             dtcStoreAdd(d);
                         }
+                    } else if (nrc == 0x11U) {
+                        // KWP2000 $18 / UDS $19 fallback via single C6-local ISO-TP round-trip
+                        const uint8_t req18[4] = { 0x18U, 0x00U, 0xFFU, 0x00U };
+                        rxLen = 0U;
+                        nrc   = 0U;
+                        if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, req18, 4U,
+                                                rxBuf, sizeof(rxBuf), rxLen, 180U, &nrc) && rxLen >= 2U && rxBuf[0] == 0x58U) {
+                            for (uint16_t pos = 2U; (pos + 3U) <= rxLen; pos += 3U) {
+                                const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[pos]) << 8) | rxBuf[pos + 1U]);
+                                if (raw == 0x0000U) continue;
+                                IcmDiagDtcPayload d{};
+                                d.bus_id = ecu.busId;
+                                strncpy(d.ecu_tag, ecu.tag, sizeof(d.ecu_tag) - 1U);
+                                d.ecu_tag[sizeof(d.ecu_tag) - 1U] = '\0';
+                                d.req_id       = ecu.reqId;
+                                d.dtc_raw      = raw;
+                                d.failure_type = 0x00U;
+                                d.status       = rxBuf[pos + 2U];
+                                dtcStoreAdd(d);
+                            }
+                        } else if (nrc == 0x11U) {
+                            const uint8_t req19[3] = { 0x19U, 0x02U, stMask };
+                            rxLen = 0U;
+                            if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, req19, 3U,
+                                                    rxBuf, sizeof(rxBuf), rxLen, 180U) && rxLen >= 3U && rxBuf[0] == 0x59U) {
+                                for (uint16_t pos = 3U; (pos + 4U) <= rxLen; pos += 4U) {
+                                    const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[pos]) << 8) | rxBuf[pos + 1U]);
+                                    if (raw == 0x0000U) continue;
+                                    IcmDiagDtcPayload d{};
+                                    d.bus_id = ecu.busId;
+                                    strncpy(d.ecu_tag, ecu.tag, sizeof(d.ecu_tag) - 1U);
+                                    d.ecu_tag[sizeof(d.ecu_tag) - 1U] = '\0';
+                                    d.req_id       = ecu.reqId;
+                                    d.dtc_raw      = raw;
+                                    d.failure_type = rxBuf[pos + 2U];
+                                    d.status       = rxBuf[pos + 3U];
+                                    dtcStoreAdd(d);
+                                }
+                            }
+                        }
                     }
                 }
                 if (ecu.tryObd03) {
                     rxLen = 0U;
                     const uint8_t req03[1] = { 0x03U };
-                    if (g_dongle.transceiveHwIsotp(gdBus, ecu.reqId, ecu.respId, req03, 1U,
-                                                   rxBuf, sizeof(rxBuf), rxLen, 180U) && rxLen >= 2U) {
+                    if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, req03, 1U,
+                                            rxBuf, sizeof(rxBuf), rxLen, 180U) && rxLen >= 2U) {
                         ecuHeard = true;
                         if (rxBuf[0] == 0x43U) {
                             for (uint16_t pos = 2U; (pos + 2U) <= rxLen; pos += 2U) {
@@ -537,7 +672,7 @@ void taskQuickDtcWorker(void* param) {
                     g_core0Snap.dtcCount      = static_cast<uint8_t>(min<size_t>(255U, dtcStoreCount()));
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(8));
+            vTaskDelay(pdMS_TO_TICKS(useBlkxBle ? 2 : 8));
         }
 
         if (doClear && opRes == 0U) {
@@ -595,6 +730,7 @@ void pushCanRecord(uint8_t busId, const CanLogRecord& rec) {
         usbSlcanOnCanRecord(rec);
         flasherOnCanRecord(rec);
         saabDiagOnCanRecord(rec);
+        tcmModOnCanRecord(rec);
     }
 }
 
@@ -968,7 +1104,7 @@ void drainUiCommands() {
                 }
                 s_qdtcJob          = cmd.data.diagCmd;
                 s_qdtcWorkerActive = true;
-                if (xTaskCreatePinnedToCore(taskQuickDtcWorker, "Task_QuickDtc", 6144, nullptr, 10, nullptr, 0) != pdPASS) {
+                if (xTaskCreatePinnedToCore(taskQuickDtcWorker, "Task_QuickDtc", 10240, nullptr, 10, nullptr, 0) != pdPASS) {
                     s_qdtcWorkerActive          = false;
                     g_core0Snap.dtcScanRunning  = false;
                     g_core0Snap.dtcClearRunning = false;
@@ -1032,8 +1168,24 @@ void taskUartRxTx(void* param) {
         saabDiagServiceUart(g_router);
         g_router.serviceTx();
 
-        const GunkDongSnapshot ds = g_dongle.snapshot();
-        if (!ds.usbConnected || !ds.protoReady) {
+        GunkDongLiveState ls{};
+        g_dongle.getLiveState(ls);
+        const bool dongleLive = (ls.usbAttached || ls.bleConnected) && ls.protoReady;
+        const bool elmLock    = !ls.usbAttached && ls.bleConnected &&
+                                ((ls.hbFlags & GD_HB_FLG_ELM_BLE_MODE) != 0U);
+        if (!dongleLive || (ls.bleConnected && !ls.usbAttached)) {
+            s_linkP.seen = false;
+            s_linkI.seen = false;
+        } else {
+            if (s_linkP.seen && icm_elapsed_ms(nowMs, s_linkP.lastHbMs) > VehicleStateSnapshot::ICM_NODE_LINK_TIMEOUT_MS) {
+                s_linkP.seen = false;
+            }
+            if (s_linkI.seen && icm_elapsed_ms(nowMs, s_linkI.lastHbMs) > VehicleStateSnapshot::ICM_NODE_LINK_TIMEOUT_MS) {
+                s_linkI.seen = false;
+            }
+        }
+
+        if (!dongleLive || elmLock) {
             g_core0Snap.c1LinkOk    = false;
             g_core0Snap.c2LinkOk    = false;
             g_core0Snap.pbusOk      = false;
@@ -1042,8 +1194,49 @@ void taskUartRxTx(void* param) {
             g_core0Snap.speedKph10  = 0U;
             g_core0Snap.speedMph    = 0.0f;
             g_core0Snap.batteryMv   = 0U;
-        } else if (ds.vbatMv > 0U) {
-            g_core0Snap.batteryMv = ds.vbatMv;
+            g_dongleMcuTempC10      = -999;
+        } else {
+            g_dongleMcuTempC10 = ls.mcuTempC10;
+            uint8_t liveHealMask = 0U;
+            if (ls.pbusActive) liveHealMask |= GD_ACT_PBUS;
+            if (ls.ibusActive) liveHealMask |= GD_ACT_IBUS;
+            if (liveHealMask != 0U) {
+                g_dongle.clearBusErrorLatch(liveHealMask);
+                if (g_core0Snap.dtcLastOpResult == 3U) {
+                    g_core0Snap.dtcLastOpResult = 0U;
+                }
+            }
+            if (!s_linkP.seen && !s_linkI.seen) {
+                g_core0Snap.c1LinkOk = true;
+                g_core0Snap.c2LinkOk = true;
+                g_core0Snap.pbusOk   = ls.pbusActive || ls.pbusOnline;
+                g_core0Snap.ibusOk   = ls.ibusActive || ls.ibusOnline;
+            }
+            if (ls.vbatMv > 0U) {
+                g_core0Snap.batteryMv = ls.vbatMv;
+            }
+            // Mirror passive GunkDong v2.0 snooped telemetry (wired USB-C & wireless BLE heartbeat!)
+            if (ls.ign060Word != 0U || !s_linkI.seen) {
+                g_core0Snap.ign060Word = ls.ign060Word;
+                g_core0Snap.powerMode  = (ls.ign060Word != 0U || ls.ignKeyOn) ? ICM_PWR_IGN_ON : ICM_PWR_SLEEP_OFF;
+            }
+            if (!s_linkP.seen) {
+                g_core0Snap.rpm        = ls.liveRpm;
+                g_core0Snap.speedKph10 = ls.liveSpeedKph10;
+                if (ls.pbusActive || ls.ibusActive || ls.pbusOnline || ls.ibusOnline) {
+                    updateParkedTelemetryTrack(g_core0Snap, ls.liveSpeedKph10, nowMs);
+                }
+                if (ls.coolantC > -50 && ls.coolantC < 200) g_core0Snap.coolantC = ls.coolantC;
+                if (ls.ambientC > -50 && ls.ambientC < 120) g_core0Snap.ambientC = ls.ambientC;
+                if (ls.fuelPct >= 0 && ls.fuelPct <= 100)   g_core0Snap.remFuelPct = ls.fuelPct;
+                if (ls.gearPrndm != 0U)                     g_core0Snap.gearPrndm = ls.gearPrndm;
+                g_core0Snap.doorMask = ls.doorMask;
+                if (ls.snoopedVin[0] >= '0' && ls.snoopedVin[0] <= 'Z' && strlen(ls.snoopedVin) >= 11U) {
+                    strncpy(g_core0Snap.vin, ls.snoopedVin, 17U);
+                    g_core0Snap.vin[17] = '\0';
+                }
+                updateMpgModel(g_core0Snap, nowMs);
+            }
         }
 
         icmS3LinkService(nowMs, g_core0Snap.c1LinkOk, g_core0Snap.c2LinkOk);
@@ -1111,10 +1304,55 @@ void taskUartRxTx(void* param) {
     }
 }
 
-constexpr uint32_t kUiRenderStackBytes = 16384U;
+constexpr uint32_t kUiRenderStackBytes = 36864U;
 constexpr uint32_t kUiRenderStackDepth = kUiRenderStackBytes / sizeof(StackType_t);
 alignas(16) static StackType_t s_uiRenderStack[kUiRenderStackDepth];
 static StaticTask_t            s_uiRenderTcb;
+
+// ---- Boot reset diagnostics (USB-Serial-JTAG / UART) ------------------------------------------
+const char* gdResetReasonName(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:    return "POWERON";
+        case ESP_RST_EXT:        return "EXT_PIN";
+        case ESP_RST_SW:         return "SW (esp_restart)";
+        case ESP_RST_PANIC:      return "PANIC (exception/abort/assert)";
+        case ESP_RST_INT_WDT:    return "INT_WDT";
+        case ESP_RST_TASK_WDT:   return "TASK_WDT";
+        case ESP_RST_WDT:        return "OTHER_WDT (RTC/MWDT)";
+        case ESP_RST_DEEPSLEEP:  return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT:   return "BROWNOUT";
+        case ESP_RST_SDIO:       return "SDIO";
+        case ESP_RST_USB:        return "USB";
+        case ESP_RST_JTAG:       return "JTAG";
+        case ESP_RST_EFUSE:      return "EFUSE";
+        case ESP_RST_PWR_GLITCH: return "PWR_GLITCH";
+        case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
+        default:                 return "UNKNOWN";
+    }
+}
+
+void gdPrintBootResetReport() {
+    const esp_reset_reason_t r = esp_reset_reason();
+    Serial.printf("[BOOT] esp_reset_reason()=%d %s | freeInt=%lu largestIntDma=%lu freePsram=%lu\n",
+                  static_cast<int>(r), gdResetReasonName(r),
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned long>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    gunkdongBleClientPrintBootDiag(Serial);
+}
+
+// USB CDC (HWCDC) usually is not open yet when setup() prints; re-print once the host is attached.
+void gdServiceBootResetReport() {
+#if ARDUINO_USB_CDC_ON_BOOT
+    static bool s_done = false;
+    if (s_done) return;
+    if (millis() > 120000UL) { s_done = true; return; }
+    if (millis() >= 3000UL && Serial) {
+        s_done = true;
+        gdPrintBootResetReport();
+    }
+#endif
+}
 
 } // namespace
 
@@ -1140,18 +1378,31 @@ bool icmSpawnStaticUiRenderTask(const char* taskName) {
 }
 
 void setup() {
+    // VERY FIRST STEP: Disarm & zero RTC_NOINIT_ATTR + NVS boot handoff on any cold power-on,
+    // brownout, panic, or watchdog reset (anything != ESP_RST_SW) before reading it!
+    icmHandoffColdBootSanitize();
+
     // Cancel any bootloader OTA rollback immediately so dual-partition switches (ota_0 <-> ota_1)
     // and standalone soft-reboots remain permanently valid across power cycles.
     esp_ota_mark_app_valid_cancel_rollback();
+#if defined(CONFIG_SPIRAM_USE_MALLOC)
+    heap_caps_malloc_extmem_enable(2048);
+#endif
 
+    Serial.setRxBufferSize(16384);
     Serial.begin(115200);
 #if ARDUINO_USB_CDC_ON_BOOT
     Serial.setTxTimeoutMs(0);
 #endif
+    // Snapshot the previous boot's BLE breadcrumb (RTC_NOINIT) + hook esp_restart(), then make
+    // the reset cause visible on Serial before anything else can reset us again.
+    gunkdongBleClientBootDiagCapture();
+    gdPrintBootResetReport();
 
-    // Initialize handheld board HAL (AXP2101 5V batteryless USB init, TCA9554, un-mirrored LCD with
-    // backlight held dark at 0, multi-touch, and 4-bit MicroSD) + GunkDong USB-C Host stack.
+    // Initialize handheld board HAL (I2C0 first -> AXP2101 5V batteryless USB init -> TCA9554 ->
+    // un-mirrored LCD with backlight held dark at 0 -> multi-touch -> 4-bit MicroSD).
     initSharedState();
+    errorLogInit();
     boardHalInit();
 
     const uint8_t standaloneTarget = icmHandoffConsumeStandaloneTarget();
@@ -1160,23 +1411,46 @@ void setup() {
             (standaloneTarget == ICM_BOOT_GAME_CUBEBOY) ||
             (standaloneTarget == ICM_BOOT_GAME_DOOM) ||
             (standaloneTarget == ICM_BOOT_GAME_OPENLARA) ||
-            (standaloneTarget == ICM_BOOT_WIS);
+            (standaloneTarget == ICM_BOOT_GAME_MICROTHEFT) ||
+            (standaloneTarget == ICM_BOOT_WIS) ||
+            (standaloneTarget == ICM_BOOT_USB_MSC) ||
+            (standaloneTarget == ICM_BOOT_WIFI_SD) ||
+            (standaloneTarget == ICM_BOOT_SEC_USB) ||
+            (standaloneTarget == ICM_BOOT_SETUP_EMU_USB) ||
+            (standaloneTarget == ICM_BOOT_SETUP_EMU_WIFI);
         if (!isGameOnly) {
             g_dongle.begin();
             g_c6Port.begin();
             g_router.init(ICM_NODE_S3_MASTER, &g_c6Port, nullptr);
+            (void)audioEngineInit();
         }
         icmClockSeedEarlyBoot();
 
         const bool isSaabDiagRole =
             (standaloneTarget == ICM_BOOT_SAAB_DIAG) ||
             (standaloneTarget == ICM_BOOT_MARRIAGE) ||
-            (standaloneTarget == ICM_BOOT_KEYS);
+            (standaloneTarget == ICM_BOOT_KEYS)
+            ;
         if (isSaabDiagRole) {
             SaabDiagLaunchRole role = SAAB_ROLE_DIAG;
             if (standaloneTarget == ICM_BOOT_MARRIAGE) role = SAAB_ROLE_MARRIAGE;
             else if (standaloneTarget == ICM_BOOT_KEYS) role = SAAB_ROLE_KEYS;
             saabDiagStandaloneRun(&g_c6Port, &g_router, role);
+        }
+        if (standaloneTarget == ICM_BOOT_USB_MSC) {
+            sdCardUsbMscStandaloneRun();
+        }
+        if (standaloneTarget == ICM_BOOT_WIFI_SD) {
+            sdCardWifiHostStandaloneRun();
+        }
+        if (standaloneTarget == ICM_BOOT_SEC_USB) {
+            secUsbProvisionStandaloneRun();
+        }
+        if (standaloneTarget == ICM_BOOT_SETUP_EMU_USB) {
+            setupEmuUsbStandaloneRun();
+        }
+        if (standaloneTarget == ICM_BOOT_SETUP_EMU_WIFI) {
+            setupEmuWifiStandaloneRun();
         }
         if (standaloneTarget == ICM_BOOT_LED_ENABLE) {
             ledEnableStandaloneRun(&g_c6Port, &g_router);
@@ -1192,6 +1466,9 @@ void setup() {
     g_c6Port.begin();
     g_router.init(ICM_NODE_S3_MASTER, &g_c6Port, nullptr);
 
+    // Initialize ES8311 + NS4150B non-blocking synthesizer (serves Matte UI, Wizards & Gunk68K/CANdi)
+    (void)audioEngineInit();
+
     if (consumeTech2BootFlag()) {
         icmHandoffPreserveForTech2Boot();
         icmClockSeedEarlyBoot();
@@ -1204,6 +1481,9 @@ void setup() {
         return;
     }
 
+    // Normal main shell only: reserve Task_BleWorker (Core 0, prio 5) for paired-only passive BLE.
+    // boot_handoff standalone apps, Tech 2, Games and USB MSC returned above and never start BLE.
+    gunkdongBleClientEarlyHeapReserve();
     bool     handoffWasCarAwake = false;
     uint8_t  handoffPowerMode   = ICM_PWR_SLEEP_OFF;
     uint16_t handoffMenuScr     = 0U;
@@ -1219,6 +1499,15 @@ void setup() {
     initDtcStore();
     initPsramRings();
     initSdLogger();
+    if (softReturn && boardHalEnsureSd()) {
+        if (SD_MMC.exists("/READY.TXT") || SD_MMC.exists("/VAULT.BIN") || SD_MMC.exists("/DLLSEC.DLL")) {
+            char nvsSummary[96] = "";
+            if (secVaultBuildNvsFromSd(nvsSummary, sizeof(nvsSummary))) {
+                Serial.printf("[SetUpEmu] Auto-imported SD artifacts -> sec_nvs: %s\n", nvsSummary);
+                if (SD_MMC.exists("/READY.TXT")) SD_MMC.remove("/READY.TXT");
+            }
+        }
+    }
     sasLoadRuntimeVehicleCfg(g_vehicleCfg, true);
     strncpy(g_core0Snap.vin, g_vehicleCfg.vin, 17);
     g_core0Snap.vin[17] = '\0';
@@ -1233,15 +1522,21 @@ void setup() {
         Serial.printf("[UI_ERR] DisplayHw::init failed (heapInt=%lu)\n",
                       static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     }
+    if (boardHalSdMounted()) {
+        (void)sdAutoOrganizeOnBoot(dispOk);
+    }
     g_displayHw.setAutoRevealOnFirstFrame(false);
     g_displayHw.configureRevealVisual(icmHandoffTransitionStyle(),
                                       max<uint8_t>(35U, icmHandoffTargetPwm(200U)),
                                       icmHandoffAccentRgb());
-    icm2UiSetBootAsleep(false);
+    const bool sleepingCarSoftReturn = false; // Handheld never boots asleep unless explicitly requested
+    icm2UiSetBootAsleep(sleepingCarSoftReturn);
 
     initTouchNav();
     initIcm2Ui();
-    if (softReturn && handoffMenuValid) {
+    if (!softReturn && powerlossCheckBootRecovery(950UL)) {
+        icm2UiEnterPowerlossRecovery();
+    } else if (softReturn && handoffMenuValid) {
         icm2UiRestoreReturnMenu(handoffMenuScr, handoffMenuScroll, handoffMenuSel);
     }
     initUsbSlcanCli(&g_router);
@@ -1260,13 +1555,19 @@ void setup() {
         g_displayHw.setBacklight(220U);
     }
 
-    Serial.printf("[GunkDiag] Ready on %s\n", boardHalName());
+    // Silent Core-0 BLE client (paired-only passive auto-connect; idle until "Connect Dongle")
+    gunkdongBleClientStartShell();
+
+    Serial.printf("[GunkDiag] Ready on %s (Touch=%d UI=%d freeInt=%lu freePsram=%lu)\n", boardHalName(), (int)(okTouch == pdPASS), (int)(okUi == pdPASS), (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
 void loop() {
+    gdServiceBootResetReport();
     if (g_inTech2Mode) {
         tech2ModeLoop();
         return;
     }
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    // Note: backupStoreEnsureSpiffs() is mounted lazily on demand by backup_store.cpp so 4.45 s of
+    // 3.3 MB SPIFFS flash page scanning never stalls esp_hosted SDIO BLE CONNECT_IND or 2M PHY switch.
+    vTaskDelay(pdMS_TO_TICKS(250));
 }

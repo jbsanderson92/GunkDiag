@@ -4,15 +4,31 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 #include "board_hal.h"
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <esp_log.h>
+#include <string.h>
 
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
 
 #include <Preferences.h>
+#include "gunkdong_ble_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/spi_master.h"
+#include "driver/sdmmc_host.h"
+#include "sdmmc_cmd.h"
 #include "esp_heap_caps.h"
+#include "esp_ldo_regulator.h"
 #include "esp_memory_utils.h"
+#include "esp_system.h"
+#if defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_HOSTED_ENABLED)
+#include "esp32-hal-hosted.h"
+#endif
 #include <string.h>
 
 namespace {
@@ -28,8 +44,8 @@ constexpr int     kI2cTimeoutMs     = 60;
 //   - 0xE8 (MY | MX | MV | BGR): swap_xy(true) + mirror(true, true)  -> Un-mirrored 480x320, USB-C ports on LEFT
 //   - 0x28 (MV | BGR):           swap_xy(true) + mirror(false, false)-> Un-mirrored 480x320, USB-C ports on RIGHT
 // (0x68 / 0xA8 single-axis mirror values flip parity against SS=1 and mirror the ST7796 panel.)
-constexpr uint8_t kSt7796MadctlUsbLeft  = 0xE8U;
-constexpr uint8_t kSt7796MadctlUsbRight = 0x28U;
+constexpr uint8_t kSt7796MadctlUsbLeft  = 0xA8U;
+constexpr uint8_t kSt7796MadctlUsbRight = 0x68U;
 
 enum class P4TouchKind : uint8_t {
   NONE = 0,
@@ -55,11 +71,136 @@ bool        s_flip180      = false;
 uint16_t*   s_dmaChunk     = nullptr;
 constexpr size_t kDmaChunkPixels = 480U * 20U; // 19,200 B internal DMA bounce
 
-bool i2cEnsureBus() {
-  if (s_i2cBus != nullptr) return true;
-  if (i2c_master_get_bus_handle(I2C_NUM_0, &s_i2cBus) == ESP_OK && s_i2cBus != nullptr) {
-    return true;
+constexpr size_t  kSdDmaBounceBytes = 4096U;
+uint8_t*          s_sdDmaBuf        = nullptr; // 64-byte-aligned 4 KB internal DMA bounce buffer
+SemaphoreHandle_t s_sdDmaMtx        = nullptr;
+bool              s_shutdownHooked  = false;
+
+void gdHalShutdownHandler() {
+  boardHalAllowSdUnmountForReboot();
+  boardHalUnmountSd();
+}
+
+void ensureSdDmaBounceAllocated() {
+  if (!s_sdDmaMtx) {
+    s_sdDmaMtx = xSemaphoreCreateMutex();
   }
+  if (!s_sdDmaBuf) {
+    s_sdDmaBuf = static_cast<uint8_t*>(
+        heap_caps_aligned_alloc(64U, kSdDmaBounceBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+  }
+}
+
+// Deterministic I2C0 9-clock bus recovery + STOP condition after soft/USB/JTAG resets
+void recoverI2c0BusBeforeMasterInit() {
+  const gpio_num_t sda = static_cast<gpio_num_t>(ws_p4_35::kPinI2cSda);
+  const gpio_num_t scl = static_cast<gpio_num_t>(ws_p4_35::kPinI2cScl);
+
+  gpio_reset_pin(sda);
+  gpio_reset_pin(scl);
+  gpio_set_pull_mode(sda, GPIO_PULLUP_ONLY);
+  gpio_set_pull_mode(scl, GPIO_PULLUP_ONLY);
+  gpio_set_level(sda, 1);
+  gpio_set_level(scl, 1);
+  gpio_set_direction(sda, GPIO_MODE_INPUT_OUTPUT_OD);
+  gpio_set_direction(scl, GPIO_MODE_INPUT_OUTPUT_OD);
+  delayMicroseconds(10);
+
+  for (uint8_t i = 0; i < 12U; ++i) {
+    if (gpio_get_level(sda) != 0) break;
+    gpio_set_level(scl, 0);
+    delayMicroseconds(6);
+    gpio_set_level(scl, 1);
+    delayMicroseconds(6);
+  }
+  // Generate explicit I2C STOP condition (SDA LOW -> SCL HIGH -> SDA HIGH)
+  gpio_set_level(scl, 0);
+  delayMicroseconds(5);
+  gpio_set_level(sda, 0);
+  delayMicroseconds(5);
+  gpio_set_level(scl, 1);
+  delayMicroseconds(6);
+  gpio_set_level(sda, 1);
+  delayMicroseconds(10);
+
+  gpio_reset_pin(sda);
+  gpio_reset_pin(scl);
+}
+
+// Deterministic MicroSD power-gate + LDO_VO4 reset & discharge before SD_MMC.begin on warm/post-flash resets
+void resetSdLdoAndGateBeforeMount() {
+  pinMode(ws_p4_35::kPinSdPwrGate, OUTPUT);
+  digitalWrite(ws_p4_35::kPinSdPwrGate, HIGH); // Turn OFF active-LOW Q1 AO3401 MicroSD VDD gate
+
+  const int sdPins[6] = {
+    ws_p4_35::kPinSdClk, ws_p4_35::kPinSdCmd,
+    ws_p4_35::kPinSdD0,  ws_p4_35::kPinSdD1,
+    ws_p4_35::kPinSdD2,  ws_p4_35::kPinSdD3
+  };
+  for (int p : sdPins) {
+    pinMode(p, OUTPUT);
+    digitalWrite(p, LOW);
+  }
+
+  esp_ldo_channel_handle_t ldoHdl = nullptr;
+  esp_ldo_channel_config_t ldoCfg = {};
+  ldoCfg.chan_id    = ws_p4_35::kSdLdoChannel;
+  ldoCfg.voltage_mv = 3300;
+  if (esp_ldo_acquire_channel(&ldoCfg, &ldoHdl) == ESP_OK && ldoHdl != nullptr) {
+    (void)esp_ldo_release_channel(ldoHdl);
+  }
+
+  delay(45);
+  for (int p : sdPins) {
+    pinMode(p, INPUT_PULLUP);
+  }
+}
+
+SemaphoreHandle_t s_i2cMutex = nullptr;
+portMUX_TYPE      s_i2cInitMux = portMUX_INITIALIZER_UNLOCKED;
+
+struct ExtI2cDevSlot {
+  uint8_t                 addr = 0;
+  i2c_master_dev_handle_t dev  = nullptr;
+};
+ExtI2cDevSlot s_extI2cDevs[4] = {};
+
+SemaphoreHandle_t i2cEnsureMutex() {
+  if (s_i2cMutex != nullptr) return s_i2cMutex;
+  SemaphoreHandle_t created = xSemaphoreCreateRecursiveMutex();
+  taskENTER_CRITICAL(&s_i2cInitMux);
+  if (s_i2cMutex == nullptr) {
+    s_i2cMutex = created;
+    created = nullptr;
+  }
+  taskEXIT_CRITICAL(&s_i2cInitMux);
+  if (created != nullptr) {
+    vSemaphoreDelete(created);
+  }
+  return s_i2cMutex;
+}
+
+struct I2cLockGuard {
+  SemaphoreHandle_t mtx = nullptr;
+  bool              ok  = false;
+  explicit I2cLockGuard(TickType_t waitTicks = pdMS_TO_TICKS(120)) {
+    mtx = i2cEnsureMutex();
+    if (mtx != nullptr) {
+      ok = (xSemaphoreTakeRecursive(mtx, waitTicks) == pdTRUE);
+    }
+  }
+  ~I2cLockGuard() {
+    if (ok && mtx != nullptr) {
+      xSemaphoreGiveRecursive(mtx);
+    }
+  }
+};
+
+bool i2cEnsureBusLocked() {
+  if (s_i2cBus != nullptr) return true;
+  // Create shared I2C0 master bus (SDA=GPIO7, SCL=GPIO8) directly first — NEVER call
+  // i2c_master_get_bus_handle() before i2c_new_master_bus(), which logs
+  // "E (9) i2c.master: this port has not been initialized" on cold boot!
   i2c_master_bus_config_t cfg = {};
   cfg.i2c_port          = I2C_NUM_0;
   cfg.sda_io_num        = static_cast<gpio_num_t>(ws_p4_35::kPinI2cSda);
@@ -67,15 +208,27 @@ bool i2cEnsureBus() {
   cfg.clk_source        = I2C_CLK_SRC_DEFAULT;
   cfg.glitch_ignore_cnt = 7;
   cfg.flags.enable_internal_pullup = true;
-  if (i2c_new_master_bus(&cfg, &s_i2cBus) != ESP_OK) {
-    s_i2cBus = nullptr;
-    return false;
+  const esp_err_t err = i2c_new_master_bus(&cfg, &s_i2cBus);
+  if (err == ESP_OK && s_i2cBus != nullptr) {
+    return true;
   }
-  return true;
+  if (err == ESP_ERR_INVALID_STATE &&
+      i2c_master_get_bus_handle(I2C_NUM_0, &s_i2cBus) == ESP_OK &&
+      s_i2cBus != nullptr) {
+    return true;
+  }
+  s_i2cBus = nullptr;
+  return false;
 }
 
-bool i2cAddDev(uint8_t addr, i2c_master_dev_handle_t& outHdl) {
-  if (!i2cEnsureBus()) return false;
+bool i2cEnsureBus() {
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
+  return i2cEnsureBusLocked();
+}
+
+bool i2cAddDevLocked(uint8_t addr, i2c_master_dev_handle_t& outHdl) {
+  if (!i2cEnsureBusLocked()) return false;
   if (i2c_master_probe(s_i2cBus, addr, kI2cTimeoutMs) != ESP_OK) {
     return false;
   }
@@ -86,25 +239,64 @@ bool i2cAddDev(uint8_t addr, i2c_master_dev_handle_t& outHdl) {
   return (i2c_master_bus_add_device(s_i2cBus, &dcfg, &outHdl) == ESP_OK);
 }
 
+bool i2cAddDev(uint8_t addr, i2c_master_dev_handle_t& outHdl) {
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
+  return i2cAddDevLocked(addr, outHdl);
+}
+
+bool i2cGetOrAddExtDevLocked(uint8_t addr, i2c_master_dev_handle_t& outHdl) {
+  if (addr == kAxp2101Addr && s_axpDev != nullptr)   { outHdl = s_axpDev;   return true; }
+  if (addr == kTca9554Addr && s_tcaDev != nullptr)   { outHdl = s_tcaDev;   return true; }
+  if (addr == s_touchAddr  && s_touchDev != nullptr) { outHdl = s_touchDev; return true; }
+  for (auto& slot : s_extI2cDevs) {
+    if (slot.dev != nullptr && slot.addr == addr) {
+      outHdl = slot.dev;
+      return true;
+    }
+  }
+  i2c_master_dev_handle_t hdl = nullptr;
+  if (!i2cAddDevLocked(addr, hdl) || hdl == nullptr) {
+    return false;
+  }
+  for (auto& slot : s_extI2cDevs) {
+    if (slot.dev == nullptr) {
+      slot.addr = addr;
+      slot.dev  = hdl;
+      break;
+    }
+  }
+  outHdl = hdl;
+  return true;
+}
+
 bool i2cWriteReg8(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val) {
   if (!dev) return false;
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
   const uint8_t buf[2] = { reg, val };
   return (i2c_master_transmit(dev, buf, sizeof(buf), kI2cTimeoutMs) == ESP_OK);
 }
 
 bool i2cReadReg8(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t* dst, size_t len) {
-  if (!dev) return false;
+  if (!dev || !dst || len == 0U) return false;
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
   return (i2c_master_transmit_receive(dev, &reg, 1, dst, len, kI2cTimeoutMs) == ESP_OK);
 }
 
 bool i2cWriteReg16(i2c_master_dev_handle_t dev, uint16_t reg, uint8_t val) {
   if (!dev) return false;
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
   const uint8_t buf[3] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF), val };
   return (i2c_master_transmit(dev, buf, sizeof(buf), kI2cTimeoutMs) == ESP_OK);
 }
 
 bool i2cReadReg16(i2c_master_dev_handle_t dev, uint16_t reg, uint8_t* dst, size_t len) {
-  if (!dev) return false;
+  if (!dev || !dst || len == 0U) return false;
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
   const uint8_t addr[2] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF) };
   return (i2c_master_transmit_receive(dev, addr, sizeof(addr), dst, len, kI2cTimeoutMs) == ESP_OK);
 }
@@ -170,18 +362,23 @@ bool initAxp2101BatterylessUsb() {
 }
 
 // -----------------------------------------------------------------------------
-// TCA9554 IO Expander (0x20)
+// TCA9554 IO Expander (0x20) — 3x retry for post-esptool / USB / JTAG recovery
 // -----------------------------------------------------------------------------
 void initTca9554IfPresent() {
-  if (!i2cAddDev(kTca9554Addr, s_tcaDev)) {
-    s_tcaOk = false;
-    return;
+  s_tcaOk = false;
+  for (uint8_t attempt = 0U; attempt < 3U; ++attempt) {
+    if (s_tcaDev != nullptr || i2cAddDev(kTca9554Addr, s_tcaDev)) {
+      s_tcaOk        = true;
+      s_tcaOutShadow = 0xFFU;
+      if (i2cWriteReg8(s_tcaDev, 0x02, 0x00) &&
+          i2cWriteReg8(s_tcaDev, 0x01, s_tcaOutShadow) &&
+          i2cWriteReg8(s_tcaDev, 0x03, 0x00)) {
+        return;
+      }
+      s_tcaOk = false;
+    }
+    if (attempt < 2U) delay(15);
   }
-  s_tcaOk = true;
-  (void)i2cWriteReg8(s_tcaDev, 0x02, 0x00);
-  s_tcaOutShadow = 0xFFU;
-  (void)i2cWriteReg8(s_tcaDev, 0x01, s_tcaOutShadow);
-  (void)i2cWriteReg8(s_tcaDev, 0x03, 0x00);
 }
 
 void tcaPulseLcdReset() {
@@ -351,18 +548,27 @@ bool probeTouchAddresses() {
   return false;
 }
 
-bool initP4Touch() {
+bool initP4Touch(bool forceHwReset) {
+  pinMode(ws_p4_35::kPinTouchInt, INPUT_PULLUP);
+  if (forceHwReset) {
+    pinMode(ws_p4_35::kPinTouchRst, OUTPUT);
+    digitalWrite(ws_p4_35::kPinTouchRst, LOW);
+    delay(15);
+    digitalWrite(ws_p4_35::kPinTouchRst, HIGH);
+    delay(80);
+  }
   if (probeTouchAddresses()) {
     return true;
   }
-  pinMode(ws_p4_35::kPinTouchInt, INPUT_PULLUP);
-  pinMode(ws_p4_35::kPinTouchRst, OUTPUT);
-  digitalWrite(ws_p4_35::kPinTouchRst, LOW);
-  delay(15);
-  digitalWrite(ws_p4_35::kPinTouchRst, HIGH);
-  delay(80);
-  if (probeTouchAddresses()) {
-    return true;
+  if (!forceHwReset) {
+    pinMode(ws_p4_35::kPinTouchRst, OUTPUT);
+    digitalWrite(ws_p4_35::kPinTouchRst, LOW);
+    delay(15);
+    digitalWrite(ws_p4_35::kPinTouchRst, HIGH);
+    delay(80);
+    if (probeTouchAddresses()) {
+      return true;
+    }
   }
   s_touchKind = P4TouchKind::NONE;
   return false;
@@ -391,7 +597,64 @@ bool boardHalInit() {
   if (s_halInited) return s_halLcdOk;
   s_halInited = true;
 
+  const esp_reset_reason_t rstReason = esp_reset_reason();
+  const bool isColdPowerOn = (rstReason == ESP_RST_POWERON);
+
+  // Pre-allocate reusable 64-byte-aligned 4 KB internal DMA bounce buffer early in boot
+  // while internal DMA heap is completely unfragmented (prevents sdmmc_cmd 0x101 errors).
+  ensureSdDmaBounceAllocated();
+  if (!s_shutdownHooked) {
+    if (esp_register_shutdown_handler(&gdHalShutdownHandler) == ESP_OK) {
+      s_shutdownHooked = true;
+    }
+  }
+
+  // 1. VERY FIRST HARDWARE STEP: Hold onboard SDIO C6 in reset (GPIO54 LOW), mute PA (GPIO53 LOW),
+  //    keep LCD backlight dark at 0, and create the shared I2C0 master bus (SDA=GPIO7, SCL=GPIO8) ONCE
+  //    before any driver touches I2C0!
   gpio_hold_dis(static_cast<gpio_num_t>(ws_p4_35::kPinLcdBl));
+
+  gpio_reset_pin(static_cast<gpio_num_t>(ws_p4_35::kPinC6Reset));
+  gpio_set_direction(static_cast<gpio_num_t>(ws_p4_35::kPinC6Reset), GPIO_MODE_OUTPUT);
+  gpio_set_level(static_cast<gpio_num_t>(ws_p4_35::kPinC6Reset), 0);
+
+  gpio_reset_pin(static_cast<gpio_num_t>(ws_p4_35::kPinPaCtrl));
+  gpio_set_direction(static_cast<gpio_num_t>(ws_p4_35::kPinPaCtrl), GPIO_MODE_OUTPUT);
+  gpio_set_level(static_cast<gpio_num_t>(ws_p4_35::kPinPaCtrl), 0);
+
+  boardHalSetBacklight255(0);
+
+  if (isColdPowerOn) {
+    // Give batteryless 5V VBUS & AXP2101 internal I2C state machine 20 ms settle on cold plug-in
+    delay(20);
+  }
+  // Always run deterministic 9-clock I2C0 recovery + STOP before creating I2C0 master bus so
+  // ESP_RST_USB / ESP_RST_JTAG / ESP_RST_SW / esptool RTS-reset never leaves an I2C slave mid-byte.
+  recoverI2c0BusBeforeMasterInit();
+  if (!isColdPowerOn) {
+    resetSdLdoAndGateBeforeMount();
+  }
+  (void)i2cEnsureMutex();
+  (void)i2cEnsureBus();
+
+  // 2. Configure AXP2101 batteryless 5V USB + 3.3V LCD/touch/audio/SD rails + OTG VBUS,
+  //    with 3x retry + rail stabilization before LCD/Touch hardware resets!
+  s_pmicOk = false;
+  for (uint8_t attempt = 0U; attempt < 3U && !s_pmicOk; ++attempt) {
+    if (attempt > 0U) {
+      if (s_i2cBus != nullptr) {
+        (void)i2c_master_bus_reset(s_i2cBus);
+      }
+      delay(25);
+    }
+    s_pmicOk = initAxp2101BatterylessUsb();
+  }
+  if (isColdPowerOn) {
+    delay(35);
+  } else {
+    delay(20);
+  }
+  initTca9554IfPresent();
 
   // Load persisted 180-deg landscape flip preference if set
   {
@@ -402,43 +665,219 @@ bool boardHalInit() {
     }
   }
 
-  // 1. Hold onboard SDIO ESP32-C6 wireless chip in reset (GPIO54 LOW) & mute PA (GPIO53 LOW)
-  gpio_reset_pin(static_cast<gpio_num_t>(ws_p4_35::kPinC6Reset));
-  gpio_set_direction(static_cast<gpio_num_t>(ws_p4_35::kPinC6Reset), GPIO_MODE_OUTPUT);
-  gpio_set_level(static_cast<gpio_num_t>(ws_p4_35::kPinC6Reset), 0);
-
-  gpio_reset_pin(static_cast<gpio_num_t>(ws_p4_35::kPinPaCtrl));
-  gpio_set_direction(static_cast<gpio_num_t>(ws_p4_35::kPinPaCtrl), GPIO_MODE_OUTPUT);
-  gpio_set_level(static_cast<gpio_num_t>(ws_p4_35::kPinPaCtrl), 0);
-
-  // 2. Keep backlight dark until first frame is pushed
-  boardHalSetBacklight255(0);
-
-  // 3. Bring up I2C0 (SDA=GPIO7, SCL=GPIO8) -> AXP2101 batteryless 5V USB + TCA9554
-  i2cEnsureBus();
-  s_pmicOk = initAxp2101BatterylessUsb();
-  initTca9554IfPresent();
-
-  // 4. Initialize ST7796 80 MHz SPI2 DMA in un-mirrored 480x320 landscape
+  // 3. Initialize ST7796 80 MHz SPI2 DMA in un-mirrored 480x320 landscape (includes clean LCD RST pulse)
   const bool lcdOk = initSt7796Spi80Mhz();
   boardHalFillRect565(0, 0, GD_LCD_W, GD_LCD_H, 0x0000U);
 
-  // 5. Initialize FT6336 (or GT911) touch
-  (void)initP4Touch();
+  // 4. Initialize FT6336 (or GT911) touch (deterministic hardware reset on warm/USB/JTAG reset)
+  (void)initP4Touch(!isColdPowerOn);
 
-  // 6. Mount 4-bit SDIO 3.0 MicroSD if inserted
-  (void)boardHalEnsureSd();
+  // 5. Mount 4-bit SDIO 3.0 MicroSD once at boot if inserted
+  (void)boardHalReprobeSdNow();
 
   s_halLcdOk = lcdOk;
   return lcdOk;
 }
 
-bool boardHalEnsureSd() {
-  if (s_sdMounted) return true;
-  // Enable Q1 AO3401 MicroSD VDD switch (active LOW on GPIO45) + internal LDO_VO4 (ch 4)
+SET_LOOP_TASK_STACK_SIZE(12288);
+
+static bool boardHalEnsureSdRawHw();
+
+namespace {
+SemaphoreHandle_t s_gdSdProbeMtx          = nullptr;
+volatile uint32_t s_gdLastSdFailMs        = 0U;
+volatile bool     s_gdFirstProbeLogged    = false;
+volatile bool     s_gdInitialProbeKnown   = false;
+volatile bool     s_gdUnmountForRebootOk  = false;
+static constexpr uint32_t kGdSdRetryIntervalMs = 10000UL; // 10 s empty-slot backoff
+
+// Repairs arduino-esp32 3.3.12 SD_MMC.cpp bug where `host.flags = SDMMC_HOST_FLAG_4BIT` strips
+// SDMMC_HOST_FLAG_DEINIT_ARG, causing unmount to call `deinit_p` via 0-arg `deinit()` union.
+struct GdSdmmcCardFix : public fs::SDMMCFS {
+  static void ensureSlotSafeDeinitFlag(fs::SDMMCFS& inst) {
+    sdmmc_card_t* fs::SDMMCFS::* pm = &GdSdmmcCardFix::_card;
+    sdmmc_card_t* c = inst.*pm;
+    if (c != nullptr) {
+      c->host.flags |= SDMMC_HOST_FLAG_DEINIT_ARG;
+    }
+  }
+};
+
+bool isP4HostedSdioActive() {
+  if (gunkdongBleClientWasStartedThisBoot()) return true;
+#if defined(CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE) || defined(CONFIG_ESP_HOSTED_ENABLED)
+  if (hostedIsInitialized()) return true;
+#endif
+  sdmmc_host_state_t hst{};
+  if (sdmmc_host_get_state(&hst) == ESP_OK && hst.host_initialized && hst.num_of_init_slots > 0) {
+    return !s_sdMounted || (hst.num_of_init_slots > 1);
+  }
+  return false;
+}
+
+// Non-destructive Slot 0 card check when esp_hosted owns SDMMC Slot 1:
+// Uses sdmmc_host_init_slot(0) + sdmmc_host_deinit_slot(0) ONLY so an empty MicroSD slot (0x107)
+// NEVER calls SD_MMC.begin()'s broken cleanup or sdmmc_host_deinit()!
+bool probeSlot0CardNonDestructive() {
   pinMode(ws_p4_35::kPinSdPwrGate, OUTPUT);
   digitalWrite(ws_p4_35::kPinSdPwrGate, LOW);
   delay(25);
+
+  esp_ldo_channel_handle_t ldoHdl = nullptr;
+  esp_ldo_channel_config_t ldoCfg = {};
+  ldoCfg.chan_id    = ws_p4_35::kSdLdoChannel;
+  ldoCfg.voltage_mv = 3300;
+  (void)esp_ldo_acquire_channel(&ldoCfg, &ldoHdl);
+
+  sdmmc_host_state_t hst{};
+  const bool hadHost = (sdmmc_host_get_state(&hst) == ESP_OK && hst.host_initialized);
+  if (!hadHost) {
+    if (sdmmc_host_init() != ESP_OK) {
+      if (ldoHdl) (void)esp_ldo_release_channel(ldoHdl);
+      return false;
+    }
+  }
+
+  sdmmc_slot_config_t slot0 = {};
+  slot0.clk   = GPIO_NUM_0;
+  slot0.cmd   = GPIO_NUM_0;
+  slot0.d0    = GPIO_NUM_0;
+  slot0.d1    = GPIO_NUM_0;
+  slot0.d2    = GPIO_NUM_0;
+  slot0.d3    = GPIO_NUM_0;
+  slot0.d4    = GPIO_NUM_0;
+  slot0.d5    = GPIO_NUM_0;
+  slot0.d6    = GPIO_NUM_0;
+  slot0.d7    = GPIO_NUM_0;
+  slot0.cd    = SDMMC_SLOT_NO_CD;
+  slot0.wp    = SDMMC_SLOT_NO_WP;
+  slot0.width = 4;
+  slot0.flags = 0;
+
+  esp_log_level_set("sdmmc_common", ESP_LOG_NONE);
+  esp_log_level_set("sdmmc_req", ESP_LOG_NONE);
+  esp_log_level_set("sdmmc_cmd", ESP_LOG_NONE);
+
+  bool cardPresent = false;
+  if (sdmmc_host_init_slot(SDMMC_HOST_SLOT_0, &slot0) == ESP_OK) {
+    sdmmc_host_t host0       = SDMMC_HOST_DEFAULT();
+    host0.slot               = SDMMC_HOST_SLOT_0;
+    host0.flags              = SDMMC_HOST_FLAG_4BIT | SDMMC_HOST_FLAG_DEINIT_ARG;
+    host0.max_freq_khz       = SDMMC_FREQ_DEFAULT;
+    host0.command_timeout_ms = 80;
+
+    sdmmc_card_t* tmpCard = static_cast<sdmmc_card_t*>(
+        heap_caps_calloc(1, sizeof(sdmmc_card_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (tmpCard != nullptr) {
+      cardPresent = (sdmmc_card_init(&host0, tmpCard) == ESP_OK);
+      heap_caps_free(tmpCard);
+    }
+    // Decrements Slot 0 refcount ONLY; leaves SDMMC host & esp_hosted Slot 1 completely alive!
+    (void)sdmmc_host_deinit_slot(SDMMC_HOST_SLOT_0);
+  } else if (!hadHost) {
+    (void)sdmmc_host_deinit();
+  }
+
+  if (ldoHdl != nullptr) {
+    (void)esp_ldo_release_channel(ldoHdl);
+  }
+  return cardPresent;
+}
+
+bool gdRunSdHardwareProbeLocked(bool explicitManualRetry) {
+  if (boardHalSdMounted()) return true;
+  const uint32_t now = millis();
+  const bool hostedActive = isP4HostedSdioActive();
+
+  // After initial boot probe, block all automatic background/UI empty-slot probes when hosted is active,
+  // and enforce a 10 s backoff otherwise unless the user explicitly tapped "Mount / Retry MicroSD".
+  if (s_gdInitialProbeKnown && !explicitManualRetry) {
+    if (hostedActive) {
+      return false;
+    }
+    if (s_gdLastSdFailMs != 0U && (uint32_t)(now - s_gdLastSdFailMs) < kGdSdRetryIntervalMs) {
+      return false;
+    }
+  }
+
+  if (s_gdFirstProbeLogged || hostedActive) {
+    esp_log_level_set("sdmmc_common", ESP_LOG_NONE);
+    esp_log_level_set("vfs_fat_sdmmc", ESP_LOG_NONE);
+  }
+
+  // CRITICAL: When esp_hosted / onboard C6 BLE owns SDMMC Slot 1, verify a card responds on Slot 0
+  // via slot-safe deinit_slot(0) BEFORE ever calling SD_MMC.begin()!
+  if (hostedActive && !probeSlot0CardNonDestructive()) {
+    s_gdFirstProbeLogged  = true;
+    s_gdInitialProbeKnown = true;
+    const uint32_t t      = millis();
+    s_gdLastSdFailMs      = (t == 0U) ? 1U : t;
+    return false;
+  }
+
+  const bool ok         = boardHalEnsureSdRawHw();
+  s_gdFirstProbeLogged  = true;
+  s_gdInitialProbeKnown = true;
+  if (!ok) {
+    const uint32_t t = millis();
+    s_gdLastSdFailMs = (t == 0U) ? 1U : t;
+  } else {
+    s_gdLastSdFailMs = 0U;
+    esp_log_level_set("sdmmc_common", ESP_LOG_ERROR);
+    esp_log_level_set("vfs_fat_sdmmc", ESP_LOG_ERROR);
+  }
+  return ok;
+}
+} // namespace
+
+bool boardHalManualRetrySd() {
+  if (boardHalSdMounted()) return true;
+  if (!s_gdSdProbeMtx) {
+    s_gdSdProbeMtx = xSemaphoreCreateMutex();
+  }
+  if (s_gdSdProbeMtx && xSemaphoreTake(s_gdSdProbeMtx, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    const bool ok = gdRunSdHardwareProbeLocked(true);
+    xSemaphoreGive(s_gdSdProbeMtx);
+    return ok;
+  }
+  return boardHalSdMounted();
+}
+
+bool boardHalReprobeSdNow() {
+  if (boardHalSdMounted()) return true;
+  // Once boot mount status is known and esp_hosted BLE is active, automatic internal callers
+  // (Security Access, backup_store, etc.) must NEVER trigger empty-slot SD_MMC probing!
+  if (s_gdInitialProbeKnown && isP4HostedSdioActive()) {
+    return false;
+  }
+  if (!s_gdSdProbeMtx) {
+    s_gdSdProbeMtx = xSemaphoreCreateMutex();
+  }
+  if (s_gdSdProbeMtx && xSemaphoreTake(s_gdSdProbeMtx, pdMS_TO_TICKS(800)) == pdTRUE) {
+    const bool ok = gdRunSdHardwareProbeLocked(!s_gdInitialProbeKnown);
+    xSemaphoreGive(s_gdSdProbeMtx);
+    return ok;
+  }
+  return boardHalSdMounted();
+}
+
+bool boardHalEnsureSd() {
+  if (boardHalSdMounted()) return true;
+  // Latch boot mount result: zero background SD_MMC polling once initial boot probe has completed.
+  // Explicit user "Mount / Retry MicroSD" actions call boardHalManualRetrySd().
+  if (s_gdInitialProbeKnown) {
+    return false;
+  }
+  return boardHalReprobeSdNow();
+}
+
+static bool boardHalEnsureSdRawHw() {
+  if (s_sdMounted) return true;
+  ensureSdDmaBounceAllocated();
+  // Enable Q1 AO3401 MicroSD VDD switch (active LOW on GPIO45) + internal LDO_VO4 (ch 4)
+  pinMode(ws_p4_35::kPinSdPwrGate, OUTPUT);
+  digitalWrite(ws_p4_35::kPinSdPwrGate, LOW);
+  delay(30);
 
   SD_MMC.setPowerChannel(ws_p4_35::kSdLdoChannel);
   if (!SD_MMC.setPins(ws_p4_35::kPinSdClk, ws_p4_35::kPinSdCmd,
@@ -446,18 +885,73 @@ bool boardHalEnsureSd() {
                       ws_p4_35::kPinSdD2, ws_p4_35::kPinSdD3)) {
     return false;
   }
-  if (!SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_HIGHSPEED, 12)) {
+  if (!SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_HIGHSPEED, 16)) {
     return false;
   }
+  GdSdmmcCardFix::ensureSlotSafeDeinitFlag(SD_MMC);
   s_sdMounted = (SD_MMC.cardType() != CARD_NONE);
   return s_sdMounted;
 }
 
+void boardHalAllowSdUnmountForReboot() {
+  s_gdUnmountForRebootOk = true;
+}
+
 void boardHalUnmountSd() {
   if (s_sdMounted) {
+    // Protect active esp_hosted SDIO Slot 1 during normal runtime; only unmount when rebooting
+    // or when esp_hosted is inactive.
+    if (isP4HostedSdioActive() && !s_gdUnmountForRebootOk) {
+      return;
+    }
+    GdSdmmcCardFix::ensureSlotSafeDeinitFlag(SD_MMC);
     SD_MMC.end();
     s_sdMounted = false;
   }
+}
+
+size_t boardHalSdReadChunked(fs::File& f, uint8_t* dst, size_t len) {
+  if (!f || !dst || len == 0U) return 0U;
+  ensureSdDmaBounceAllocated();
+  if (esp_ptr_internal(dst) && esp_ptr_dma_capable(dst) && (reinterpret_cast<uintptr_t>(dst) & 63U) == 0U) {
+    return f.read(dst, len);
+  }
+  if (!s_sdDmaBuf || !s_sdDmaMtx || xSemaphoreTake(s_sdDmaMtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+    return f.read(dst, len);
+  }
+  size_t total = 0U;
+  while (total < len) {
+    const size_t take = ((len - total) > kSdDmaBounceBytes) ? kSdDmaBounceBytes : (len - total);
+    const size_t got  = f.read(s_sdDmaBuf, take);
+    if (got > 0U) {
+      memcpy(dst + total, s_sdDmaBuf, got);
+      total += got;
+    }
+    if (got < take) break;
+  }
+  xSemaphoreGive(s_sdDmaMtx);
+  return total;
+}
+
+size_t boardHalSdWriteChunked(fs::File& f, const uint8_t* src, size_t len) {
+  if (!f || !src || len == 0U) return 0U;
+  ensureSdDmaBounceAllocated();
+  if (esp_ptr_internal(src) && esp_ptr_dma_capable(src) && (reinterpret_cast<uintptr_t>(src) & 63U) == 0U) {
+    return f.write(src, len);
+  }
+  if (!s_sdDmaBuf || !s_sdDmaMtx || xSemaphoreTake(s_sdDmaMtx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+    return f.write(src, len);
+  }
+  size_t total = 0U;
+  while (total < len) {
+    const size_t take = ((len - total) > kSdDmaBounceBytes) ? kSdDmaBounceBytes : (len - total);
+    memcpy(s_sdDmaBuf, src + total, take);
+    const size_t put = f.write(s_sdDmaBuf, take);
+    total += put;
+    if (put < take) break;
+  }
+  xSemaphoreGive(s_sdDmaMtx);
+  return total;
 }
 
 bool boardHalSdMounted() {
@@ -610,14 +1104,22 @@ uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
   if (maxPts > 5U) maxPts = 5U;
 
   if (s_touchKind == P4TouchKind::FT6336) {
-    uint8_t raw[1 + 5 * 6] = {};
-    if (!i2cReadReg8(s_touchDev, 0x02, raw, 1U + maxPts * 6U)) return 0U;
-    const uint8_t reported = raw[0] & 0x0FU;
-    if (reported == 0U || reported > 5U) return 0U;
-    const uint8_t lim = (reported < maxPts) ? reported : maxPts;
+    // FT6336 (0x38) 2-point capacitive controller: read exact 11 B (Regs 0x02..0x0C) in ONE I2C transaction:
+    //   raw[0]     = Reg 0x02 TD_STATUS (low nibble = 0..2 active touches)
+    //   raw[1..4]  = Regs 0x03..0x06 Point 0 (P1_XH, P1_XL, P1_YH, P1_YL)
+    //   raw[5..6]  = Regs 0x07..0x08 Point 0 weight/misc
+    //   raw[7..10] = Regs 0x09..0x0C Point 1 (P2_XH, P2_XL, P2_YH, P2_YL)
+    uint8_t raw[11] = {};
+    if (!i2cReadReg8(s_touchDev, 0x02, raw, 11U)) return 0U;
+    uint8_t reported = raw[0] & 0x0FU;
+    if (reported == 0U || reported > 2U) {
+      if (reported == 0U || reported == 0x0FU) return 0U;
+      reported = 2U;
+    }
+    const uint8_t lim = (reported < maxPts) ? reported : ((maxPts > 2U) ? 2U : maxPts);
     uint8_t validCnt = 0U;
     for (uint8_t i = 0; i < lim; ++i) {
-      const uint8_t* p = raw + 1U + i * 6U;
+      const uint8_t* p = raw + 1U + i * 6U; // i=0 -> Reg 0x03, i=1 -> Reg 0x09
       const uint8_t evFlag = (p[0] >> 6) & 0x03U;
       if (evFlag == 0x01U) continue; // lift-up event
       const uint16_t rx = static_cast<uint16_t>(((p[0] & 0x0FU) << 8) | p[1]);
@@ -678,6 +1180,30 @@ void boardHalLatchBacklightLowForReboot() {
   pinMode(ws_p4_35::kPinLcdBl, OUTPUT);
   digitalWrite(ws_p4_35::kPinLcdBl, LOW);
   gpio_hold_en(static_cast<gpio_num_t>(ws_p4_35::kPinLcdBl));
+}
+
+bool boardHalI2cProbe7(uint8_t addr7) {
+  I2cLockGuard lock;
+  if (!lock.ok || !i2cEnsureBusLocked()) return false;
+  return (i2c_master_probe(s_i2cBus, addr7, kI2cTimeoutMs) == ESP_OK);
+}
+
+bool boardHalI2cWriteReg8(uint8_t addr7, uint8_t reg, uint8_t val) {
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
+  i2c_master_dev_handle_t dev = nullptr;
+  if (!i2cGetOrAddExtDevLocked(addr7, dev) || dev == nullptr) return false;
+  const uint8_t buf[2] = { reg, val };
+  return (i2c_master_transmit(dev, buf, sizeof(buf), kI2cTimeoutMs) == ESP_OK);
+}
+
+bool boardHalI2cReadReg8(uint8_t addr7, uint8_t reg, uint8_t* dst, size_t len) {
+  if (!dst || len == 0U) return false;
+  I2cLockGuard lock;
+  if (!lock.ok) return false;
+  i2c_master_dev_handle_t dev = nullptr;
+  if (!i2cGetOrAddExtDevLocked(addr7, dev) || dev == nullptr) return false;
+  return (i2c_master_transmit_receive(dev, &reg, 1, dst, len, kI2cTimeoutMs) == ESP_OK);
 }
 
 #endif // CONFIG_IDF_TARGET_ESP32P4

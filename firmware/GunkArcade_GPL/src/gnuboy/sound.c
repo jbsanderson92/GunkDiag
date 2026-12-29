@@ -217,11 +217,13 @@ void gb_sound_emulate(void)
 			if (R_NR51 & 128) l += s;
 		}
 
-		l *= (R_NR50 & 0x07);
-		r *= ((R_NR50 & 0x70)>>4);
+		l *= ((R_NR50 & 0x07) + 1);
+		r *= (((R_NR50 & 0x70) >> 4) + 1);
 
-		l <<= 4;
-		r <<= 4;
+		l <<= 5;
+		r <<= 5;
+		if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+		if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
 
 		if (!output_buf)
 			continue;

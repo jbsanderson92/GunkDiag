@@ -54,11 +54,11 @@ inline bool icm2CheckTech2LaunchAllowed(const VehicleStateSnapshot& st, uint32_t
         return true;
     }
     if (st.speedKph10 > 0U) {
-        reasonOut = "TECH 2 BLOCKED: PARK VEHICLE";
+        reasonOut = "GUNK68K BLOCKED: PARK VEHICLE";
         return false;
     }
     if (st.zeroSpeedSinceMs == 0U || (nowMs - st.zeroSpeedSinceMs) < 1000UL) {
-        reasonOut = "TECH 2 BLOCKED: HOLD STOP 1S";
+        reasonOut = "GUNK68K BLOCKED: HOLD STOP 1S";
         return false;
     }
     reasonOut = nullptr;

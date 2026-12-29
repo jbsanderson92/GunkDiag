@@ -39,7 +39,7 @@ constexpr int      kMaxRoms   = 160;
 constexpr uint32_t kFrameUs   = 16743;                 // 59.73 Hz
 constexpr uint32_t kSaveDebounceMs    = 2000;
 constexpr uint32_t kSaveMinIntervalMs = 30000;
-constexpr uint32_t kAudioRate = 22050;
+constexpr uint32_t kAudioRate = 24000; // Exact 24 kHz = 6.144 MHz / 256 ES8311 MCLK lock
 constexpr uint32_t kRtcMagic  = 0x31524247UL;          // 'GBR1'
 constexpr int64_t  kMinEpoch  = 1704067200LL;          // 2024-01-01
 
@@ -50,7 +50,9 @@ struct RtcFile {
 };
 
 char*     s_roms[kMaxRoms];
+char*     s_romDirs[kMaxRoms];
 int       s_nRoms       = 0;
+uint8_t   s_gbUiCheatMask = 0x05U; // bit0=.CHT active, bit1=Turbo 1.5x, bit2=Auto-RTC, bit3=Auto-Backup
 int16_t*  s_snd         = nullptr;
 char      s_base[128]   = "";
 char      s_savePath[160];
@@ -166,33 +168,54 @@ bool endsWithCi(const char* s, const char* suf) {
 }
 
 void scanRoms() {
-    for (int i = 0; i < s_nRoms; i++) free(s_roms[i]);
+    for (int i = 0; i < s_nRoms; i++) {
+        free(s_roms[i]);
+        free(s_romDirs[i]);
+    }
     s_nRoms = 0;
     icm_game_io_lock();
-    File dir = SD.open("/roms");
-    if (dir && dir.isDirectory()) {
-        File f = dir.openNextFile();
-        while (f && s_nRoms < kMaxRoms) {
-            if (!f.isDirectory()) {
-                const char* nm = f.name();
-                const char* base = strrchr(nm, '/');
-                base = base ? base + 1 : nm;
-                if (strncmp(base, "._", 2) != 0 && (endsWithCi(base, ".gb") || endsWithCi(base, ".gbc"))) {
-                    s_roms[s_nRoms++] = strdup(base);
+    static const char* const kRomDirs[] = { "/GUNKYstuff/ROMS", "/roms" };
+    for (size_t d = 0U; d < 2U; ++d) {
+        if (!SD.exists(kRomDirs[d])) continue;
+        File dir = SD.open(kRomDirs[d]);
+        if (dir && dir.isDirectory()) {
+            File f = dir.openNextFile();
+            while (f && s_nRoms < kMaxRoms) {
+                if (!f.isDirectory()) {
+                    const char* nm = f.name();
+                    const char* base = strrchr(nm, '/');
+                    base = base ? base + 1 : nm;
+                    if (strncmp(base, "._", 2) != 0 && (endsWithCi(base, ".gb") || endsWithCi(base, ".gbc"))) {
+                        bool dup = false;
+                        for (int k = 0; k < s_nRoms; ++k) {
+                            if (strcasecmp(s_roms[k], base) == 0) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            s_roms[s_nRoms]    = strdup(base);
+                            s_romDirs[s_nRoms] = strdup(kRomDirs[d]);
+                            s_nRoms++;
+                        }
+                    }
                 }
+                f.close();
+                f = dir.openNextFile();
             }
-            f.close();
-            f = dir.openNextFile();
+            if (f) f.close();
         }
-        if (f) f.close();
+        if (dir) dir.close();
     }
-    if (dir) dir.close();
     icm_game_io_unlock();
     for (int i = 1; i < s_nRoms; i++) {   // insertion sort, case-insensitive
-        char* k = s_roms[i];
+        char* k  = s_roms[i];
+        char* kd = s_romDirs[i];
         int j = i - 1;
-        while (j >= 0 && strcasecmp(s_roms[j], k) > 0) { s_roms[j + 1] = s_roms[j]; j--; }
-        s_roms[j + 1] = k;
+        while (j >= 0 && strcasecmp(s_roms[j], k) > 0) {
+            s_roms[j + 1]    = s_roms[j];
+            s_romDirs[j + 1] = s_romDirs[j];
+            j--;
+        }
+        s_roms[j + 1]    = k;
+        s_romDirs[j + 1] = kd;
     }
 }
 
@@ -279,10 +302,11 @@ void saveRomCheatsBoth() {
         p.end();
     }
     icm_game_io_lock();
-    if (!SD.exists("/GAMES")) SD.mkdir("/GAMES");
-    if (!SD.exists("/GAMES/CHEATS")) SD.mkdir("/GAMES/CHEATS");
+    if (!SD.exists("/GUNKYstuff")) SD.mkdir("/GUNKYstuff");
+    if (!SD.exists("/GUNKYstuff/SAVES")) SD.mkdir("/GUNKYstuff/SAVES");
+    if (!SD.exists("/GUNKYstuff/SAVES/CHEATS")) SD.mkdir("/GUNKYstuff/SAVES/CHEATS");
     char chtPath[192];
-    snprintf(chtPath, sizeof(chtPath), "/sdcard/GAMES/CHEATS/%s.cht", s_base);
+    snprintf(chtPath, sizeof(chtPath), "/sdcard/GUNKYstuff/SAVES/CHEATS/%s.cht", s_base);
     FILE* f = fopen(chtPath, "wb");
     if (f) {
         for (int i = 0; i < GNUBOY_MAX_CHEATS; ++i) {
@@ -301,9 +325,13 @@ void loadRomCheats() {
     if (!s_base[0]) return;
     bool loadedSd = false;
     char chtPath[192];
-    snprintf(chtPath, sizeof(chtPath), "/sdcard/GAMES/CHEATS/%s.cht", s_base);
+    snprintf(chtPath, sizeof(chtPath), "/sdcard/GUNKYstuff/SAVES/CHEATS/%s.cht", s_base);
     icm_game_io_lock();
     FILE* f = fopen(chtPath, "rb");
+    if (!f) {
+        snprintf(chtPath, sizeof(chtPath), "/sdcard/GAMES/CHEATS/%s.cht", s_base);
+        f = fopen(chtPath, "rb");
+    }
     if (f) {
         char line[64];
         int slot = 0;
@@ -387,13 +415,14 @@ bool backupSaveOneTap() {
         snprintf(stamp, sizeof(stamp), "up%lu", static_cast<unsigned long>(millis() / 1000UL));
     }
     char dstSav[192], dstRtc[192];
-    snprintf(dstSav, sizeof(dstSav), "/sdcard/GAMES/BACKUPS/gbc_%s_%s.sav", clean, stamp);
-    snprintf(dstRtc, sizeof(dstRtc), "/sdcard/GAMES/BACKUPS/gbc_%s_%s.rtc", clean, stamp);
+    snprintf(dstSav, sizeof(dstSav), "/sdcard/GUNKYstuff/SAVES/BACKUPS/gbc_%s_%s.sav", clean, stamp);
+    snprintf(dstRtc, sizeof(dstRtc), "/sdcard/GUNKYstuff/SAVES/BACKUPS/gbc_%s_%s.rtc", clean, stamp);
 
     bool ok = false;
     icm_game_io_lock();
-    if (!SD.exists("/GAMES")) SD.mkdir("/GAMES");
-    if (!SD.exists("/GAMES/BACKUPS")) SD.mkdir("/GAMES/BACKUPS");
+    if (!SD.exists("/GUNKYstuff")) SD.mkdir("/GUNKYstuff");
+    if (!SD.exists("/GUNKYstuff/SAVES")) SD.mkdir("/GUNKYstuff/SAVES");
+    if (!SD.exists("/GUNKYstuff/SAVES/BACKUPS")) SD.mkdir("/GUNKYstuff/SAVES/BACKUPS");
     FILE* fs = fopen(s_savePath, "rb");
     if (fs) {
         FILE* fd = fopen(dstSav, "wb");
@@ -450,13 +479,14 @@ void runCheatsMenu() {
 
 bool startRom(int idx) {
     char romPath[192];
-    snprintf(romPath, sizeof(romPath), "/sdcard/roms/%s", s_roms[idx]);
+    const char* rdir = (idx >= 0 && idx < s_nRoms && s_romDirs[idx]) ? s_romDirs[idx] : "/GUNKYstuff/ROMS";
+    snprintf(romPath, sizeof(romPath), "/sdcard%s/%s", rdir, s_roms[idx]);
     strncpy(s_base, s_roms[idx], sizeof(s_base) - 1);
     s_base[sizeof(s_base) - 1] = '\0';
     char* dot = strrchr(s_base, '.');
     if (dot) *dot = '\0';
-    snprintf(s_savePath, sizeof(s_savePath), "/sdcard/saves/%s.sav", s_base);
-    snprintf(s_rtcPath, sizeof(s_rtcPath), "/sdcard/saves/%s.rtc", s_base);
+    snprintf(s_savePath, sizeof(s_savePath), "/sdcard/GUNKYstuff/SAVES/%s.sav", s_base);
+    snprintf(s_rtcPath, sizeof(s_rtcPath), "/sdcard/GUNKYstuff/SAVES/%s.rtc", s_base);
     message("LOADING ROM...", TFT_WHITE);
     gnuboy_clear_cheats();
     icm_game_io_lock();
@@ -483,36 +513,50 @@ void stopRom() {
     s_savePath[0] = s_rtcPath[0] = '\0';
 }
 
+bool cubeBoyOnSaveCb(char* msgOut, size_t msgCap) {
+    saveSram(true);
+    if ((s_gbUiCheatMask & 0x08U) != 0U) {
+        (void)backupSaveOneTap();
+    }
+    if (msgOut && msgCap > 0U) {
+        snprintf(msgOut, msgCap, "SRAM + RTC SAVED!");
+    }
+    return true;
+}
+
 // Returns: 0 resume, 1 rom list, 2 exit
 int runMenu() {
-    static const char* const kItems[] = {
-        "SAVE SRAM", "BACKUP SAVE", "CHEATS", "SYNC RTC", "AUDIO / VOL", "ROM LIST", "EXIT TO GUNKDIAG"
-    };
-    for (;;) {
-        const int sel = ov::menu("CUBE-BOY MENU", kItems, 7, true);
-        switch (sel) {
-            case 0: saveSram(true); message("SRAM + RTC SAVED", sa::kColGreen); delay(700); continue;
-            case 1: {
-                const bool ok = backupSaveOneTap();
-                message(ok ? "BACKUP SAVED TO SD" : "NO SRAM FILE YET", ok ? sa::kColGreen : sa::kColAmber);
-                delay(850);
-                continue;
-            }
-            case 2: runCheatsMenu(); continue;
-            case 3:
-                if (!hasRtc()) { message("CART HAS NO RTC", sa::kColAmber); delay(900); continue; }
-                if (!clockValid()) { message("NO VALID CLOCK", sa::kColAmber); delay(900); continue; }
-                rtcSyncNow();
-                rtcSave();
-                message("RTC SYNCED TO CLOCK", sa::kColGreen);
-                delay(800);
-                continue;
-            case 4: gaudio::runMenu(); continue;
-            case 5: return 1;
-            case 6: return 2;
-            default: ov::resume(); return 0;
-        }
+    ov::GunkSettingsDesc desc{};
+    desc.gameTitle     = "GUNK SETTINGS — CUBEBOY (8-BIT)";
+    desc.saveLabel     = "SAVE SRAM + RTC";
+    desc.onSave        = cubeBoyOnSaveCb;
+    desc.extraLabel    = "SWITCH ROM";
+    desc.cheatCount    = 4U;
+    desc.cheatNames[0] = "Saved .CHT Cheats";
+    desc.cheatNames[1] = "Turbo 1.5x Speed";
+    desc.cheatNames[2] = "Auto-Sync Real Clock";
+    desc.cheatNames[3] = "Auto-Backup on Save";
+    desc.cheatMask     = s_gbUiCheatMask;
+
+    const int res = ov::gunkSettingsModal(desc);
+    const uint8_t prevMask = s_gbUiCheatMask;
+    s_gbUiCheatMask = desc.cheatMask;
+
+    if ((s_gbUiCheatMask & 0x01U) != (prevMask & 0x01U)) {
+        if (s_gbUiCheatMask & 0x01U) applyLoadedCheatsToCore();
+        else                         gnuboy_clear_cheats();
     }
+    if ((s_gbUiCheatMask & 0x04U) && !(prevMask & 0x04U) && hasRtc() && clockValid()) {
+        rtcSyncNow();
+        rtcSave();
+    }
+
+    if (res < 0) return 2; // Confirmed Save & Exit to GunkDiag
+    if (res == 1) {
+        ov::pause();
+        return 1; // Switch ROM
+    }
+    return 0;
 }
 
 uint8_t padFromHeld(uint32_t h) {
@@ -530,18 +574,19 @@ uint8_t padFromHeld(uint32_t h) {
 
 int pickRom() {
     scanRoms();
-    if (s_nRoms == 0) sa::fatalMessage("CUBE-BOY", "No .gb / .gbc ROMs in /roms/", "Copy ROM files to /roms/ on the microSD card");
-    return sa::pickFromList("CUBE-BOY - /roms/", s_roms, s_nRoms);
+    if (s_nRoms == 0) sa::fatalMessage("CUBE-BOY", "No .gb / .gbc ROMs in /GUNKYstuff/ROMS/", "Copy ROM files to /GUNKYstuff/ROMS/ on MicroSD");
+    return sa::pickFromList("CUBE-BOY - /GUNKYstuff/ROMS/", s_roms, s_nRoms);
 }
 
 void cubeBoyTask(void* arg) {
     (void)arg;
-    if (!sa::sdReady()) sa::fatalMessage("CUBE-BOY", "No microSD card detected", "Insert the card with /roms/ and retry");
+    if (!sa::sdReady()) sa::fatalMessage("CUBE-BOY", "No microSD card detected", "Insert SD with /GUNKYstuff/ROMS/ and retry");
     icmHandoffApplySavedTime();   // ICM67 DS1339 wall clock -> settimeofday() -> time(nullptr)
     {
         Spi2Guard guard(true);
-        if (!SD.exists("/saves")) SD.mkdir("/saves");
-        if (!SD.exists("/roms")) SD.mkdir("/roms");
+        if (!SD.exists("/GUNKYstuff")) SD.mkdir("/GUNKYstuff");
+        if (!SD.exists("/GUNKYstuff/SAVES")) SD.mkdir("/GUNKYstuff/SAVES");
+        if (!SD.exists("/GUNKYstuff/ROMS")) SD.mkdir("/GUNKYstuff/ROMS");
     }
     s_snd = static_cast<int16_t*>(heap_caps_malloc(2048 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!s_snd) sa::fatalMessage("CUBE-BOY", "Out of internal RAM");
@@ -611,7 +656,8 @@ void cubeBoyTask(void* arg) {
             }
             rtcTrack();
 
-            nextUs += kFrameUs;
+            const uint32_t stepUs = ((s_gbUiCheatMask & 0x02U) != 0U) ? (kFrameUs * 2UL / 3UL) : kFrameUs;
+            nextUs += stepUs;
             const int32_t wait = static_cast<int32_t>(nextUs - micros());
             if (wait > 1000) {
                 vTaskDelay(pdMS_TO_TICKS(wait / 1000));

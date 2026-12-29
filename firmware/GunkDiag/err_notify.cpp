@@ -1,4 +1,6 @@
 #include "err_notify.h"
+#include "error_log.h"
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include <stdio.h>
 #include <string.h>
@@ -7,7 +9,7 @@ namespace {
 
 portMUX_TYPE g_errMux = portMUX_INITIALIZER_UNLOCKED;
 
-ErrLogEntry  g_ring[ICM_ERR_RING_CAPACITY]{};
+EXT_RAM_BSS_ATTR ErrLogEntry g_ring[ICM_ERR_RING_CAPACITY];
 size_t       g_ringHead     = 0U;
 size_t       g_ringCount    = 0U;
 uint32_t     g_totalLogged  = 0U;
@@ -151,6 +153,11 @@ void icm2_notify_error(ErrSource src, uint16_t code, const char* msg, bool bypas
         g_toastSeq++;
     }
     portEXIT_CRITICAL(&g_errMux);
+
+    errorLogRecord((sev > 0U) ? GD_EVT_ERROR : GD_EVT_WARN,
+                   errSourceName(src),
+                   safeMsg,
+                   "Logged by system fault monitor");
 }
 
 void getErrorUiState(uint32_t nowMs, ErrUiState& outState, char* outToastText, size_t outToastSz) {

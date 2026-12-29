@@ -1,5 +1,5 @@
 // =============================================================================
-// wis/wis_mode.h - Standalone packed multi-model SAAB WIS 3.0 viewer (targetMode 2)
+// wis/wis_mode.h - Standalone packed multi-model WIS viewer (targetMode 2)
 // -----------------------------------------------------------------------------
 // Full-PSRAM standalone mode: display + FT5x06 touch + exclusive microSD only.
 // ZERO CAN / UART activity. Data lives in /wis/ on the microSD card:

@@ -1,11 +1,11 @@
 /*
- * GunkArcade_GPL (ota_1) - Standalone GPL-2.0 Arcade Partition (DOOM + CubeBoy)
- * Targets: Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 & ESP32-S3 ES3C35P
+ * GunkArcade_GPL (ota_1 @ 0x650000) - Standalone Open-Source Arcade Partition
+ * Targets: Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Completely independent executable image stored in partition ota_1 (0x650000).
  * Zero Saab diagnostic, flasher, TCM, CIM, WIS, Tech 2, or GunkDong USB Host code is linked in.
- * Communicates with ota_0 solely via NVS boot handoff ("gd_handoff") + MicroSD files.
+ * Communicates with ota_0 (GunkDiag @ 0x10000) solely via NVS boot handoff ("gd_handoff").
  */
 #include <Arduino.h>
 #include <esp_ota_ops.h>
@@ -32,7 +32,7 @@ void switchBackToOta0AndRestart() {
 } // namespace
 
 void setup() {
-    // Mark ota_1 valid immediately so bootloader never rolls back mid-session
+    icmHandoffColdBootSanitize();
     esp_ota_mark_app_valid_cancel_rollback();
 
     Serial.begin(115200);
@@ -44,16 +44,31 @@ void setup() {
     boardHalInit();
 
     const uint8_t target = icmHandoffConsumeStandaloneTarget();
-    if (target != ICM_BOOT_GAME_CUBEBOY && target != ICM_BOOT_GAME_DOOM) {
-        // Cold power-up or unexpected reset while ota_1 was active -> return cleanly to ota_0 launcher
-        switchBackToOta0AndRestart();
-    }
-
     icmClockSeedEarlyBoot();
-    if (target == ICM_BOOT_GAME_CUBEBOY) {
-        gameCubeBoyRun();
-    } else {
-        gameDoomRun();
+
+    switch (target) {
+#if ICM_ENABLE_DOOM
+        case ICM_BOOT_GAME_DOOM:
+            gameDoomRun();
+            break;
+#endif
+#if ICM_ENABLE_OPENLARA
+        case ICM_BOOT_GAME_OPENLARA:
+            gameOpenLaraRun();
+            break;
+#endif
+#if ICM_ENABLE_CUBEBOY
+        case ICM_BOOT_GAME_CUBEBOY:
+            gameCubeBoyRun();
+            break;
+#endif
+#if ICM_ENABLE_MICROTHEFT
+        case ICM_BOOT_GAME_MICROTHEFT:
+            gameMicroTheftRun();
+            break;
+#endif
+        default:
+            break;
     }
     switchBackToOta0AndRestart();
 }

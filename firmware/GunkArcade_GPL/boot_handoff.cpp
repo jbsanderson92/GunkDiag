@@ -6,6 +6,7 @@
 #include "boot_handoff.h"
 
 #include <Preferences.h>
+#include <esp_app_format.h>
 #include <esp_attr.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
@@ -16,6 +17,7 @@
 #include <time.h>
 
 #include "board_hal.h"
+#include "gunkdong_ble_client.h"
 #include "sd_compat.h"
 #include "shared_protocol.h"
 #include "shared_state.h"
@@ -39,18 +41,35 @@ static bool     s_gameCfgPrepared = false;
 static char     s_gameRomName[64] = "";
 static uint8_t  s_doomCheatMask   = 0U;
 static uint8_t  s_laraCheatMask   = 0U;
+static uint8_t  s_returnGameId    = 0xFFU;
 
 namespace {
 
 constexpr const char* kHandoffNvsNs  = "gd_handoff";
 constexpr const char* kHandoffNvsKey = "state";
 
+uint32_t handoffCrc32(const IcmBootHandoff& h) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&h);
+    uint32_t crc = 0xFFFFFFFFUL;
+    for (size_t i = 0; i < sizeof(IcmBootHandoff); ++i) {
+        if (i >= offsetof(IcmBootHandoff, xorChecksum) &&
+            i < offsetof(IcmBootHandoff, crc32) + sizeof(uint32_t)) {
+            continue;
+        }
+        crc ^= p[i];
+        for (uint8_t b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320UL & (-(static_cast<int32_t>(crc & 1U))));
+        }
+    }
+    return ~crc;
+}
+
 uint32_t handoffChecksum(const IcmBootHandoff& h) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(&h);
     uint32_t acc = 0xA5C3E1F0UL;
     for (size_t i = 0; i < sizeof(IcmBootHandoff); i++) {
         if (i >= offsetof(IcmBootHandoff, xorChecksum) &&
-            i < offsetof(IcmBootHandoff, xorChecksum) + sizeof(uint32_t)) {
+            i < offsetof(IcmBootHandoff, crc32) + sizeof(uint32_t)) {
             continue;
         }
         acc = ((acc << 5) | (acc >> 27)) ^ p[i];
@@ -60,7 +79,9 @@ uint32_t handoffChecksum(const IcmBootHandoff& h) {
 
 bool handoffStructValid(const IcmBootHandoff& h) {
     return h.magic == ICM_BOOT_HANDOFF_MAGIC &&
-           h.xorChecksum == handoffChecksum(h);
+           h.magicInv == ICM_BOOT_HANDOFF_MAGIC_INV &&
+           h.xorChecksum == handoffChecksum(h) &&
+           h.crc32 == handoffCrc32(h);
 }
 
 bool handoffLoadNvs(IcmBootHandoff& out) {
@@ -83,6 +104,7 @@ void handoffSaveNvs(const IcmBootHandoff& src) {
 }
 
 bool handoffValid() {
+    if (esp_reset_reason() != ESP_RST_SW) return false;
     if (handoffStructValid(g_icmBootHandoff)) return true;
     IcmBootHandoff nvsCopy{};
     if (handoffLoadNvs(nvsCopy)) {
@@ -94,8 +116,20 @@ bool handoffValid() {
 
 void handoffSeal() {
     g_icmBootHandoff.magic       = ICM_BOOT_HANDOFF_MAGIC;
+    g_icmBootHandoff.magicInv    = ICM_BOOT_HANDOFF_MAGIC_INV;
     g_icmBootHandoff.xorChecksum = handoffChecksum(g_icmBootHandoff);
+    g_icmBootHandoff.crc32       = handoffCrc32(g_icmBootHandoff);
     handoffSaveNvs(g_icmBootHandoff);
+}
+
+void handoffZeroDisarmBoth() {
+    memset(&g_icmBootHandoff, 0, sizeof(g_icmBootHandoff));
+    memset(&s_bootCopy, 0, sizeof(s_bootCopy));
+    Preferences p;
+    if (p.begin(kHandoffNvsNs, false)) {
+        p.remove(kHandoffNvsKey);
+        p.end();
+    }
 }
 
 void copyField(char* dst, size_t cap, const char* src) {
@@ -148,6 +182,13 @@ void stampReturnMenu(IcmBootHandoff& h) {
         h.returnMenuSel    = s_bootCopy.returnMenuSel;
         h.returnMenuValid  = 1U;
     }
+    if (s_returnGameId <= 4U) {
+        h.returnGameId = s_returnGameId;
+    } else if (s_bootCopy.magic == ICM_BOOT_HANDOFF_MAGIC && s_bootCopy.returnGameId <= 4U) {
+        h.returnGameId = s_bootCopy.returnGameId;
+    } else {
+        h.returnGameId = 0xFFU;
+    }
 }
 
 void silentBlackout() {
@@ -158,6 +199,25 @@ bool switchBootPartitionTo(esp_partition_subtype_t subtype) {
     const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, subtype, nullptr);
     if (!part) return false;
     return esp_ota_set_boot_partition(part) == ESP_OK;
+}
+
+bool isValidExternalOta1Arcade() {
+    const esp_partition_t* part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, nullptr);
+    if (!part) return false;
+    esp_image_header_t hdr{};
+    if (esp_partition_read(part, 0U, &hdr, sizeof(hdr)) != ESP_OK) return false;
+    if (hdr.magic != ESP_IMAGE_HEADER_MAGIC || hdr.segment_count == 0U || hdr.segment_count > 16U) {
+        return false;
+    }
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    if (hdr.chip_id != ESP_CHIP_ID_ESP32P4) return false;
+  #if defined(CONFIG_ESP32P4_REV_MIN_FULL) && (CONFIG_ESP32P4_REV_MIN_FULL >= 300)
+    // Reject prev3 (rev < 3.0) ota_1 images on postv3 ESP32-P4 silicon
+    if (hdr.min_chip_rev_full < 300U) return false;
+  #endif
+#endif
+    return true;
 }
 
 } // namespace
@@ -211,11 +271,15 @@ void icmHandoffPrepareReturnMenu(uint16_t screen, int16_t scrollPx, int16_t selI
     }
 }
 
-void icmHandoffPrepareGameConfig(const char* romName, uint8_t doomCheats, uint8_t laraCheats) {
+void icmHandoffPrepareGameConfig(const char* romName, uint8_t doomCheats, uint8_t laraCheats,
+                                 uint8_t activeGameId) {
     s_gameCfgPrepared = true;
     copyField(s_gameRomName, sizeof(s_gameRomName), romName);
     s_doomCheatMask = doomCheats;
     s_laraCheatMask = laraCheats;
+    if (activeGameId <= 4U) {
+        s_returnGameId = activeGameId;
+    }
 }
 
 void icmSilentBlackoutForReboot() {
@@ -250,16 +314,39 @@ void icmHandoffPreserveForTech2Boot() {
     handoffSeal();
 }
 
+void icmHandoffColdBootSanitize() {
+    const esp_reset_reason_t reason = esp_reset_reason();
+    if (reason != ESP_RST_SW) {
+        // ESP_RST_POWERON, ESP_RST_PANIC, ESP_RST_INT_WDT, ESP_RST_TASK_WDT,
+        // ESP_RST_WDT, ESP_RST_BROWNOUT, ESP_RST_EXT, ESP_RST_UNKNOWN:
+        // Immediately zero and disarm RTC_NOINIT + NVS handoff before reading it!
+        handoffZeroDisarmBoth();
+        return;
+    }
+    // Even on ESP_RST_SW, reject & wipe any struct failing magic + magicInv + CRC32
+    if (!handoffStructValid(g_icmBootHandoff)) {
+        IcmBootHandoff nvsH{};
+        if (handoffLoadNvs(nvsH)) {
+            g_icmBootHandoff = nvsH;
+        } else {
+            handoffZeroDisarmBoth();
+        }
+    }
+}
+
 uint8_t icmHandoffConsumeStandaloneTarget() {
     const bool swReset = (esp_reset_reason() == ESP_RST_SW);
+    if (!swReset) {
+        handoffZeroDisarmBoth();
+        return ICM_BOOT_NORMAL;
+    }
     // Load from NVS first so cross-partition OTA hops (ota_1 <-> ota_0) always match layout
     IcmBootHandoff nvsH{};
-    if (swReset && handoffLoadNvs(nvsH)) {
+    if (handoffLoadNvs(nvsH)) {
         g_icmBootHandoff = nvsH;
     }
-    if (!swReset || !handoffStructValid(g_icmBootHandoff)) {
-        memset(&g_icmBootHandoff, 0, sizeof(g_icmBootHandoff));
-        handoffSeal();
+    if (!handoffStructValid(g_icmBootHandoff)) {
+        handoffZeroDisarmBoth();
         return ICM_BOOT_NORMAL;
     }
     s_bootCopy = g_icmBootHandoff;
@@ -267,6 +354,8 @@ uint8_t icmHandoffConsumeStandaloneTarget() {
     if (target == ICM_BOOT_NORMAL || target > ICM_BOOT_TARGET_MAX) {
         return ICM_BOOT_NORMAL;
     }
+    // Disarm targetMode in BOTH RTC_NOINIT and NVS BEFORE launching the standalone mode
+    // so an unexpected reset/brownout inside a standalone app can never boot-loop!
     g_icmBootHandoff.targetMode              = ICM_BOOT_NORMAL;
     g_icmBootHandoff.returningFromStandalone = 1U;
     handoffSeal();
@@ -341,6 +430,9 @@ void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYe
 
     silentBlackout();
 
+    // Disconnect BLE BEFORE unmounting SD_MMC so GAP terminate flushes cleanly over SDIO Slot 1!
+    gunkdongBleClientDisconnectForReboot();
+
     setSdLoggingMode(LOG_OFF);
     requestSdFlush();
     for (uint8_t i = 0; i < 40U && getSdLoggingMode() != LOG_OFF; i++) {
@@ -349,6 +441,9 @@ void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYe
     vTaskDelay(pdMS_TO_TICKS(120));
     {
         Spi2Guard guard(true);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+        boardHalAllowSdUnmountForReboot();
+#endif
         boardHalUnmountSd();
     }
 
@@ -363,6 +458,10 @@ void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYe
     g_icmBootHandoff.savedEpochSec           = timeValid ? epoch : 0;
     g_icmBootHandoff.savedTimeValid          = timeValid ? 1U : 0U;
     stampVisual(g_icmBootHandoff);
+    if (target == ICM_BOOT_GAME_CUBEBOY)         s_returnGameId = 0U;
+    else if (target == ICM_BOOT_GAME_DOOM)       s_returnGameId = 1U;
+    else if (target == ICM_BOOT_GAME_OPENLARA)   s_returnGameId = 2U;
+    else if (target == ICM_BOOT_GAME_MICROTHEFT) s_returnGameId = 3U;
     stampReturnMenu(g_icmBootHandoff);
     if (s_gameCfgPrepared) {
         copyField(g_icmBootHandoff.gameRomName, sizeof(g_icmBootHandoff.gameRomName), s_gameRomName);
@@ -372,18 +471,36 @@ void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYe
     handoffSeal();
 
 #if GUNKDIAG_DUAL_OTA_GPL
-    // In dual-OTA public builds, CubeBoy and DOOM live in ota_1 (GunkArcade_GPL)
-    if (target == ICM_BOOT_GAME_CUBEBOY || target == ICM_BOOT_GAME_DOOM) {
+    bool isAnyArcadeGame =
+        (target == ICM_BOOT_GAME_CUBEBOY) ||
+        (target == ICM_BOOT_GAME_DOOM) ||
+        (target == ICM_BOOT_GAME_OPENLARA) ||
+        (target == ICM_BOOT_GAME_MICROTHEFT);
+    bool builtInRunner =
+        (target == ICM_BOOT_GAME_CUBEBOY    && (ICM_ENABLE_CUBEBOY != 0)) ||
+        (target == ICM_BOOT_GAME_DOOM       && (ICM_ENABLE_DOOM != 0)) ||
+        (target == ICM_BOOT_GAME_OPENLARA   && (ICM_ENABLE_OPENLARA != 0)) ||
+        (target == ICM_BOOT_GAME_MICROTHEFT && (ICM_ENABLE_MICROTHEFT != 0));
+    if (!builtInRunner && isAnyArcadeGame && isValidExternalOta1Arcade()) {
         (void)switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_1);
     } else {
-        (void)switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+        const esp_partition_t* curPart = esp_ota_get_running_partition();
+        if (curPart) (void)esp_ota_set_boot_partition(curPart);
     }
 #endif
 
+    gunkdongBleClientDisconnectForReboot();
+    {
+        Spi2Guard guard(true);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+        boardHalAllowSdUnmountForReboot();
+#endif
+        boardHalUnmountSd();
+    }
     icmPrepareUart1ForAppRestart();
     Serial.flush();
     delay(20);
-    esp_restart();
+    ESP.restart();
 }
 
 void icmHandoffUpdateLivePower(bool wasCarAwake, uint8_t powerMode) {
@@ -405,6 +522,10 @@ void icmExitToIcm67WithPower(bool wasCarAwake, uint8_t powerMode) {
 
 void icmExitStandaloneToIcm67() {
     silentBlackout();
+    gunkdongBleClientDisconnectForReboot();
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    boardHalAllowSdUnmountForReboot();
+#endif
     boardHalUnmountSd();
     if (!handoffValid()) {
         memset(&g_icmBootHandoff, 0, sizeof(g_icmBootHandoff));
@@ -424,10 +545,18 @@ void icmExitStandaloneToIcm67() {
 #if GUNKDIAG_DUAL_OTA_GPL
     (void)switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_0);
 #endif
+    gunkdongBleClientDisconnectForReboot();
+    {
+        Spi2Guard guard(true);
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+        boardHalAllowSdUnmountForReboot();
+#endif
+        boardHalUnmountSd();
+    }
     icmPrepareUart1ForAppRestart();
     Serial.flush();
     delay(20);
-    esp_restart();
+    ESP.restart();
 }
 
 bool icmClockApplyRtc(uint16_t year, uint8_t month, uint8_t day,

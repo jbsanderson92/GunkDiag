@@ -14,6 +14,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "../board_hal.h"
+#include "../gunkdong_usb_host.h"
 #include "../user_config.h"
 #include "../shared_protocol.h"
 #include "../icm_link.h"
@@ -29,6 +31,7 @@
 #include "../dtc_decoder.h"
 #include "../saab_diag/saab_diag_standalone.h"
 #include "../flasher/flasher_pkg.h"
+#include "../gunk_boot_crc_guard.h"
 #include "../flasher/flasher_security.h"
 #include "../flasher/flasher_transport.h"
 
@@ -192,7 +195,7 @@ bool writeAndVerifySdFile(const char* path, const uint8_t* src, size_t len, uint
         size_t wr = 0U;
         {
             Spi2Guard guard(true);
-            wr = wf.write(src + off, take);
+            wr = boardHalSdWriteChunked(wf, src + off, take);
         }
         if (wr != take) ok = false;
         off += take;
@@ -228,7 +231,7 @@ bool writeAndVerifySdFile(const char* path, const uint8_t* src, size_t len, uint
         size_t rd = 0U;
         {
             Spi2Guard guard(true);
-            rd = rf.read(verifyScratch + off, take);
+            rd = boardHalSdReadChunked(rf, verifyScratch + off, take);
         }
         if (rd != take) ok = false;
         off += take;
@@ -268,7 +271,7 @@ bool readSdFileToBuffer(const char* path, uint8_t* dst, size_t maxCap, size_t& o
         size_t rd = 0U;
         {
             Spi2Guard guard(true);
-            rd = rf.read(dst + off, take);
+            rd = boardHalSdReadChunked(rf, dst + off, take);
         }
         if (rd != take) ok = false;
         off += take;
@@ -326,7 +329,7 @@ void notePbusCanRecord(const CanLogRecord& rec, uint32_t nowMs) {
             if (!dup) {
                 s_uudtDtcCode[s_uudtRawCnt] = raw;
                 s_uudtDtcStat[s_uudtRawCnt] = st;
-                s_uudtRawCnt++;
+                s_uudtRawCnt = static_cast<uint8_t>(s_uudtRawCnt + 1U);
             }
         }
     }
@@ -699,8 +702,11 @@ bool probeAndDetectTcmChannel(uint16_t& outTxId, uint16_t& outRxId,
                               uint8_t* respBuf, size_t respCap, char* errMsg, size_t errCap) {
     VehicleStateSnapshot snap{};
     readSnapshot(snap);
-    if (!snap.c1LinkOk) {
-        copyStr(errMsg, errCap, "C6_1 P-BUS BRIDGE OFFLINE");
+    GunkDongLiveState dls{};
+    g_dongle.getLiveState(dls);
+    const bool linkOk = snap.c1LinkOk || (dls.usbAttached && dls.protoReady);
+    if (!linkOk) {
+        copyStr(errMsg, errCap, "CONNECT GUNKDONG USB-C");
         return false;
     }
 
@@ -1266,7 +1272,7 @@ bool jobReadDtcs(uint8_t* respBuf, size_t bufCap) {
                 if (!dup && s_uudtRawCnt < TCM_MOD_MAX_DTCS) {
                     s_uudtDtcCode[s_uudtRawCnt] = raw;
                     s_uudtDtcStat[s_uudtRawCnt] = statusTag;
-                    s_uudtRawCnt++;
+                    s_uudtRawCnt = static_cast<uint8_t>(s_uudtRawCnt + 1U);
                 }
             }
         }
@@ -1419,6 +1425,23 @@ bool jobDryRunVerify(uint8_t* respBuf, size_t bufCap) {
 
     ecuSetStatus(80U, "DRY-RUN: GATES", "Verifying SD backup, clamps, csum & voltage...");
     char gateMsg[64] = "";
+    if (!g_dongle.isUsbConnected()) {
+        s_tp.end();
+        ecuSetStatus(0U, "USB-C REQUIRED", "WIRED USB-C CABLE REQUIRED FOR FLASHING - Bluetooth is for Diagnostics/Options only");
+        return false;
+    }
+    {
+        char gErr[160]{};
+        if (!gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                gd_studio::boot_guard::GUNK_GUARD_ECU_TCM, 0x070000UL, 0x10000UL,
+                gd_studio::boot_guard::GUNK_GUARD_MODE_TCM_CAL_ONLY, gErr, sizeof(gErr)) ||
+            !gd_studio::boot_guard::verifyStageAStockBaseline(
+                gd_studio::boot_guard::GUNK_GUARD_ECU_TCM, s_ws->workCal, 65536U, gErr, sizeof(gErr))) {
+            s_tp.end();
+            ecuSetStatus(0U, "GUARD BLOCKED", gErr);
+            return false;
+        }
+    }
     if (!checkInterlocksForFlash(true, gateMsg, sizeof(gateMsg))) {
         portENTER_CRITICAL(&s_ecuMux);
         s_ecuPtr->dryRunPassed = false;
@@ -1461,6 +1484,23 @@ bool jobFlash64kCal(uint8_t* reqBuf, uint8_t* respBuf, size_t bufCap) {
         s_tp.end();
         ecuSetStatus(0U, "FLASH BLOCKED", "Failed to read live TCM $1A OS PN");
         return false;
+    }
+    if (!g_dongle.isUsbConnected()) {
+        s_tp.end();
+        ecuSetStatus(0U, "USB-C REQUIRED", "WIRED USB-C CABLE REQUIRED FOR FLASHING - Bluetooth is for Diagnostics/Options only");
+        return false;
+    }
+    {
+        char gErr[160]{};
+        if (!gd_studio::boot_guard::verifyNoBootloaderOverlap(
+                gd_studio::boot_guard::GUNK_GUARD_ECU_TCM, 0x070000UL, 0x10000UL,
+                gd_studio::boot_guard::GUNK_GUARD_MODE_TCM_CAL_ONLY, gErr, sizeof(gErr)) ||
+            !gd_studio::boot_guard::verifyStageAStockBaseline(
+                gd_studio::boot_guard::GUNK_GUARD_ECU_TCM, s_ws->workCal, 65536U, gErr, sizeof(gErr))) {
+            s_tp.end();
+            ecuSetStatus(0U, "GUARD BLOCKED", gErr);
+            return false;
+        }
     }
     if (!checkInterlocksForFlash(true, gateMsg, sizeof(gateMsg))) {
         s_tp.end();
@@ -1621,6 +1661,18 @@ bool jobFlash64kCal(uint8_t* reqBuf, uint8_t* respBuf, size_t bufCap) {
     }
     (void)s_tp.request(did99, sizeof(did99), respBuf, bufCap, rLen, 1000UL, 3000UL);
 
+    // 9b. Stage C: Verify SH7055 bootloader $A2 == 0xE2 0x00 BEFORE issuing $20 reboot!
+    {
+        const uint8_t preA2[1] = { 0xA2U };
+        if (s_tp.request(preA2, 1U, respBuf, bufCap, rLen, 1000UL, 3000UL) == FLASH_REQ_OK &&
+            rLen >= 2U && respBuf[0] == 0xE2U) {
+            char a2Err[160]{};
+            if (!gd_studio::boot_guard::verifyStageCGmlanA2(respBuf, rLen, a2Err, sizeof(a2Err))) {
+                return abortAndRecover("STAGE-C $A2", a2Err);
+            }
+        }
+    }
+
     // 10. ReturnToNormalMode ($20) + $A2 ReportProgrammedState verification
     ecuSetStatus(97U, "RESTORING ($20)", "Returning P-Bus to normal & verifying $A2...");
     sendReturnToNormal20();
@@ -1767,6 +1819,11 @@ void tcmModFreeWorkspace() {
     }
 }
 
+void tcmModOnCanRecord(const CanLogRecord& rec) {
+    if (!s_ws && !s_ecuPtr) return;
+    notePbusCanRecord(rec, millis());
+}
+
 bool tcmModScanFiles() {
     TcmModWorkspace* ws = tcmModWs();
     if (!ws) return false;
@@ -1813,11 +1870,14 @@ bool tcmModScanFiles() {
 
     scanDir(TCM_MOD_ROOT_DIR,   TCM_FILE_TUNE_DIR);
     scanDir(TCM_MOD_BACKUP_DIR, TCM_FILE_BACKUP_DIR);
+    scanDir("/TCM_TUNES",         TCM_FILE_TUNE_DIR);
+    scanDir("/TCM_TUNES/BACKUPS", TCM_FILE_BACKUP_DIR);
 
-    // Also discover 1-tap import candidates from /FLASHER/TCM_*/ (64 KB Module 03 cal segments)
+    // Also discover 1-tap import candidates from /GUNKYstuff/FLASHER/TCM_*/ (or legacy /FLASHER/TCM_*/)
     {
         Spi2Guard guard(true);
-        File flRoot = SD.open("/FLASHER");
+        const char* flBase = SD.exists("/GUNKYstuff/FLASHER") ? "/GUNKYstuff/FLASHER" : "/FLASHER";
+        File flRoot = SD.open(flBase);
         if (flRoot && flRoot.isDirectory()) {
             while (ws->fileCount < TCM_MOD_MAX_FILES) {
                 File sub = flRoot.openNextFile();
@@ -1827,8 +1887,8 @@ bool tcmModScanFiles() {
                     const char* sbn = strrchr(sname, '/');
                     sbn = sbn ? (sbn + 1) : sname;
                     if (strncasecmp(sbn, "TCM_", 4) == 0) {
-                        char subPath[80];
-                        snprintf(subPath, sizeof(subPath), "/FLASHER/%s", sbn);
+                        char subPath[96];
+                        snprintf(subPath, sizeof(subPath), "%s/%s", flBase, sbn);
                         File pkgDir = SD.open(subPath);
                         if (pkgDir && pkgDir.isDirectory()) {
                             while (ws->fileCount < TCM_MOD_MAX_FILES) {
@@ -1947,11 +2007,13 @@ bool tcmModAutoLoadInitial() {
     if (ws->calLoaded) return true;
 
     const char* preferred[] = {
+        "/GUNKYstuff/TCM_TUNES/55560820AA_stock.gbf",
+        "/GUNKYstuff/TCM_TUNES/55560820AA_stock.bin",
         "/TCM_TUNES/55560820AA_stock.gbf",
         "/TCM_TUNES/55560820AA_stock.bin"
     };
     char msg[64] = "";
-    for (size_t i = 0U; i < 2U; i++) {
+    for (size_t i = 0U; i < 4U; i++) {
         bool ex = false;
         if (sa::sdReady()) {
             Spi2Guard guard(true);
@@ -2375,8 +2437,11 @@ bool tcmModStartEcuJob(TcmEcuJobKind job, char* errOut, size_t errCap) {
 
     VehicleStateSnapshot st{};
     readSnapshot(st);
-    if (!st.c1LinkOk) {
-        copyStr(errOut, errCap, "C6_1 P-BUS BRIDGE OFFLINE");
+    GunkDongLiveState dls{};
+    g_dongle.getLiveState(dls);
+    const bool linkOk = st.c1LinkOk || (dls.usbAttached && dls.protoReady);
+    if (!linkOk) {
+        copyStr(errOut, errCap, "CONNECT GUNKDONG USB-C");
         return false;
     }
     if ((job == TCM_JOB_FLASH_CAL || job == TCM_JOB_RESET_ADAPT || job == TCM_JOB_CLEAR_DTCS) && st.rpm > 0U) {
@@ -2404,7 +2469,7 @@ bool tcmModStartEcuJob(TcmEcuJobKind job, char* errOut, size_t errCap) {
     const BaseType_t rc = xTaskCreatePinnedToCore(
         tcmWorkerTaskEntry,
         "Task_TcmWork",
-        8192,
+        16384,
         reinterpret_cast<void*>(static_cast<uintptr_t>(job)),
         10,
         &s_workerTask,
@@ -2468,12 +2533,12 @@ void tcmModStandaloneRun(IcmLinkPort* c6Port, IcmRouter* router) {
     (void)tcmModWs();
     (void)tcmModAutoLoadInitial();
 
-    xTaskCreatePinnedToCore(tcmUartTask, "SA_TcmUart", 8192, nullptr, 22, nullptr, 0);
+    xTaskCreatePinnedToCore(tcmUartTask, "SA_TcmUart", 16384, nullptr, 22, nullptr, 0);
 
     initTouchNav();
     initIcm2UiShell(ICM2_SHELL_TCM_MOD);
     icm2UiSetShellExitHandler(tcmModShellExit);
-    xTaskCreatePinnedToCore(taskInputTouch, "SA_Touch", 8192, nullptr, 16, nullptr, 1);
+    xTaskCreatePinnedToCore(taskInputTouch, "SA_Touch", 16384, nullptr, 16, nullptr, 1);
     if (!icmSpawnStaticUiRenderTask("SA_TcmUi")) {
         sa::fatalMessage("TCM ADJUSTMENTS", "Static UI task alloc failed");
     }

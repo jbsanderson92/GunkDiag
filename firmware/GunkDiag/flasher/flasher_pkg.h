@@ -67,6 +67,7 @@ public:
     // On ANY failure all buffers are released and false is returned.
     bool loadPackage(size_t idx, String& errOut);
     void releaseBuffers();
+    void releaseAll();
 
     bool                 isLoaded() const { return loadedIdx_ >= 0; }
     const FlashManifest* loadedManifest() const;

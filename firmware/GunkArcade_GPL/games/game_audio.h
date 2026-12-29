@@ -16,21 +16,52 @@
 #define S3_MASTER_GAMES_GAME_AUDIO_H
 
 #include <Arduino.h>
+#include "../board_hal.h"
 
-#ifndef ICM_AUDIO_ENABLED
-#define ICM_AUDIO_ENABLED      0      // no S3 audio hardware fitted on ICM67 (see audit above)
-#endif
-#ifndef ICM_AUDIO_PIN_BCLK
-#define ICM_AUDIO_PIN_BCLK     -1     // suggested GPIO41 when an I2S amp is fitted
-#endif
-#ifndef ICM_AUDIO_PIN_LRCK
-#define ICM_AUDIO_PIN_LRCK     -1     // suggested GPIO42
-#endif
-#ifndef ICM_AUDIO_PIN_DOUT
-#define ICM_AUDIO_PIN_DOUT     -1     // suggested GPIO47
-#endif
-#ifndef ICM_AUDIO_PIN_AMP_EN
-#define ICM_AUDIO_PIN_AMP_EN   -1     // optional amp shutdown / mute pin (HIGH = on), suggested GPIO48
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+  #ifndef ICM_AUDIO_ENABLED
+  #define ICM_AUDIO_ENABLED      1
+  #endif
+  #ifndef ICM_AUDIO_PIN_MCLK
+  #define ICM_AUDIO_PIN_MCLK     (ws_p4_35::kPinI2sMclk)
+  #endif
+  #ifndef ICM_AUDIO_PIN_BCLK
+  #define ICM_AUDIO_PIN_BCLK     (ws_p4_35::kPinI2sSclk)
+  #endif
+  #ifndef ICM_AUDIO_PIN_LRCK
+  #define ICM_AUDIO_PIN_LRCK     (ws_p4_35::kPinI2sLrck)
+  #endif
+  #ifndef ICM_AUDIO_PIN_DOUT
+  #define ICM_AUDIO_PIN_DOUT     (ws_p4_35::kPinI2sDsdin)
+  #endif
+  #ifndef ICM_AUDIO_PIN_DIN
+  #define ICM_AUDIO_PIN_DIN      (ws_p4_35::kPinI2sAsdout)
+  #endif
+  #ifndef ICM_AUDIO_PIN_AMP_EN
+  #define ICM_AUDIO_PIN_AMP_EN   (ws_p4_35::kPinPaCtrl)
+  #endif
+#else
+  #ifndef ICM_AUDIO_ENABLED
+  #define ICM_AUDIO_ENABLED      0      // no S3 audio hardware fitted on ICM67 (see audit above)
+  #endif
+  #ifndef ICM_AUDIO_PIN_MCLK
+  #define ICM_AUDIO_PIN_MCLK     -1
+  #endif
+  #ifndef ICM_AUDIO_PIN_BCLK
+  #define ICM_AUDIO_PIN_BCLK     -1     // suggested GPIO41 when an I2S amp is fitted
+  #endif
+  #ifndef ICM_AUDIO_PIN_LRCK
+  #define ICM_AUDIO_PIN_LRCK     -1     // suggested GPIO42
+  #endif
+  #ifndef ICM_AUDIO_PIN_DOUT
+  #define ICM_AUDIO_PIN_DOUT     -1     // suggested GPIO47
+  #endif
+  #ifndef ICM_AUDIO_PIN_DIN
+  #define ICM_AUDIO_PIN_DIN      -1
+  #endif
+  #ifndef ICM_AUDIO_PIN_AMP_EN
+  #define ICM_AUDIO_PIN_AMP_EN   -1     // optional amp shutdown / mute pin (HIGH = on), suggested GPIO48
+  #endif
 #endif
 
 namespace gaudio {

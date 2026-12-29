@@ -23,20 +23,19 @@ uint8_t clampU8(uint8_t v, uint8_t lo, uint8_t hi) {
 } // namespace
 
 const ThemePresetInfo kThemePresets[THEME_PRESET_COUNT] = {
-    { "SAAB GREEN",   "SAAB",   135U,  81U,  0U, 0x30FF60UL },
-    { "SAAB AMBER",   "AMBER",   34U, 100U,  8U, 0xFFB000UL },
-    { "AERO ICE",     "ICE",    196U,  88U, 12U, 0x22CCFFUL },
-    { "NIGHT RED",    "RED",      2U,  92U, 10U, 0xFF3838UL },
-    { "OLED WHITE",   "WHITE",  210U,   8U, 14U, 0xEAEFF5UL },
-    { "SYNTH VIOLET", "VIOLET", 276U,  82U, 16U, 0xBB55FFUL }
+    { "NIGHT PANEL GREEN",     "GREEN",    140U,  80U,  6U, 0x2EE86EUL },
+    { "BLACKOUT AMOLED",       "AMOLED",   160U, 100U,  0U, 0x00E599UL },
+    { "GUNK WORKSHOP SLATE",   "SLATE",    198U,  76U, 14U, 0x14B866UL },
+    { "ICE-BLOCK NORDIC BLUE", "NORDIC",   211U,  70U, 16U, 0x4DA3FFUL },
+    { "SHOP BAY DAYLIGHT",     "DAYLIGHT", 210U,  12U, 96U, 0xF3F5F8UL }
 };
 
 UiThemeConfig makeStockSaabTheme() {
     UiThemeConfig cfg{};
-    cfg.presetId  = 0;
-    cfg.hueDeg    = kThemePresets[0].hueDeg;
-    cfg.accentSat = kThemePresets[0].accentSat;
-    cfg.bgLevel   = kThemePresets[0].bgLevel;
+    cfg.presetId  = 2; // Default: Gunk Workshop Slate (#121519 matte charcoal engineering slate)
+    cfg.hueDeg    = kThemePresets[2].hueDeg;
+    cfg.accentSat = kThemePresets[2].accentSat;
+    cfg.bgLevel   = kThemePresets[2].bgLevel;
     return cfg;
 }
 
@@ -84,17 +83,59 @@ uint32_t hsvToRgb24(uint16_t hueDeg, uint8_t satPct, uint8_t valPct) {
 }
 
 void computeThemePalette(const UiThemeConfig& cfg, UiThemePalette& out) {
-    if (cfg.presetId == 0) {
-        // Exact authentic Saab 9-3 (2003-2006) ICM2 phosphor green constants
-        out.bg        = 0x000000UL;
-        out.panel     = 0x051408UL;
-        out.card      = 0x081C0DUL;
-        out.line      = 0x1A682DUL;
-        out.dim       = 0x145E27UL;
-        out.primary   = 0x30FF60UL;
-        out.bright    = 0x7CFF9AUL;
-        out.onPrimary = 0x000000UL;
-        return;
+    switch (cfg.presetId) {
+        case 0: // 1. Night Panel Green (#07110B cockpit + #2EE86E SID phosphor-green & #F59E0B boost-needle amber)
+            out.bg        = 0x07110BUL;
+            out.panel     = 0x0A1710UL;
+            out.card      = 0x0E2015UL;
+            out.line      = 0x1F5634UL;
+            out.dim       = 0x174428UL;
+            out.primary   = 0x2EE86EUL;
+            out.bright    = 0xF59E0BUL;
+            out.onPrimary = 0x041008UL;
+            return;
+        case 1: // 2. Blackout AMOLED (#000000 pure black + #090C10 cards + #00E599 / #38BDF8 accents)
+            out.bg        = 0x000000UL;
+            out.panel     = 0x05070AUL;
+            out.card      = 0x090C10UL;
+            out.line      = 0x1E2B38UL;
+            out.dim       = 0x15202AUL;
+            out.primary   = 0x00E599UL;
+            out.bright    = 0x38BDF8UL;
+            out.onPrimary = 0x000000UL;
+            return;
+        case 2: // 3. Gunk Workshop Slate (Default #121519 matte charcoal engineering slate)
+            out.bg        = 0x121519UL;
+            out.panel     = 0x161B21UL;
+            out.card      = 0x1C232BUL;
+            out.line      = 0x2F3E4CUL;
+            out.dim       = 0x25323EUL;
+            out.primary   = 0x14B866UL;
+            out.bright    = 0xECF2F6UL;
+            out.onPrimary = 0x06120BUL;
+            return;
+        case 3: // 4. Ice-Block Nordic Blue (#131821 graphite + #4DA3FF ice-block blue)
+            out.bg        = 0x131821UL;
+            out.panel     = 0x171E2AUL;
+            out.card      = 0x1D2635UL;
+            out.line      = 0x30445EUL;
+            out.dim       = 0x243448UL;
+            out.primary   = 0x4DA3FFUL;
+            out.bright    = 0xEEF4FCUL;
+            out.onPrimary = 0x07101CUL;
+            return;
+        case 4: // 5. Shop Bay Daylight (#F3F5F8 matte light theme for bright outdoor sun)
+            out.bg        = 0xF3F5F8UL;
+            out.panel     = 0xE5ECF3UL;
+            out.card      = 0xFFFFFFUL;
+            out.line      = 0x94A3B8UL;
+            out.dim       = 0xCBD5E1UL;
+            out.primary   = 0x0F172AUL;
+            out.bright    = 0x0D9652UL;
+            out.onPrimary = 0xFFFFFFUL;
+            return;
+        default:
+            break;
     }
 
     const uint16_t hue   = static_cast<uint16_t>(cfg.hueDeg % 360U);
@@ -218,13 +259,13 @@ NavAccentPalette resolveNavAccentPalette(uint8_t colorIdx, const UiThemePalette&
 }
 
 bool loadTouchThemeNvs(bool& outSwipeMode, uint8_t& outTouchColorIdx) {
-    outSwipeMode     = false;
+    outSwipeMode     = true;
     outTouchColorIdx = NAV_TCOL_CURRENT;
     Preferences prefs;
     if (!prefs.begin(kThemeNvsNs, true)) {
         return false;
     }
-    const uint8_t sw  = prefs.getUChar("swipe", 0U);
+    const uint8_t sw  = (prefs.getUChar("btn_nav", 0U) == 0U) ? 1U : 0U;
     const uint8_t col = prefs.getUChar("tcolor", NAV_TCOL_CURRENT);
     prefs.end();
 
@@ -246,6 +287,7 @@ bool saveTouchThemeNvs(bool swipeMode, uint8_t touchColorIdx) {
         prefs.putUChar("sat", def.accentSat);
         prefs.putUChar("bg", def.bgLevel);
     }
+    prefs.putUChar("btn_nav", swipeMode ? 0U : 1U);
     prefs.putUChar("swipe", swipeMode ? 1U : 0U);
     prefs.putUChar("tcolor", (touchColorIdx < NAV_TOUCH_COLOR_COUNT) ? touchColorIdx : static_cast<uint8_t>(NAV_TCOL_CURRENT));
     prefs.end();

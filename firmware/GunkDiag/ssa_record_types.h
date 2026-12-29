@@ -119,10 +119,13 @@ public:
     }
 };
 
+#ifndef GUNKDIAG_ICM2_MARKET_DEFINED
+#define GUNKDIAG_ICM2_MARKET_DEFINED
 enum class Icm2Market : uint8_t {
     EU_METRIC = 0,
     UK_MIXED  = 1,
     US_2006   = 2
 };
+#endif
 
 #endif // GUNKDIAG_SSA_RECORD_TYPES_H_

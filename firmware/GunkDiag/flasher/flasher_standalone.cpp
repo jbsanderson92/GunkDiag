@@ -321,12 +321,12 @@ void standaloneFlasherRun(IcmLinkPort* c6Port, IcmRouter* router) {
     if (sa::sdReady()) {
         userSdConfigLoadOrCreate();   // /user_config.json security_keys table (before the package scan)
     }
-    xTaskCreatePinnedToCore(fsUartTask, "SA_FlashUart", 8192, nullptr, 22, nullptr, 0);
+    xTaskCreatePinnedToCore(fsUartTask, "SA_FlashUart", 16384, nullptr, 22, nullptr, 0);
 
     initTouchNav();
     initIcm2UiShell(ICM2_SHELL_FLASHER);
     icm2UiSetShellExitHandler(fsShellExit);
-    xTaskCreatePinnedToCore(taskInputTouch, "SA_Touch", 8192, nullptr, 16, nullptr, 1);
+    xTaskCreatePinnedToCore(taskInputTouch, "SA_Touch", 16384, nullptr, 16, nullptr, 1);
     xTaskCreatePinnedToCore(taskUiRender, "SA_FlashUi", 16384, nullptr, 12, nullptr, 1);
     for (;;) {
         vTaskDelay(portMAX_DELAY);

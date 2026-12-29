@@ -5,4 +5,5 @@
 #include "flasher/flasher_log.cpp"
 #include "flasher/flasher_transport.cpp"
 #include "flasher/flasher_security.cpp"
+#include "flasher/trionic_bin.cpp"
 #include "flasher/flasher_engine.cpp"

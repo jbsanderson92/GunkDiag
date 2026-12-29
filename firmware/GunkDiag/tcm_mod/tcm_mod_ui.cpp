@@ -51,6 +51,8 @@ struct TcmModUiState {
     // Narrow dirty-tracking caches (never markDirtyAll on 20 Hz telemetry jitter)
     char     lastRibStr[96]  = "";
     uint32_t lastEcuCardHash = 0UL;
+    uint32_t jobStartMs      = 0UL;
+    bool     wasJobRunning   = false;
     char     titleBuf[36]    = "TCM ADJUSTMENTS";
 };
 
@@ -77,7 +79,7 @@ constexpr int TMUI_SUBBAR_H     = 26;                          // 80..106
 
 constexpr int TMUI_QUICK_LIST_Y = TMUI_TAB_Y + TMUI_TAB_H + 3; // 80 (preset bar removed; full 161 px list!)
 constexpr int TMUI_QUICK_VIS_H  = UI_BODY_BOT - TMUI_QUICK_LIST_Y - 1; // 161
-constexpr int TMUI_QUICK_ROW_H  = 50;                                  // 50 px Saab Matte card rows
+constexpr int TMUI_QUICK_ROW_H  = ROW_H;                               // 40 px uniform THEME matte card rows
 constexpr int TMUI_QUICK_ROWS   = 12; // [0]=DEFAULT, [1..9]=params, [10]=Allow >330 Nm, [11]=DEFAULT
 
 constexpr int TMUI_FILES_CARD_Y = 80;
@@ -179,6 +181,15 @@ void tcmModUiStartRoot(const VehicleStateSnapshot& st) {
     (void)tcmModAutoLoadInitial();
     curFrame().selectedIdx = 0;
     curFrame().scrollPx    = 0.0f;
+}
+
+void tcmModUiCloseInProcess() {
+    tcmModFreeWorkspace();
+    if (s_tmuiPtr) {
+        s_tmuiPtr->~TcmModUiState();
+        heap_caps_free(s_tmuiPtr);
+        s_tmuiPtr = nullptr;
+    }
 }
 
 int tcmModUiItemCount(ScreenId scr) {
@@ -935,16 +946,28 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
             }
         }
 
-        // Center Footer Dock: [FLASH 64KB CAL TO TCM] -> opens 2-step confirmation modal!
+        // Center Footer Dock: [FLASH 64KB CAL TO TCM] -> guided pre-flight check + Step 3/5 Safety Checkpoint modal!
         if (tmuiHit(x, y, 90, TMUI_DOCK_Y, 300, TMUI_DOCK_H)) {
             TcmEcuLiveSnapshot es{};
             tcmModCopyEcuSnapshot(es);
             if (!ws || !ws->calLoaded || !ws->calInfo.validMagic) {
-                showToast("LOAD A VALID 64KB CAL FIRST", 2000UL);
+                showToast("STEP 1/5: LOAD OR BACKUP 64KB CAL FIRST", 2200UL);
+                return;
+            }
+            if (!st.c1LinkOk && !es.benchHarnessOverride) {
+                showToast("STEP 2/5: CONNECT GUNK DONGLE TO OBD-II", 2400UL);
+                return;
+            }
+            if (st.rpm > 0U || st.speedKph10 > 0U) {
+                showToast("STEP 2/5: TURN ENGINE OFF (0 RPM, PARK)", 2400UL);
+                return;
+            }
+            if (!es.benchHarnessOverride && st.batteryMv > 0U && st.batteryMv < 11800U) {
+                showToast("STEP 2/5: BATTERY < 11.8V (CONNECT CHARGER)", 2500UL);
                 return;
             }
             if (!es.identValid || strcmp(es.liveOsPn, "--") == 0) {
-                showToast("RUN BACKUP LIVE TCM OR VERIFY FIRST", 2000UL);
+                showToast("STEP 2/5: TAP [BACKUP LIVE TCM] FIRST", 2200UL);
                 return;
             }
             if (strcmp(es.liveOsPn, ws->calInfo.osPn) != 0) {
@@ -1063,6 +1086,12 @@ void tcmModUiTick(ScreenId scr, uint32_t nowMs, const VehicleStateSnapshot& st) 
     // Live ECU / Telemetry narrow dirty tracking (strcmp on formatted ribbon + narrow Y bands; NEVER markDirtyAll!)
     TcmEcuLiveSnapshot es{};
     tcmModCopyEcuSnapshot(es);
+    if (es.jobRunning && !u.wasJobRunning) {
+        u.wasJobRunning = true;
+        u.jobStartMs    = nowMs;
+    } else if (!es.jobRunning && u.wasJobRunning) {
+        u.wasJobRunning = false;
+    }
     if (u.flashModalOpen) {
         char modalRib[40];
         snprintf(modalRib, sizeof(modalRib), "%u|%u", static_cast<unsigned>(st.batteryMv / 10U), static_cast<unsigned>(es.seq));
@@ -1238,11 +1267,9 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
             const bool isToggle = (r == 7 || r == 10);
             const int lblX = sel ? 18 : 16;
             const int lblMaxW = isToggle ? 364 : 246;
-            const lgfx::IFont* lf = (c.textWidth(lbl, &g_font30) <= lblMaxW)
-                                        ? static_cast<const lgfx::IFont*>(&g_font30)
-                                        : ((c.textWidth(lbl, &g_font24) <= lblMaxW)
-                                               ? static_cast<const lgfx::IFont*>(&g_font24)
-                                               : static_cast<const lgfx::IFont*>(&fonts::Font2));
+            const lgfx::IFont* lf = (c.textWidth(lbl, &g_font24) <= lblMaxW)
+                                        ? static_cast<const lgfx::IFont*>(&g_font24)
+                                        : static_cast<const lgfx::IFont*>(&fonts::Font2);
             c.setTextDatum(ML_DATUM);
             c.setTextColor((r == 10 && ws && ws->allowOver330Nm) ? COL_AMBER : (sel ? p.bright : p.primary));
             c.drawString(lbl, lblX, ry + TMUI_QUICK_ROW_H / 2, lf);
@@ -1643,24 +1670,51 @@ void tmuiDrawEcuTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorkspac
         c.drawString(vbatStr, ICM_LCD_WIDTH - 14, TMUI_SUBBAR_Y + 12, &fonts::Font2);
     }
 
-    // 2. ECU Identity, Progress & Bench Override Card (y = 108..162)
+    // 2. Guided 5-Step ECU Identity, Stage Progress, ETA & Bench Override Card (y = 108..162)
     if (c.intersectsY(108, 54)) {
         const uint32_t hairline = uiBlendRgb(0x2D3843UL, p.line, 110U);
         const uint32_t bdCol    = es.jobRunning ? COL_CYAN : (es.dryRunPassed ? COL_EMERALD : hairline);
         c.fillRoundRect(8, 108, ICM_LCD_WIDTH - 16, 54, 5, uiBlendRgb(0x10161CUL, p.panel, 88U));
         c.drawRoundRect(8, 108, ICM_LCD_WIDTH - 16, 54, 5, bdCol);
 
-        char idLine[56];
-        if (es.detectedTxId != 0U) {
-            snprintf(idLine, sizeof(idLine), "0x%03X OS:%s CAL:%s DTC:%u",
-                     es.detectedTxId, es.liveOsPn, es.liveCalPn, static_cast<unsigned>(es.dtcCount));
+        const bool preflightOk = (st.c1LinkOk || es.benchHarnessOverride) &&
+                                 (st.rpm == 0U && st.speedKph10 == 0U) &&
+                                 (es.benchHarnessOverride || st.batteryMv == 0U || st.batteryMv >= 11800U);
+        const bool osReady     = ws && ws->calLoaded && es.identValid &&
+                                 (strcmp(es.liveOsPn, ws->calInfo.osPn) == 0);
+
+        char idLine[68];
+        if (es.jobRunning) {
+            const char* stg = (es.progressPct < 10U) ? "1.AUTH"
+                            : (es.progressPct < 22U) ? "2.ERASE"
+                            : (es.progressPct < 94U) ? "3.WRITE" : "4.VERIFY";
+            uint32_t etaSec = 0UL;
+            const uint32_t elMs = (u.jobStartMs != 0UL && nowMs > u.jobStartMs) ? (nowMs - u.jobStartMs) : 0UL;
+            if (es.progressPct >= 15U && es.progressPct < 99U && elMs >= 600UL) {
+                etaSec = ((elMs * (100UL - es.progressPct)) / es.progressPct) / 1000UL;
+                snprintf(idLine, sizeof(idLine), "STEP 4/5 [%s] %u%%  \xC2\xB7  ETA %02lu:%02lu",
+                         stg, static_cast<unsigned>(es.progressPct),
+                         static_cast<unsigned long>(etaSec / 60UL), static_cast<unsigned long>(etaSec % 60UL));
+            } else {
+                snprintf(idLine, sizeof(idLine), "STEP 4/5 [%s] %u%%",
+                         stg, static_cast<unsigned>(es.progressPct));
+            }
+        } else if (es.lastJob == TCM_JOB_FLASH_CAL && es.lastJobOk) {
+            snprintf(idLine, sizeof(idLine), "STEP 5/5 DONE \xC2\xB7 Clear DTCs & Key OFF 10s");
+        } else if (!ws || !ws->calLoaded) {
+            snprintf(idLine, sizeof(idLine), "STEP 1/5: Select Cal in FILES or Backup TCM");
+        } else if (!preflightOk || !osReady) {
+            snprintf(idLine, sizeof(idLine), "STEP 2/5: %s",
+                     !es.identValid ? "Tap [BACKUP LIVE TCM] to ID" : (osReady ? "Check 11.8V / 0 RPM" : "OS PN Mismatch!"));
         } else {
-            snprintf(idLine, sizeof(idLine), "TCM: AUTO 7E1/7E2 · CAL OS:%s",
-                     (ws && ws->calLoaded) ? ws->calInfo.osPn : "--");
+            snprintf(idLine, sizeof(idLine), "STEP 3/5 READY \xC2\xB7 OS %s \xC2\xB7 DTC:%u",
+                     es.liveOsPn, static_cast<unsigned>(es.dtcCount));
         }
+        c.setClipRect(12, 110, 342, 20);
         c.setTextDatum(ML_DATUM);
         c.setTextColor(p.bright);
         c.drawString(idLine, 14, 120, &fonts::Font2);
+        c.clearClipRect();
 
         // Bench Harness Override pill (STRICTLY disabled when 0x110 / 0x7E8 vehicle ECM traffic is seen)
         const bool ecmPresent = es.ecmTrafficDetected || tcmModEcmVehicleTrafficSeen();
@@ -1749,7 +1803,7 @@ void tmuiDrawFlashConfirmModal(StripCanvas& c, const TcmModUiState& u, const Tcm
 
     c.setTextDatum(MC_DATUM);
     c.setTextColor(COL_AMBER);
-    c.drawString("FLASH 64KB CAL TO SH7055 TCM?", ICM_LCD_WIDTH / 2, T2_MODAL_Y + 22, &g_font24);
+    c.drawString("STEP 3/5 \xC2\xB7 SAFETY CHECKPOINT (64KB TCM)", ICM_LCD_WIDTH / 2, T2_MODAL_Y + 22, &g_font24);
 
     char l1[64], l2[64], l3[64];
     snprintf(l1, sizeof(l1), "ECU 0x%03X OS:%s == CAL OS:%s (CAL %s%s)",

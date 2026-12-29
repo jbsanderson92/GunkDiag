@@ -23,6 +23,7 @@ static constexpr uint32_t TCM_AW55_CAL_SIZE         = 0x00010000UL; // 65,536 B
 static constexpr uint32_t TCM_AW55_GBF_HDR_LEN      = 0x00000014UL; // 20 B
 static constexpr uint32_t TCM_AW55_GBF_HDR_WIRE_ADDR= 0x0006FFECUL; // 0x070000 - 0x14
 static constexpr uint32_t TCM_AW55_GBF_TOTAL_SIZE   = TCM_AW55_CAL_SIZE + TCM_AW55_GBF_HDR_LEN; // 65,556 B
+static constexpr uint32_t TCM_AW55_UNIFIED_512K_SIZE= 0x00080000UL; // 524,288 B unified SH7055 ROM
 static constexpr uint32_t TCM_AW55_MAGIC_BE         = 0x12345678UL;
 
 // Disabled curve sentinel threshold (5256 = 0x1488, 5300 = 0x14B4 -> never shift/lock)
@@ -101,6 +102,12 @@ enum TcmModPreset : uint8_t {
     TCM_PRESET_CUSTOM     = 3
 };
 
+enum TcmTargetDriveMode : uint8_t {
+    TCM_TARGET_NORMAL_ONLY      = 0, // Normal Only (No Sport Button — Default): adjust 0x94C4 + 0x9DC4 ONLY
+    TCM_TARGET_ALWAYS_ON_SPORT  = 1, // Always-On Sport: copy OEM Sport (0xA004) -> Normal (0x94C4 + 0x9DC4) baseline
+    TCM_TARGET_NORMAL_AND_SPORT = 2  // Normal + Sport Both: dual-family scaling
+};
+
 enum TcmCurveGroup : uint8_t {
     TCM_CGRP_NORMAL = 0,   // Normal shift family (0x94C4 + 0x9DC4)
     TCM_CGRP_SPORT  = 1,   // Sport shift family  (0xA004..0xA6C4)
@@ -137,8 +144,9 @@ struct TcmPointOverrides {
 };
 
 struct TcmModParams {
-    TcmModPreset preset;
-    int8_t       cruiseShiftPct;     // -15 .. +25 (%) on Normal 0-50% pedal (0x94C4 + 0x9DC4)
+    TcmModPreset       preset;
+    TcmTargetDriveMode targetMode;     // Drive Mode Target (Normal Only / Always-On Sport / Both / Winter)
+    int8_t             cruiseShiftPct; // -15 .. +25 (%) on Normal 0-50% pedal (0x94C4 + 0x9DC4)
     int8_t       sportShiftPct;      // -10 .. +30 (%) on Sport  0-60% pedal (0xA004..0xA6C4)
     uint16_t     wotShiftRpm;        // 0 = Stock WOT curve, or 5800 .. 6400 RPM (50 RPM steps)
     uint16_t     maxRpmCap;          // 5800 .. 6400 RPM (default 6200, hard ceiling 6500)

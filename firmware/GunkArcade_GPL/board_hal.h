@@ -30,9 +30,12 @@ static constexpr int16_t GD_TOP_BAR_H = 28;
 
 bool        boardHalInit();
 bool        boardHalEnsureSd();
+bool        boardHalReprobeSdNow();
 void        boardHalUnmountSd();
 bool        boardHalSdMounted();
 fs::FS&     boardHalSdFs();
+size_t      boardHalSdReadChunked(fs::File& f, uint8_t* dst, size_t len);
+size_t      boardHalSdWriteChunked(fs::File& f, const uint8_t* src, size_t len);
 void        boardHalPushRect565(int16_t x, int16_t y, int16_t w, int16_t h, const uint16_t* be565);
 void        boardHalFillRect565(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t be565Color);
 void        boardHalSetBacklight(uint8_t pct0to100);
@@ -49,5 +52,8 @@ bool        boardHalReadTouch(int16_t& outX, int16_t& outY);
 const char* boardHalName();
 const char* boardHalTouchName();
 bool        boardHalPmicReady();
+bool        boardHalI2cProbe7(uint8_t addr7);
+bool        boardHalI2cWriteReg8(uint8_t addr7, uint8_t reg, uint8_t val);
+bool        boardHalI2cReadReg8(uint8_t addr7, uint8_t reg, uint8_t* dst, size_t len);
 
 #endif // GUNKDIAG_BOARD_HAL_H_

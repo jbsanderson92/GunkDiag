@@ -174,13 +174,58 @@ void writeCurveYValues(uint8_t* workCal64k, uint32_t curveOff, const TcmDecodedC
     }
 }
 
+// Evaluates active (< 5200) points of srcCurve at target xQ88 using piecewise-linear interpolation.
+// Returns false if srcCurve has zero active points.
+bool sampleActiveCurveAtX(const TcmDecodedCurve& src, uint16_t targetXQ88, uint16_t& outYNout) {
+    uint8_t actIdx[TCM_CURVE_MAX_PTS]{};
+    uint8_t actCnt = 0U;
+    for (uint8_t i = 0U; i < src.count; i++) {
+        if (!src.isSentinel[i] && src.yNout[i] < TCM_AW55_SENTINEL_MIN) {
+            actIdx[actCnt++] = i;
+        }
+    }
+    if (actCnt == 0U) return false;
+
+    const uint8_t firstI = actIdx[0];
+    if (targetXQ88 <= src.xQ88[firstI] || actCnt == 1U) {
+        outYNout = src.yNout[firstI];
+        return true;
+    }
+    const uint8_t lastI = actIdx[actCnt - 1U];
+    if (targetXQ88 >= src.xQ88[lastI]) {
+        outYNout = src.yNout[lastI];
+        return true;
+    }
+    for (uint8_t k = 0U; k + 1U < actCnt; k++) {
+        const uint8_t i0 = actIdx[k];
+        const uint8_t i1 = actIdx[k + 1U];
+        const uint16_t x0 = src.xQ88[i0];
+        const uint16_t x1 = src.xQ88[i1];
+        if (targetXQ88 >= x0 && targetXQ88 <= x1) {
+            if (x1 == x0) {
+                outYNout = src.yNout[i0];
+            } else {
+                const float t = static_cast<float>(targetXQ88 - x0) / static_cast<float>(x1 - x0);
+                const float y = static_cast<float>(src.yNout[i0]) * (1.0f - t) +
+                                static_cast<float>(src.yNout[i1]) * t;
+                outYNout = static_cast<uint16_t>(clampInt(static_cast<int>(lroundf(y)), 60, static_cast<int>(TCM_AW55_ACTIVE_Y_CAP)));
+            }
+            return true;
+        }
+    }
+    outYNout = src.yNout[lastI];
+    return true;
+}
+
 void rebuildShiftFamily(const uint8_t* baseCal64k, uint8_t* workCal64k, uint32_t famOff,
+                        uint32_t srcBaseFamOff, bool winterLowPedalBlend,
                         int lowWindowPctMax, int shiftScalePct, uint16_t wotRpmTarget,
                         uint16_t effMaxRpmCap, const uint16_t ratiosX1000[5],
                         const int16_t (*optCurveDeltas)[TCM_CURVE_MAX_PTS],
                         TcmRebuildStats& stats) {
     // Check if this family has ANY edit requested; if completely untouched, keep exact OEM bytes!
-    bool anyDelta = (shiftScalePct != 0) || (wotRpmTarget >= 5800U);
+    const bool copyCrossFamily = (srcBaseFamOff != 0UL && srcBaseFamOff != famOff);
+    bool anyDelta = copyCrossFamily || (shiftScalePct != 0) || (wotRpmTarget >= 5800U);
     if (!anyDelta && optCurveDeltas != nullptr) {
         for (uint8_t c = 0U; c < 8U && !anyDelta; c++) {
             for (uint8_t p = 0U; p < TCM_CURVE_MAX_PTS; p++) {
@@ -200,19 +245,60 @@ void rebuildShiftFamily(const uint8_t* baseCal64k, uint8_t* workCal64k, uint32_t
         tcmDecodeCurve(baseCal64k, baseCal64k, famOff + static_cast<uint32_t>(g) * TCM_CURVE_BYTES, up[g]);
         tcmDecodeCurve(baseCal64k, baseCal64k, famOff + static_cast<uint32_t>(7U - g) * TCM_CURVE_BYTES, dn[g]);
 
+        TcmDecodedCurve srcUp{}, srcDn{};
+        if (copyCrossFamily) {
+            tcmDecodeCurve(baseCal64k, baseCal64k, srcBaseFamOff + static_cast<uint32_t>(g) * TCM_CURVE_BYTES, srcUp);
+            tcmDecodeCurve(baseCal64k, baseCal64k, srcBaseFamOff + static_cast<uint32_t>(7U - g) * TCM_CURVE_BYTES, srcDn);
+        }
+
         for (uint8_t pt = 0U; pt < up[g].count; pt++) {
             if (up[g].isSentinel[pt]) continue; // NEVER touch disabled sentinels >= 5200
+            uint16_t effBaseY = up[g].yNout[pt];
+            if (copyCrossFamily) {
+                uint16_t sampledY = 0U;
+                const bool haveSrc = sampleActiveCurveAtX(srcUp, up[g].xQ88[pt], sampledY);
+                if (winterLowPedalBlend) {
+                    // Winter / Snow Mode: apply 0x9944 low-pedal schedule (<=55%), smoothly blend 55..75%, preserve >=75% WOT kickdown
+                    const uint8_t pct = up[g].pedalPct[pt];
+                    if (pct < 75U) {
+                        const float wWinter = (pct <= 55U) ? 1.0f : (static_cast<float>(75U - pct) / 20.0f);
+                        const float winterTarget = haveSrc ? static_cast<float>(sampledY)
+                                                           : (static_cast<float>(effBaseY) * 0.92f);
+                        const float blended = winterTarget * wWinter + static_cast<float>(effBaseY) * (1.0f - wWinter);
+                        effBaseY = static_cast<uint16_t>(clampInt(static_cast<int>(lroundf(blended)), 60, static_cast<int>(TCM_AW55_ACTIVE_Y_CAP)));
+                    }
+                } else if (haveSrc) {
+                    effBaseY = sampledY;
+                }
+            }
             const int16_t d = optCurveDeltas ? optCurveDeltas[g][pt] : 0;
             up[g].yNout[pt] = static_cast<uint16_t>(computeTargetShiftY(
-                up[g].yNout[pt], up[g].pedalPct[pt], lowWindowPctMax, shiftScalePct,
+                effBaseY, up[g].pedalPct[pt], lowWindowPctMax, shiftScalePct,
                 wotRpmTarget, g, false, ratiosX1000, d));
         }
 
         for (uint8_t pt = 0U; pt < dn[g].count; pt++) {
             if (dn[g].isSentinel[pt]) continue;
+            uint16_t effBaseY = dn[g].yNout[pt];
+            if (copyCrossFamily) {
+                uint16_t sampledY = 0U;
+                const bool haveSrc = sampleActiveCurveAtX(srcDn, dn[g].xQ88[pt], sampledY);
+                if (winterLowPedalBlend) {
+                    const uint8_t pct = dn[g].pedalPct[pt];
+                    if (pct < 75U) {
+                        const float wWinter = (pct <= 55U) ? 1.0f : (static_cast<float>(75U - pct) / 20.0f);
+                        const float winterTarget = haveSrc ? static_cast<float>(sampledY)
+                                                           : (static_cast<float>(effBaseY) * 0.90f);
+                        const float blended = winterTarget * wWinter + static_cast<float>(effBaseY) * (1.0f - wWinter);
+                        effBaseY = static_cast<uint16_t>(clampInt(static_cast<int>(lroundf(blended)), 60, static_cast<int>(TCM_AW55_ACTIVE_Y_CAP)));
+                    }
+                } else if (haveSrc) {
+                    effBaseY = sampledY;
+                }
+            }
             const int16_t d = optCurveDeltas ? optCurveDeltas[7U - g][pt] : 0;
             dn[g].yNout[pt] = static_cast<uint16_t>(computeTargetShiftY(
-                dn[g].yNout[pt], dn[g].pedalPct[pt], lowWindowPctMax, shiftScalePct,
+                effBaseY, dn[g].pedalPct[pt], lowWindowPctMax, shiftScalePct,
                 wotRpmTarget, g, true, ratiosX1000, d));
         }
     }
@@ -587,8 +673,9 @@ bool tcmParseCalibrationImage(const uint8_t* rawBuf, size_t rawLen,
         gbfHdr = rawBuf;
         calSrc = rawBuf + TCM_AW55_GBF_HDR_LEN;
     } else {
-        char tmp[48];
-        snprintf(tmp, sizeof(tmp), "BAD SIZE %lu B (NEED 65536/65556)", static_cast<unsigned long>(rawLen));
+        char tmp[80];
+        snprintf(tmp, sizeof(tmp), "STRICT 64KB CAL-ONLY: GOT %lu B (NEED 65,536B .BIN OR 65,556B .GBF)",
+                 static_cast<unsigned long>(rawLen));
         setErr(errBuf, errCap, tmp);
         return false;
     }
@@ -678,6 +765,7 @@ void tcmBuildGbfHeader20(const TcmCalHeaderInfo& info,
 void tcmInitStockParams(TcmModParams& p, const uint8_t* baseCal64k) {
     memset(&p, 0, sizeof(p));
     p.preset            = TCM_PRESET_STOCK;
+    p.targetMode        = TCM_TARGET_NORMAL_ONLY;
     p.cruiseShiftPct    = 0;
     p.sportShiftPct     = 0;
     p.wotShiftRpm       = 0U;    // 0 = unmodified stock WOT RPM points
@@ -701,11 +789,13 @@ void tcmInitStockParams(TcmModParams& p, const uint8_t* baseCal64k) {
 void tcmApplyPresetParams(TcmModPreset preset, TcmModParams& p,
                           const uint8_t* baseCal64k,
                           TcmPointOverrides* optClearedOverrides) {
+    const TcmTargetDriveMode savedTarget = p.targetMode;
     const uint8_t savedAuxIdx  = p.selectedAuxIdx;
     const uint8_t savedAuxMask = p.auxShiftSyncMask;
     const bool    savedSyncTcc = p.syncAuxTcc;
 
     tcmInitStockParams(p, baseCal64k);
+    p.targetMode       = (savedTarget <= TCM_TARGET_NORMAL_AND_SPORT) ? savedTarget : TCM_TARGET_NORMAL_ONLY;
     p.selectedAuxIdx   = (savedAuxIdx < TCM_AUX_SHIFT_COUNT) ? savedAuxIdx : 0U;
     p.auxShiftSyncMask = savedAuxMask;
     p.syncAuxTcc       = savedSyncTcc;
@@ -734,16 +824,16 @@ void tcmApplyPresetParams(TcmModPreset preset, TcmModParams& p,
             break;
 
         case TCM_PRESET_SPORT_STG1:
-            // Stage-1 B207R / Aero: +12% Cruise, +20% Sport, 6250 RPM WOT,
-            // +5 km/h later TCC lockup, 370/410 Nm torque limiters, -20% Sentronic manual down/upshift freedom
-            p.cruiseShiftPct    = 12;
-            p.sportShiftPct     = 20;
-            p.wotShiftRpm       = 6250U;
-            p.maxRpmCap         = 6350U;
-            p.tccLockOffsetKph  = 5;
-            p.torqueCapLowNm    = 370U;
-            p.torqueCapHighNm   = 410U;
-            p.sentronicFloorPct = -20;
+            // OEM+ Touring (2003-2006 B207 OEM-safe touring calibration — zero Stage 1 over-torque):
+            // +9% Cruise, +15% Sport alertness, 6150 RPM WOT, -5 km/h highway TCC lockup, 340/350 Nm OEM caps
+            p.cruiseShiftPct    = 9;
+            p.sportShiftPct     = 15;
+            p.wotShiftRpm       = 6150U;
+            p.maxRpmCap         = 6250U;
+            p.tccLockOffsetKph  = -5;
+            p.torqueCapLowNm    = 340U;
+            p.torqueCapHighNm   = 350U;
+            p.sentronicFloorPct = -12;
             break;
 
         case TCM_PRESET_CUSTOM:
@@ -755,7 +845,8 @@ void tcmApplyPresetParams(TcmModPreset preset, TcmModParams& p,
 bool tcmParamsAreStock(const TcmModParams& p, const uint8_t* baseCal64k, const TcmPointOverrides* ov) {
     TcmModParams stk{};
     tcmInitStockParams(stk, baseCal64k);
-    if (p.cruiseShiftPct != 0 || p.sportShiftPct != 0 || p.wotShiftRpm != 0U ||
+    if (p.targetMode != TCM_TARGET_NORMAL_ONLY ||
+        p.cruiseShiftPct != 0 || p.sportShiftPct != 0 || p.wotShiftRpm != 0U ||
         p.tccLockOffsetKph != 0 || p.sentronicFloorPct != 0 ||
         p.torqueCapLowNm != stk.torqueCapLowNm || p.torqueCapHighNm != stk.torqueCapHighNm) {
         return false;
@@ -854,22 +945,41 @@ bool tcmRebuildWorkCalibration(const uint8_t* baseCal64k, uint8_t* workCal64k,
         }
     }
 
-    // 3. Normal Drive Shift Schedules: 0x94C4 + Alt Normal 0x9DC4 (Cruise 0-50% + WOT 70-100%)
+    // 3. Normal Drive Shift Schedules: 0x94C4 + Alt Normal 0x9DC4
+    //    Target Drive Mode controls baseline copy & whether OEM Sport (0xA004..0xA6C4) is touched:
+    //      - TCM_TARGET_NORMAL_ONLY:      Normal (0x94C4 + 0x9DC4) ONLY; Sport untouched unless manual sportOv
+    //      - TCM_TARGET_ALWAYS_ON_SPORT:  Copy OEM Sport (0xA004) -> Normal (0x94C4 + 0x9DC4) baseline + deltas + clamps
+    //      - TCM_TARGET_NORMAL_AND_SPORT: Dual-family scaling on both Normal and Sport
+    //      - TCM_TARGET_WINTER_MODE:      Copy Winter (0x9944) low-pedal schedule -> Normal (preserving kickdown & clamps)
     const int16_t (*normOv)[TCM_CURVE_MAX_PTS]  = optOverrides ? optOverrides->normDelta  : nullptr;
     const int16_t (*sportOv)[TCM_CURVE_MAX_PTS] = optOverrides ? optOverrides->sportDelta : nullptr;
     const int16_t (*tccOv)[TCM_CURVE_MAX_PTS]   = optOverrides ? optOverrides->tccDelta   : nullptr;
 
+    uint32_t normSrcFamOff   = 0UL;
+    int      normLowWinPct   = 50;
+    if (params.targetMode == TCM_TARGET_ALWAYS_ON_SPORT) {
+        normSrcFamOff = TCM_OFF_SHIFT_SPORT_0;
+        normLowWinPct = 60;
+    }
+
     rebuildShiftFamily(baseCal64k, workCal64k, TCM_OFF_SHIFT_NORM_A,
-                       50, params.cruiseShiftPct, params.wotShiftRpm,
+                       normSrcFamOff, false,
+                       normLowWinPct, params.cruiseShiftPct, params.wotShiftRpm,
                        effMaxRpm, info.gearRatioX1000, normOv, outStats);
     rebuildShiftFamily(baseCal64k, workCal64k, TCM_OFF_SHIFT_NORM_B,
-                       50, params.cruiseShiftPct, params.wotShiftRpm,
+                       normSrcFamOff, false,
+                       normLowWinPct, params.cruiseShiftPct, params.wotShiftRpm,
                        effMaxRpm, info.gearRatioX1000, normOv, outStats);
 
-    // 4. Sport / Dynamic Shift Schedules: sync all 4 families (0xA004, 0xA244, 0xA484, 0xA6C4)
+    // 4. Sport / Dynamic Shift Schedules (0xA004..0xA6C4):
+    //    Scaled by sliders/presets ONLY in TCM_TARGET_NORMAL_AND_SPORT; in No-Sport-Button modes,
+    //    pass 0% / 0 WOT so 0xA004..0xA6C4 stay stock unless user manually dragged a Sport cell!
+    const int      effSportPct = (params.targetMode == TCM_TARGET_NORMAL_AND_SPORT) ? static_cast<int>(params.sportShiftPct) : 0;
+    const uint16_t effSportWot = (params.targetMode == TCM_TARGET_NORMAL_AND_SPORT) ? params.wotShiftRpm : 0U;
     for (uint8_t s = 0U; s < 4U; s++) {
         rebuildShiftFamily(baseCal64k, workCal64k, kSportFamilyOffsets[s],
-                           60, params.sportShiftPct, params.wotShiftRpm,
+                           0UL, false,
+                           60, effSportPct, effSportWot,
                            effMaxRpm, info.gearRatioX1000, sportOv, outStats);
     }
 
@@ -877,6 +987,7 @@ bool tcmRebuildWorkCalibration(const uint8_t* baseCal64k, uint8_t* workCal64k,
     for (uint8_t a = 0U; a < TCM_AUX_SHIFT_COUNT; a++) {
         if ((params.auxShiftSyncMask & static_cast<uint8_t>(1U << a)) != 0U) {
             rebuildShiftFamily(baseCal64k, workCal64k, kAuxShiftOffsets[a],
+                               0UL, false,
                                50, params.cruiseShiftPct, params.wotShiftRpm,
                                effMaxRpm, info.gearRatioX1000, nullptr, outStats);
         }

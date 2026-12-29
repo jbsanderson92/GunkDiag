@@ -1,77 +1,75 @@
-# GunkDiag™ — Gunk Diagnostics
+> [!CAUTION]
+> **PRE-CAR VERIFICATION BUILD (v2.4.6) — LIVE IN-VEHICLE RE-TESTING STILL REQUIRED**  
+> Offline Ghidra disassembly, hard bootloader-whitelist (`verifyNoBootloaderOverlap`), 3-stage Stock-First CRCs, and automated bench `--selftest` (`14/14` suites) have passed, **live in-car re-testing is still pending** before daily-driver reliance. Always connect a **`12.5–14.2 V` regulated battery maintainer**, use a **verified wired USB-C OTG cable** (Bluetooth flashing is hard-blocked), and save full **`93LC66A` / ECU backups** first. See [`CLEAN_ROOM_AND_SAFETY.md`](CLEAN_ROOM_AND_SAFETY.md).
 
-**Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC. All Commercial Rights Reserved.**  
-**License:** [`PolyForm Noncommercial License 1.0.0`](LICENSE.md) (`ota_0` Firmware) · [`GPL-2.0-or-later`](THIRD_PARTY_NOTICES.md) (`ota_1` Standalone `GunkArcade_GPL`) · [`CC BY-NC-SA 4.0`](LICENSE.md) (Hardware Documentation)
+# GunkDiag™ — 3.5" Touchscreen Saab Diagnostic, Zero-DTC Module Suite & Open-Source Arcade Handheld (v2.4.6)
 
----
+[![Pre-Release: v2.4.6-pretest](https://img.shields.io/badge/Pre--Release-v2.4.6--pretest-F59E0B?style=for-the-badge)](https://github.com/jbsanderson92/GunkDiag/releases/tag/v2.4.6-pretest)
+[![ESP32-C6 Dongle: GunkDong v2.4.6](https://img.shields.io/badge/ESP32--C6%20Dongle-GunkDong%20v2.4.6-0EA5A0?style=for-the-badge)](https://github.com/jbsanderson92/GunkDong)
+[![Windows Studio: GunkDongleStudio v2.4.6](https://img.shields.io/badge/Windows%20Studio-GunkDongleStudio%20v2.4.6-14B866?style=for-the-badge)](https://github.com/jbsanderson92/GunkDongleStudio)
+[![app0 License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/app0-PolyForm%20Noncommercial%201.0.0-8B0000?style=for-the-badge)](LICENSE.md)
+[![app1 Arcade: GPL-2.0 / BSD / MIT](https://img.shields.io/badge/app1%20Arcade-GPL--2.0%20%2F%20BSD%20%2F%20MIT-2E5A88?style=for-the-badge)](THIRD_PARTY_LICENSES.md)
 
-## Overview
+**Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC. All Commercial Rights Reserved.**
 
-**GunkDiag™ (`Gunk Diagnostics™`)** is a pixel-accurate `480×320` capacitive-touch Saab Matte (`ICM67`) diagnostic, live-telemetry, variant-coding, module-flashing, and retro-arcade handheld suite engineered for Saab (`9440` / `9600` / `9400`) and GMLAN platforms.
-
-Unlike an in-dash ICM2 replacement, **GunkDiag™** operates strictly as a plug-in OBD-II diagnostic client (with zero SID-HPD stream and zero ICM2/head-unit CAN spoofing). Both supported display targets run **100% batteryless over 5 V USB-C** and pair directly over USB OTG Host with **[`GunkDong™`](https://github.com/jbsanderson92/GunkDong)** (`VID 0x303A`, `PID 0x1001`) using the `COBS_NATIVE` binary wire protocol (`gunkdong_cobs_proto.h`) for simultaneous `500 kbps` P-Bus (`TWAI0`) + `33.333 / 83.333 kbps` SW-CAN I-Bus (`TWAI1` with `12 V` High-Voltage Wake-Up), hardware-timed ISO-TP (`$36` blocks up to `4,095 B`), and OBD Pin 7 / Pin 8 ISO 14230 K-Line diagnostics.
-
----
-
-## Supported Batteryless USB-Powered Handheld Targets
-
-### 1. `Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5` (`ESP32-P4` RISC-V Dual-Core)
-- **Display & Touch:** `3.5"` Sitronix `ST7796` `80 MHz` SPI2 DMA in un-mirrored `480×320` landscape (`0xB6 = {0x80, 0x22, 0x3B}`, `MADCTL = 0xE8` USB-C left / `0x28` 180° flip) + `FT6336` (`0x38`) 5-point capacitive touch (`SDA=GPIO7, SCL=GPIO8`).
-- **Batteryless 5 V USB-C Power & OTG Setup:**
-  - Leave the `3.7 V` Li-Ion battery connector unplugged for pure USB operation.
-  - At boot, `GunkDiag` configures the onboard `AXP2101` PMIC (`0x34`) + `TCA9554` (`0x20`) for batteryless `5 V` USB power (`2000 mA` input limit, battery/TS halts disabled, `3.3 V` rails active immediately) and holds `GPIO54` (`ESP32-C6` wireless reset) `LOW`.
-  - Power/flash through the **`UART-C`** port and plug **`GunkDong™`** into the **`USB-OTG`** High-Speed Type-C port.
-- **MicroSD:** 4-bit SDIO 3.0 (`CLK=43, CMD=44, D0..D3=39,40,41,42`, internal `LDO_VO4` + `GPIO45` power gate).
-- **FQBN:** `esp32:esp32:esp32p4:FlashSize=16M,PartitionScheme=custom,PSRAM=enabled,ChipVariant=postv3,CDCOnBoot=default`
-- **Prebuilt 16 MB Merged Release (`0x0`, `ota_0` + `ota_1`):** `releases/gunkdiag_p4_ws35_public.merged.bin`
-  ```bash
-  esptool --chip esp32p4 --port COMx --baud 921600 write_flash 0x0 releases/gunkdiag_p4_ws35_public.merged.bin
-  ```
-
-### 2. `ES3C35P` (`ESP32-S3` `3.5"` QSPI Capacitive Touch Handheld)
-- **Display & Touch:** `3.5"` `ST77922` `40 MHz` Quad-SPI (`SCK=12, D0..D3=11,13,14,9, CS=10, BL=41`) in `480×320` landscape + `ST7123` (`0x55`) 5-point I2C touch (`SDA=38, SCL=39, INT=47, RST=48`).
-- **MicroSD:** 4-bit SDMMC (`CLK=5, CMD=4, D0..D3=6,7,2,3`).
-- **FQBN:** `esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=custom,PSRAM=opi,CDCOnBoot=cdc,USBMode=default`
-- **Prebuilt 16 MB Merged Release (`0x0`, `ota_0` + `ota_1`):** `releases/gunkdiag_s3_es3c35p_public.merged.bin`
-  ```bash
-  esptool --chip esp32s3 --port COMx --baud 921600 write_flash 0x0 releases/gunkdiag_s3_es3c35p_public.merged.bin
-  ```
+**GunkDiag™ v2.4.6** is a batteryless 5 V USB-C `480×320` capacitive-touch diagnostic, live-gauge, Zero-DTC module customization, `SDM` Airbag Squib `Ω`, `AW55` `OEM+` TCM, and dual-partition open-source Arcade handheld engineered for `1998–2011` Saab vehicles on the **`Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5`** paired over USB-C OTG with **[`GunkDong™`](https://github.com/jbsanderson92/GunkDong)**.
 
 ---
 
-## Handheld Applications & ROM-Less Arcade Suite
+## 1. Complete `GunkDiag™` v2.4.6 Feature Set (Open-Source DIY Edition)
 
-The top `28 px` Saab Matte (`g_font24`) status strip displays live `GunkDong™` attestation (`DONGLE: OFFICIAL` / `DONGLE: DIY` / `CONNECT USB-C`), live vehicle `VBAT`, and real-time `P-BUS` / `I-BUS` link pills above the 7-card `ICM67` **Live Gauges** carousel (`Boost`, `RPM`, `Voltage`, `Coolant`, `Fuel`, `CEL`, `Trionic 8 Live`) and signature `52 px` `< / status capsule / >` bottom dock.
-
-1. **Gunk Diagnostics:** 36-module `/saab_diag/` presence scan, `$1A` identification & live data PIDs, DTC reading/clearing, `$AE` actuator tests, and `$3B` variant coding.
-2. **Quick DTC Sweep:** Clean-room GMLAN `$A9 81` + OBD-II Mode `$03` fault sweep across P-Bus and SW-CAN I-Bus with `RPM == 0` gated `$A4 / $04` fault clearing and automatic MicroSD CSV export.
-3. **CIM Adjustment:** Module marriage/divorce & `$4A/$4B/$4C` presence masks, transponder key & remote learning, `12842079AA` `SCL Delete` ROM package builder, and in-vehicle `$23` NVM shadow backups.
-4. **TCM Adjustments:** `AW55-50SN` (`SH7055` `64 KB` Module 03) shift, lockup, and torque-limiter editor with `330 Nm` safe guard, `[ DEFAULT ]` baseline reset, 4-stage clamps, and `$AE 08 33` shift adaptation reset (`RPM == 0` gated).
-5. **Module Flasher:** Flashes SPS manifest folders and standalone `.gbf` containers from `/FLASHER/` using `GunkDong™` hardware-timed ISO-TP with `11.80 V` `VBAT` pre-flight guard.
-6. **LED Enable:** Clean-room `UEC 0x24F` / `REC 0x249` LED bulb-check setup with `/LIGHTING_BACKUPS/<VIN>_stock_lighting.bin` backup & restore, `AHM 0x25E` / `REC 0x45/0x46` towbar safety guard, and 3-second `$AE` live lamp test monitoring `0x380`.
-7. **Saab WIS, espTECH 32, CAN Logger & Security Vault:** On-device Saab Workshop Information System viewer (`/wis/`), portable C Musashi MC68000 `espTECH 32` host (`/tech2/`), Dual-CAN CSV logger + SLCAN USB passthrough, and PSRAM `/SECURITY/sec_vault.bin` loader with 128-vehicle `/SECURITY/BACKUPS/` manager.
-8. **ROM-Less Game Emulators (`OpenLara`, `DOOM`, `CubeBoy`):** User supplies game data/WADs/ROMs on MicroSD (`/tomb/`, `/doom/`, `/roms/`). Includes PSRAM-backed Save & Backup Manager (`/GAMES/BACKUPS/`), `DOOM` & `OpenLara` touch overlays/cheats, and `CubeBoy`'s 8-slot `01VVAAAA` VBlank WRAM (`$C000-$DFFF`) Touch Hex Keypad `CHEATS` engine with NVS + `/GAMES/CHEATS/` persistence across dual-partition boot handoff. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the `ota_0` (`PolyForm-Noncommercial-1.0.0`) / `ota_1` (`GPL-2.0-or-later` `GunkArcade_GPL`) dual-partition separation.
+1. **`1998–2011` Dual-CAN + Pin 7/8 K-Line 18-ECU Diagnostics & Live Gauges:**
+   - Simultaneous `500 kbps` P-Bus + `33.333 / 83.333 kbps` SW-CAN I-Bus (`12 V` High-Voltage Wake-Up) + OBD Pin 7 / Saab Pin 8 ISO 14230 & KW82 K-Line 18-ECU fault reading, `RPM == 0` gated fault clearing, and 7-card real-time cockpit gauge carousel.
+   - operates strictly as a clean OBD-II client with **zero autonomous head-unit / bus spoofing**.
+2. **`SDM` (`0x250`) Airbag / SRS Live Squib Resistance (`Ω`) & Non-Crash SRS Light Clear:**
+   - Wakes `33.3k` I-Bus (`12 V` HVWU), reads `SDM` `$1A` ID, 3-byte symptom DTCs (`$A9 81`), and live squib resistances (`~1.8–3.6 Ω` Nominal Emerald, `> 4.5 Ω` Open Plug / Clockspring Red, `< 1.3 Ω` Short Amber) across Frontal Stage 1/2, Seat Thorax, Roof Curtain, Belt Pretensioners, and Buckle/Presence.
+   - Requires `RPM == 0` + Ignition `ON`; permanently blocks clearing if `B0051` (`Deployment Commanded`) is latched (zero crash-EEPROM wiping), while clearing non-crash latched SRS faults (`$14` + `$A9 81` re-verify).
+3. **Anti-Brick Wired USB-C Lock, Hard Bootloader Whitelist & 3-Stage Stock-First CRCs:**
+   - **Auto-Preempting `USB` vs `BLE` Transport:** Plugging `GunkDong` into the USB-C OTG port immediately preempts BLE and lights the top-bar **`USB`** badge. All `.gbf` flashes and `93LC66A` writes hard-require `isUsbConnected() == true` (BLE is strictly for Diagnostics, Gauges & `<1s` `$3B F7` option toggles).
+   - **Hard Bootloader Whitelist (`verifyNoBootloaderOverlap`):** Permanently blocks Primary Bootloader ranges across `02_TCM` (`0x000000..0x00FFFF`), `03_CIM` (`0x0FC000..0x0FFFFF`), `05_REC`/`04_UEC` (`0x0000..0x28FF` & `0xF800..0xFFFF`), and `16_ACC` (`0xF000..0xFFFF` / `PPAGE 0x3F` & EEPROM `0x080A..0x0BE6`) before `$28`/`$34`.
+   - **3-Stage Checksum Proof & Stock `93LC66A` Auto-Backup:** Proves CRC math on unmodified stock `.gbf` first (Stage A), independently re-verifies patched RAM + wire `CRC-32` + Studio `SHA-256` parity (Stage B), requires GMLAN `$A2 == 0xE2 0x00` before `$20` reboot + `1,500 ms` `U2105..U2145` cleanup (Stage C), and auto-saves `/GUNKYstuff/BACKUPS/CIM_<VIN>_93LC66A.bin` while keeping Saab's 512-byte `93LC66A` layout 100% stock Tech-2 compatible.
+4. **`Gunk Modules`, `<1s` `$3B F7` `Extra Factory Options` & `AW55` `OEM+` TCM Flasher:**
+   - **`03_CIM` (`12842079AA`):** Pickable **Steering-Wheel `MAUTO` Sentronic (`0x2F0`) Shifters** with live `0x290` wheel-button capture, `M-Gate Auto-Intercept`, and `P0826` mutual-exclusion guard; PyGhidra-verified **`CIM -> AW55 TCM` `Sport` & `Winter` Mode (`0x380`)** + `[Test MIU SPORT/WINTER]`; unplugged-SCL zero-DTC mask with safe ISM coil lifecycle; and toggleable **`No-ICM Clean Delete`**.
+   - **`05_REC` / `04_UEC` / `16_ACC` / `02_TCM`:** 3-mode Smart LED (`Halogen Stock` • `Smart LED` • `Full LED`), `<28 mph` upstream cornering fogs, `3x` CHMSL brake strobe (`0xFE54` gap blanking), `VBAT >= 12.0 V` flap-safe `ACC Start`, and `AW55` `64 KB` (`0x070000..0x07FFFF`) `OEM+` TCM presets.
+5. **5 Trademark-Clean Cockpit Themes & Hardware UX Polish:**
+   - **5 Cockpit Themes (Synced with `GunkDongleStudio`):** `Night Panel Green`, `Blackout AMOLED`, `Gunk Workshop Slate` (Default), `Ice-Block Nordic Blue`, and `Shop Bay Daylight`.
+   - **Zero Top-Bar GRAM Ghosting, 2-Finger `FT6336` (`0x38`) Multi-Touch (`11 B` `Regs 0x02..0x0C`), and Direct `CH343` `GDSYNC` Serial SD Provisioning (`460800`/`921600` baud `CRC-32` + `SHA-256` verified).**
+6. **Separate `app1` (`0x650000`) Open-Source Arcade (`Freedoom` + Porter Credits):**
+   - Built as a completely separate OTA executable (`firmware/GunkArcade_GPL`, **0 bytes** of game code linked into `app0`) with 4 trademark-clean open-source titles and an on-device **`[Credits & Open-Source Licenses]`** viewer:
+     1. **`Freedoom`** (`freedoom1.wad` / `freedoom2.wad` `BSD-3-Clause` pack attached on GitHub Releases as `GunkDiag_Freedoom_SD_Pack.zip`; `ESP-DOOM` engine `GPL-2.0` crediting `id Software`, `Simon Howard / Chocolate Doom`, `ozkl / doomgeneric`, and `Rear Labs rear16`).
+     2. **`OpenLara (.PHD Engine)`** (`BSD-2-Clause` crediting `Timur "XProger" Gagiev` and `alexkid77`).
+     3. **`CubeBoy (8-Bit Handheld)`** (`GPL-2.0` `gnuboy` crediting `Laguna & Gilgamesh`, `Damian M Gryski`, `rofl0r`, and `ducalex / retro-go`).
+     4. **`Gunk City 3D`** (`MIT` crediting `Yousuf Amanuel`).
+   - Full attributions and verbatim license texts: [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) & [`LICENSES/`](LICENSES/).
 
 ---
 
-## MicroSD Card Folder Layout (`FAT32`)
+## 2. `GunkDiag™` — Garage & Independent Shop Edition
 
-Copy [`sdcard_template/`](sdcard_template/) to a `FAT32`-formatted MicroSD card (zero copyrighted ROMs, WADs, or OEM firmware binaries are included):
+Alongside the open-source DIY firmware in this repository, **Sanderson Tech LLC** offers the turnkey **`GunkDiag™ — Garage & Independent Shop Edition`** handheld for Saab specialists, independent repair shops, and automotive locksmiths:
 
-```text
-/
-├── saab_diag/                        # 36 clean-room Saab GMLAN module schemas
-├── FLASHER/                          # User-supplied SPS package folders & .gbf files
-├── TCM_TUNES/                        # AW55-50SN 64 KB .bin / .gbf calibrations & backups
-├── LIGHTING_BACKUPS/                 # Auto-saved <VIN>_stock_lighting.bin UEC/REC backups
-├── SECURITY/                         # User-generated sec_vault.bin & /SECURITY/BACKUPS/
-├── wis/                              # User-supplied Saab WIS database archive
-├── tech2/                            # User-supplied PCMCIA image (tech2.bin)
-├── roms/                             # User-supplied .gb / .gbc ROMs for CubeBoy
-├── saves/                            # CubeBoy .sav SRAM & .rtc MBC3 clock saves
-├── doom/                             # User-supplied .wad files & /doom/saves/
-├── tomb/                             # User-supplied Tomb Raider I data & /tomb/saves/
-└── GAMES/
-    ├── BACKUPS/                      # One-tap timestamped game save backups
-    └── CHEATS/                       # Per-ROM 8-slot 01VVAAAA .cht files (synced with NVS)
+1. **OBD-II Port `CIM` Remanufacturing & Virginization — Zero Disassembly Required:** Reset, virginize, and remarry donor `2003–2011` `9-3` `CIM` modules directly through the OBD-II port without pulling the steering wheel, opening the CIM housing, or desoldering/clipping the `93LC66A` EEPROM.
+2. **Standalone Offline Security Access for Unlimited Vehicles:** Built-in offline security access directly on the handheld for unlimited cars—no laptop, no internet connection, and no online GlobalTIS / TIS2Web security approval required.
+
+---
+
+## 3. Dual-Partition (`app0` + `app1`) Build & Flash Instructions (`Waveshare ESP32-P4 3.5"`)
+
+```powershell
+# 1. Compile app0 (DIY Saab Diagnostics @ 0x10000 — zero game code linked in):
+arduino-cli compile --fqbn esp32:esp32:esp32p4:FlashSize=16M,PartitionScheme=custom,PSRAM=enabled,ChipVariant=postv3,CDCOnBoot=default firmware/GunkDiag
+
+# 2. Compile app1 (Standalone Open-Source Arcade @ 0x650000 — zero diagnostic code linked in):
+arduino-cli compile --fqbn esp32:esp32:esp32p4:FlashSize=16M,PartitionScheme=custom,PSRAM=enabled,ChipVariant=postv3,CDCOnBoot=default firmware/GunkArcade_GPL
+
+# 3. Flash app0 + app1 over CH343 UART-C (preserving nvs @ 0x9000, spiffs @ 0xc90000 & sec_nvs @ 0xfe0000):
+esptool --chip esp32p4 --port COM28 --baud 460800 --before default-reset --after hard-reset write-flash -z --flash-mode keep --flash-freq keep --flash-size keep 0x10000 firmware/GunkDiag/build/GunkDiag.ino.bin 0x650000 firmware/GunkArcade_GPL/build/GunkArcade_GPL.ino.bin
 ```
+
+---
+
+## 4. Licensing, Liability Disclaimer & Non-Affiliation
+
+- **Licenses:** `app0` (`firmware/GunkDiag`) is licensed under **[`PolyForm Noncommercial License 1.0.0`](LICENSE.md)**; `app1` (`firmware/GunkArcade_GPL`) is licensed under **[`GPL-2.0-or-later`](LICENSES/GPL-2.0.txt)** (see **[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)**); hardware documentation is licensed under **[`CC BY-NC-SA 4.0`](LICENSE.md)**.
+- **No-Warranty Disclaimer:** PROVIDED **"AS IS"**, WITHOUT WARRANTY OF ANY KIND. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, MODULE BRICKING, INTERRUPTED FLASH, OR VEHICLE DAMAGE.
+- **Non-Affiliation:** Independent aftermarket diagnostic project compatible with 1998–2011 Saab vehicles. Not affiliated with, sponsored by, or endorsed by Saab AB, Scania CV AB, Hedin Parts & Logistics, or General Motors.

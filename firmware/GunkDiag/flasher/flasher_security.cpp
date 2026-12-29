@@ -13,7 +13,6 @@
 #include "../build_profile.h"
 #include "../sec_vault.h"
 #include "../user_sd_config.h"   // /user_config.json "security_keys" table
-#include "../ssa_record_types.h"
 
 namespace {
 
@@ -57,7 +56,7 @@ struct SymbolicSasAlgo {
     uint16_t    algoId;
 };
 
-// Symbolic GMW3110 SecurityAccess algorithm ID mappings (resolved at runtime via /SECURITY/sec_vault.bin)
+// Verified Saab dllsecurity.dll / Saab 148.bin table mappings (DLLSEC_TBL1_SAAB / 0xFF00 1's-complement)
 // Ground-truth verification:
 //   - Saab 148.bin t3apps.dwn ecu_channel_t[] @ 0x05D30B6..0x05D33C2: EVERY NG 9-3 CIM channel on P-Bus
 //     (0x245/0x645) and I-Bus (0x241/0x641) across 2002..2010 uses 0x0365 (e.g. live 12761345 / 12800471
@@ -105,7 +104,7 @@ constexpr SymbolicSasAlgo kSymbolicSasAlgos[] = {
     {"SPA",        0xFF00U},
     {"AHL",        0xFF00U},
     {"EHPS",       0xFF00U},
-    {"ESP",        0xFF01U},   // P-Bus 0x243 TCS/ESP (resolved via sec_vault.bin)
+    {"ESP",        0xFF01U},   // ~(seed ^ 0x5C3A) P-Bus 0x243 TCS/ESP
     {"TCS",        0xFF01U},
 };
 

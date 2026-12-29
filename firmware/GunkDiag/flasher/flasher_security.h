@@ -5,7 +5,7 @@
 // or more manifest "security.algo" names and computes the key for a seed.
 //
 // Existing ICM67 code audit: the repo contains NO client-side $27 seed/key helper.
-// (vehicle immo is the T8 immobilizer 0x480/0x488 challenge-response, not
+// (common/icm_t8_cipher is the T8 immobilizer 0x480/0x488 challenge-response, not
 // SecurityAccess; common/icm_obus_diag only answers $27 as a *server* with NRC 0x33.)
 // Hence "CIM_M16C" is exposed as a clean hook: seeds are logged to the session log
 // and the request fails with a clear status until a key function is registered via
@@ -61,7 +61,6 @@ bool flasherComputeSecurityKey(const char* algo, uint8_t level, const uint8_t* s
                                uint8_t* keyOut, size_t& keyLenOut, FlashSessionLog* log, String& statusOut);
 
 // Resolve a symbolic or numeric Saab security algorithm name (e.g. "CIM_M16C" -> 0x0365,
-// "BCM" -> 0x0361, "T8" -> 0x0339, "MIU" -> 0x0398, "0x0365", "SAS_0x0365") to a SsaRecordFmt 16-bit algo ID.
 bool flasherResolveSasAlgoByName(const char* nameOrModule, uint16_t& algoOut);
 
 // Map live $1A CB (End-Model PN) / $1A C1 (Calibration PN) on NG 9-3 Renesas M16C CIMs
@@ -75,7 +74,6 @@ bool flasherApplyLiveEcuSecurityOverride(FlashSecuritySpec& spec, const char* mo
 // Full GMW3110 sec 8.8 seed evaluator for manifest security config:
 // - Logs 2-byte $27 seed to FlashSessionLog and statusOut
 // - 0x00 0x00 -> FLASH_SEC_ALREADY_UNLOCKED (no sendKey required)
-// - Symbolic ("CIM_M16C" -> 0x0365, "BCM" -> 0x0361, "T8" -> 0x0339, ...) & numeric algo_id -> SsaRecordFmt::calcSeedKey
 // - Optionally reports the exact resolved 16-bit SAS algo ID via resolvedAlgoOut so callers never log sec_algo=0x0000.
 FlashSecurityEvalStatus flasherEvaluateSecuritySeed(const FlashSecuritySpec& spec, uint8_t level,
                                                     const uint8_t* seed, size_t seedLen,

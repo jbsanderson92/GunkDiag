@@ -2,6 +2,7 @@
 static const char* const kSidWeekdays[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
 static const char* const kSidMonths[12] = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
 #include "sd_compat.h"
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <ctype.h>
 #include <math.h>
@@ -34,7 +35,7 @@ struct SecKeyEntryInt {
     uint8_t  key[USER_SEC_KEY_MAX_BYTES];
     uint8_t  keyLen;
 };
-SecKeyEntryInt g_secKeys[USER_SEC_KEYS_MAX]{};
+EXT_RAM_BSS_ATTR SecKeyEntryInt g_secKeys[USER_SEC_KEYS_MAX];
 uint8_t        g_secKeyCount = 0U;
 
 constexpr const char kDefaultUserConfigJson[] =
@@ -402,8 +403,8 @@ void userSdConfigLoadOrCreate() {
         if (!SD.exists(USER_SD_CONFIG_PATH)) {
             File wf = SD.open(USER_SD_CONFIG_PATH, FILE_WRITE);
             if (wf) {
-                wf.write(reinterpret_cast<const uint8_t*>(kDefaultUserConfigJson),
-                         sizeof(kDefaultUserConfigJson) - 1U);
+                boardHalSdWriteChunked(wf, reinterpret_cast<const uint8_t*>(kDefaultUserConfigJson),
+                                       sizeof(kDefaultUserConfigJson) - 1U);
                 wf.flush();
                 wf.close();
             }
@@ -412,7 +413,7 @@ void userSdConfigLoadOrCreate() {
         if (rf && !rf.isDirectory()) {
             const size_t sz = static_cast<size_t>(rf.size());
             if (sz > 0U && sz < kCfgBufCap) {
-                readBytes  = rf.read(reinterpret_cast<uint8_t*>(buf), sz);
+                readBytes  = boardHalSdReadChunked(rf, reinterpret_cast<uint8_t*>(buf), sz);
                 buf[readBytes] = '\0';
                 loadedFile = (readBytes > 0U);
             }
