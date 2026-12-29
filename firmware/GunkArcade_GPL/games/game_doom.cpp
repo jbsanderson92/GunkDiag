@@ -193,7 +193,7 @@ bool runMenu() {
     if (s_doomLiveCheatMask & ICM_DOOM_CHT_AUTOMAP) uiMask |= 0x08U;
 
     ov::GunkSettingsDesc desc{};
-    desc.gameTitle     = "GUNK SETTINGS — FREEDOOM";
+    desc.gameTitle     = "GUNK SETTINGS - FREEDOOM";
     desc.saveLabel     = "QUICK SAVE (SLOT 1)";
     desc.onSave        = doomQuickSaveCb;
     desc.extraLabel    = "LOAD SAVE SLOT";

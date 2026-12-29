@@ -48,6 +48,7 @@ void        boardHalSetLandscapeFlip(bool flip180);
 bool        boardHalGetLandscapeFlip();
 bool        boardHalTouchReady();
 uint8_t     boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts);
+uint8_t     boardHalLastTouchId(uint8_t idx);
 bool        boardHalReadTouch(int16_t& outX, int16_t& outY);
 const char* boardHalName();
 const char* boardHalTouchName();

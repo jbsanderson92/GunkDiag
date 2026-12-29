@@ -1099,6 +1099,12 @@ bool boardHalGetLandscapeFlip() {
   return s_flip180;
 }
 
+static uint8_t s_lastTouchIds[5] = {0U, 1U, 2U, 3U, 4U};
+
+uint8_t boardHalLastTouchId(uint8_t idx) {
+  return (idx < 5U) ? s_lastTouchIds[idx] : idx;
+}
+
 uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
   if (s_touchKind == P4TouchKind::NONE || !s_touchDev || !outX || !outY || maxPts == 0U) return 0U;
   if (maxPts > 5U) maxPts = 5U;
@@ -1111,20 +1117,24 @@ uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
     //   raw[7..10] = Regs 0x09..0x0C Point 1 (P2_XH, P2_XL, P2_YH, P2_YL)
     uint8_t raw[11] = {};
     if (!i2cReadReg8(s_touchDev, 0x02, raw, 11U)) return 0U;
-    uint8_t reported = raw[0] & 0x0FU;
+    const uint8_t reported = raw[0] & 0x0FU;
     if (reported == 0U || reported > 2U) {
-      if (reported == 0U || reported == 0x0FU) return 0U;
-      reported = 2U;
+      return 0U;
     }
-    const uint8_t lim = (reported < maxPts) ? reported : ((maxPts > 2U) ? 2U : maxPts);
+    // Always inspect BOTH Point 0 (0x03..0x06) and Point 1 (0x09..0x0C) when TD_STATUS >= 1
+    // so lifting Finger 0 while holding Finger 1 never drops Point 1!
     uint8_t validCnt = 0U;
-    for (uint8_t i = 0; i < lim; ++i) {
+    for (uint8_t i = 0; i < 2U && validCnt < maxPts; ++i) {
       const uint8_t* p = raw + 1U + i * 6U; // i=0 -> Reg 0x03, i=1 -> Reg 0x09
       const uint8_t evFlag = (p[0] >> 6) & 0x03U;
-      if (evFlag == 0x01U) continue; // lift-up event
+      if (evFlag != 0x00U && evFlag != 0x02U) continue; // only Put-Down (0) or Contact (2)
       const uint16_t rx = static_cast<uint16_t>(((p[0] & 0x0FU) << 8) | p[1]);
       const uint16_t ry = static_cast<uint16_t>(((p[2] & 0x0FU) << 8) | p[3]);
+      if (rx >= 320U || ry >= 480U) continue;
+      uint8_t tid = static_cast<uint8_t>((p[2] >> 4) & 0x0FU);
+      if (tid >= 5U) tid = i;
       mapPortraitTouchToLandscape(rx, ry, outX[validCnt], outY[validCnt]);
+      s_lastTouchIds[validCnt] = tid;
       validCnt++;
     }
     return validCnt;
@@ -1146,6 +1156,7 @@ uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
       const uint16_t rx = static_cast<uint16_t>(p[1] | (p[2] << 8));
       const uint16_t ry = static_cast<uint16_t>(p[3] | (p[4] << 8));
       mapPortraitTouchToLandscape(rx, ry, outX[i], outY[i]);
+      s_lastTouchIds[i] = static_cast<uint8_t>(p[0] & 0x0FU);
     }
     return lim;
   }

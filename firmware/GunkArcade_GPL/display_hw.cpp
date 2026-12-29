@@ -32,7 +32,7 @@ uint_fast8_t BoardHalLgfxTouch::getTouchRaw(lgfx::touch_point_t* tp, uint_fast8_
         tp[i].x    = xs[i];
         tp[i].y    = ys[i];
         tp[i].size = 1U;
-        tp[i].id   = i;
+        tp[i].id   = boardHalLastTouchId(i);
     }
     return n;
 }
@@ -1226,12 +1226,22 @@ bool DisplayHw::playTransition(uint8_t style, uint16_t durMs, uint32_t accentRgb
 }
 
 void DisplayHw::pushSnapRowsLocked(int16_t y0, int16_t h) {
-    if (!transSnap_ || !spriteReady_ || h <= 0) return;
+    if (!transSnap_ || !spriteReady_ || !dmaBuf_[0] || h <= 0) return;
     if (y0 < 0) { h = static_cast<int16_t>(h + y0); y0 = 0; }
     if (y0 + h > ICM_LCD_HEIGHT) h = static_cast<int16_t>(ICM_LCD_HEIGHT - y0);
     if (h <= 0) return;
-    tft_.pushImageDMA(0, y0, ICM_LCD_WIDTH, h, &transSnap_[static_cast<size_t>(y0) * ICM_LCD_WIDTH]);
-    tft_.waitDMA();
+    // Stream via internal-SRAM dmaBuf_[0] in kDmaBounceRows chunks so PSRAM transSnap_ never
+    // DMA-ghosts stale cache lines across SPI2 GRAM rows.
+    int16_t ry = 0;
+    while (ry < h) {
+        const int16_t chunkH = static_cast<int16_t>(min<int>(kDmaBounceRows, h - ry));
+        memcpy(dmaBuf_[0],
+               &transSnap_[static_cast<size_t>(y0 + ry) * ICM_LCD_WIDTH],
+               static_cast<size_t>(ICM_LCD_WIDTH) * static_cast<size_t>(chunkH) * sizeof(lgfx::swap565_t));
+        tft_.pushImageDMA(0, y0 + ry, ICM_LCD_WIDTH, chunkH, dmaBuf_[0]);
+        tft_.waitDMA();
+        ry = static_cast<int16_t>(ry + chunkH);
+    }
 }
 
 void DisplayHw::pushSnapColsLocked(int16_t x0, int16_t w, int16_t y0, int16_t h) {
@@ -1395,6 +1405,8 @@ void DisplayHw::runPageTransitionNow() {
         freeTransSnap();
         return;
     }
+    // Strictly push ONLY LCD GRAM rows y = TOP_BAR_H .. SCREEN_H - 1 (height = SCREEN_H - TOP_BAR_H,
+    // buffer offset transSnap_ + TOP_BAR_H * SCREEN_W); top bar y = 0 .. TOP_BAR_H - 1 stays stationary!
     const int16_t kMinBodyTop = static_cast<int16_t>(TOP_CROP_PIXELS + kTopSubHeaderH); // TOP_BAR_H (43 px)
     const int16_t y0 = max<int16_t>(pageTransY0_, kMinBodyTop);
     const int16_t y1 = min<int16_t>(pageTransY1_, static_cast<int16_t>(ICM_LCD_HEIGHT));

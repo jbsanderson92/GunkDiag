@@ -5,6 +5,7 @@
  */
 #include "backup_store.h"
 #include "board_hal.h"
+#include "isk_vault_store.h"
 #include <SD_MMC.h>
 #include <SPIFFS.h>
 #include <ctype.h>
@@ -584,6 +585,8 @@ bool backupStoreSaveCimMasterBackup(const char* vin,
   }
 
   if (outSavedSd) *outSavedSd = sdOk;
+  // Auto-append car VIN + 6-byte ISK (+ native key IDEs) to /GUNKYstuff/ISK_VAULT/known_isks.json
+  (void)iskVaultUpsertFrom512(normVin, unmasked512, kCimEepromRawBytes, "CIM_MASTER_BACKUP");
   if (outPrimaryPath && outCap > 0U) {
     if (sdOk) {
       strncpy(outPrimaryPath, sdFolder, outCap - 1U);
@@ -628,6 +631,10 @@ bool backupStoreSaveUniqueCimEeprom(const char* vin,
     snprintf(sdPath, sizeof(sdPath), "%s/%s_EEP_%08lX.eep",
              kCimBackupDirSd, normVin, static_cast<unsigned long>(crc));
     sdOk = writeSdChunkedExact(sdPath, snap544, kCimEepromSnapBytes);
+    // Auto-append car VIN + 6-byte ISK (+ native key IDEs) to /GUNKYstuff/ISK_VAULT/known_isks.json
+    (void)iskVaultUpsertFrom512(normVin, snap544,
+                                xor32 ? kCimEepromSnapBytes : kCimEepromRawBytes,
+                                "CIM_EEPROM_BACKUP");
   }
 
   if (outPath && outCap > 0U) {
@@ -797,6 +804,7 @@ size_t backupStoreListUniqueCimBackups(CimSavedBackupEntry* outList, size_t maxE
   };
 
   if (ensureSdReadyForBackupOp()) {
+    if (SD_MMC.exists("/GUNKYstuff/BACKUPS")) scanFlatDir(SD_MMC, "/GUNKYstuff/BACKUPS", "/GUNKYstuff/BACKUPS", true);
     if (SD_MMC.exists(kCimBackupDirSd))       scanFlatDir(SD_MMC, kCimBackupDirSd, kCimBackupDirSd, true);
     if (SD_MMC.exists("/CIM_EEPROM/BACKUPS")) scanFlatDir(SD_MMC, "/CIM_EEPROM/BACKUPS", "/CIM_EEPROM/BACKUPS", true);
     if (SD_MMC.exists("/FLASHER/BACKUPS"))    scanFlatDir(SD_MMC, "/FLASHER/BACKUPS", "/FLASHER/BACKUPS", true);

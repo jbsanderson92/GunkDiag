@@ -582,11 +582,12 @@ bool GmlanFlashEngine::start(FlashMode mode, size_t pkgIdx, String& err, int8_t 
     if (!checkVehicleParkedInterlock(err)) {
         return false;
     }
-    // Module flashing over BLE is only allowed on the verified BLKX buffered transport.
+    // Hard-lock ALL .gbf module flashes and flash dumps strictly to Wired USB-C OTG before $10/$27/$28!
     {
-        char gerr[64] = {0};
-        if (g_dongle.isBleLinkActive() && !g_dongle.isFlashTransportReady(gerr, sizeof(gerr))) {
-            err = String("BLE FLASH BLOCKED: ") + gerr;
+        char gerr[112] = {0};
+        if (!g_dongle.isUsbConnected()) {
+            (void)g_dongle.isWiredUsbReady(gerr, sizeof(gerr));
+            err = gerr[0] ? String(gerr) : String("WIRED USB-C CABLE REQUIRED FOR FLASHING");
             return false;
         }
     }

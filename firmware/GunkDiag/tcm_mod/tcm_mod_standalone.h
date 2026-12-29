@@ -43,7 +43,8 @@ enum TcmEcuJobKind : uint8_t {
     TCM_JOB_CLEAR_DTCS   = 3,   // Physical $04 (fallback $A4/$14) + re-verify
     TCM_JOB_RESET_ADAPT  = 4,   // RPM=0, Speed=0 -> $27 (0x032F) -> $AE 08 33
     TCM_JOB_DRY_RUN      = 5,   // Full pre-flash verification (backup, csum, clamps, live OS PN, Vbat)
-    TCM_JOB_FLASH_CAL    = 6    // Module 03 64 KB cal-only flash ($28 -> func $A5 -> $27 -> $34 -> $36 -> $3B -> $20)
+    TCM_JOB_FLASH_CAL    = 6,   // Module 03 64 KB cal-only flash ($28 -> func $A5 -> $27 -> $34 -> $36 -> $3B -> $20)
+    TCM_JOB_TEST_SPORT_W = 7    // stationary RPM=0 MIU Cluster SPORT (0x04) & WINTER (0x02) indicator test
 };
 
 struct TcmDtcItem {

@@ -80,7 +80,7 @@ constexpr int TMUI_SUBBAR_H     = 26;                          // 80..106
 constexpr int TMUI_QUICK_LIST_Y = TMUI_TAB_Y + TMUI_TAB_H + 3; // 80 (preset bar removed; full 161 px list!)
 constexpr int TMUI_QUICK_VIS_H  = UI_BODY_BOT - TMUI_QUICK_LIST_Y - 1; // 161
 constexpr int TMUI_QUICK_ROW_H  = ROW_H;                               // 40 px uniform THEME matte card rows
-constexpr int TMUI_QUICK_ROWS   = 12; // [0]=DEFAULT, [1..9]=params, [10]=Allow >330 Nm, [11]=DEFAULT
+constexpr int TMUI_QUICK_ROWS   = 14; // [0]=OEM+ Preset, [1]=Drive Target, [2..11]=Normal/Sport/Winter/Firmness, [12]=>330Nm, [13]=DEFAULT
 
 constexpr int TMUI_FILES_CARD_Y = 80;
 constexpr int TMUI_FILES_CARD_H = 52;  // 80..132
@@ -219,6 +219,9 @@ uint32_t tmuiCurrentCurveOffset(const TcmModWorkspace* ws, uint8_t grp, uint8_t 
     if (grp == TCM_CGRP_SPORT) {
         return TCM_OFF_SHIFT_SPORT_0 + static_cast<uint32_t>(cIdx % 8U) * TCM_CURVE_BYTES;
     }
+    if (grp == TCM_CGRP_AUX) {
+        return TCM_OFF_SHIFT_AUX_WINTER + static_cast<uint32_t>(cIdx % 8U) * TCM_CURVE_BYTES;
+    }
     if (grp == TCM_CGRP_TCC) {
         const uint8_t sub = cIdx % 6U;
         const uint8_t rawIdx = (sub < 3U) ? static_cast<uint8_t>(2U + sub) : static_cast<uint8_t>(7U + (sub - 3U));
@@ -249,7 +252,7 @@ uint8_t tmuiCurveSourceGear1To5(uint8_t grp, uint8_t cIdx) {
 }
 
 bool tmuiQuickRowIsStepper(uint8_t row) {
-    return (row >= 1U && row <= 6U) || (row == 8U) || (row == 9U);
+    return (row >= 1U && row <= 8U) || (row == 10U) || (row == 11U);
 }
 
 void tmuiRequestResetAllToDefault() {
@@ -285,14 +288,16 @@ void tmuiSnapQuickRowToDefault(uint8_t row) {
     TcmModParams next = ws->params;
     bool changed = false;
     switch (row) {
-        case 1U: if (next.cruiseShiftPct != 0)              { next.cruiseShiftPct = 0; changed = true; } break;
-        case 2U: if (next.sportShiftPct != 0)               { next.sportShiftPct = 0; changed = true; } break;
-        case 3U: if (next.wotShiftRpm != 0U)                { next.wotShiftRpm = 0U; changed = true; } break;
-        case 4U: if (next.torqueCapLowNm != stk.torqueCapLowNm)   { next.torqueCapLowNm = stk.torqueCapLowNm; changed = true; } break;
-        case 5U: if (next.torqueCapHighNm != stk.torqueCapHighNm) { next.torqueCapHighNm = stk.torqueCapHighNm; changed = true; } break;
-        case 6U: if (next.tccLockOffsetKph != 0)            { next.tccLockOffsetKph = 0; changed = true; } break;
-        case 8U: if (next.sentronicFloorPct != 0)           { next.sentronicFloorPct = 0; changed = true; } break;
-        case 9U: if (next.maxRpmCap != stk.maxRpmCap)       { next.maxRpmCap = stk.maxRpmCap; if (next.wotShiftRpm > next.maxRpmCap) next.wotShiftRpm = next.maxRpmCap; changed = true; } break;
+        case 1U: if (next.targetMode != TCM_TARGET_NORMAL_ONLY) { next.targetMode = TCM_TARGET_NORMAL_ONLY; changed = true; } break;
+        case 2U: if (next.cruiseShiftPct != 0)              { next.cruiseShiftPct = 0; changed = true; } break;
+        case 3U: if (next.sportShiftPct != 0)               { next.sportShiftPct = 0; changed = true; } break;
+        case 4U: if ((next.auxShiftSyncMask & 0x04U) != 0U) { next.auxShiftSyncMask &= static_cast<uint8_t>(~0x04U); changed = true; } break;
+        case 5U: if (next.wotShiftRpm != 0U)                { next.wotShiftRpm = 0U; changed = true; } break;
+        case 6U: if (next.torqueCapLowNm != stk.torqueCapLowNm)   { next.torqueCapLowNm = stk.torqueCapLowNm; changed = true; } break;
+        case 7U: if (next.torqueCapHighNm != stk.torqueCapHighNm) { next.torqueCapHighNm = stk.torqueCapHighNm; changed = true; } break;
+        case 8U: if (next.tccLockOffsetKph != 0)            { next.tccLockOffsetKph = 0; changed = true; } break;
+        case 10U: if (next.sentronicFloorPct != 0)          { next.sentronicFloorPct = 0; changed = true; } break;
+        case 11U: if (next.maxRpmCap != stk.maxRpmCap)      { next.maxRpmCap = stk.maxRpmCap; if (next.wotShiftRpm > next.maxRpmCap) next.wotShiftRpm = next.maxRpmCap; changed = true; } break;
         default: break;
     }
     if (!changed) {
@@ -311,7 +316,17 @@ void tmuiStepQuickRow(uint8_t row, int dir) {
         showToast("LOAD A 64KB CAL FIRST");
         return;
     }
-    if (row == 0U || row == 11U) {
+    if (row == 0U) {
+        // Cycle OEM+ Presets: STOCK -> OEM+ DAILY -> OEM+ TOURING
+        const uint8_t curP = (ws->params.preset <= TCM_PRESET_SPORT_STG1) ? static_cast<uint8_t>(ws->params.preset) : 0U;
+        const TcmModPreset nextP = static_cast<TcmModPreset>((curP + (dir >= 0 ? 1U : 2U)) % 3U);
+        char msg[64] = "";
+        (void)tcmModSelectPreset(nextP, nullptr, msg, sizeof(msg));
+        showToast(msg[0] ? msg : "PRESET UPDATED", 1500UL);
+        markDirtyAll();
+        return;
+    }
+    if (row == 13U) {
         tmuiRequestResetAllToDefault();
         return;
     }
@@ -321,17 +336,32 @@ void tmuiStepQuickRow(uint8_t row, int dir) {
     bool changed = false;
 
     switch (row) {
-        case 1U: { // Cruise Shift (0-50%): -15% .. +25%
+        case 1U: { // Drive Target (0=Normal Only, 1=Always-On Sport, 2=Normal+Sport)
+            const int curT = constrain(static_cast<int>(next.targetMode), 0, 2);
+            const int nextT = (curT + (dir >= 0 ? 1 : 2)) % 3;
+            if (nextT != curT) {
+                next.targetMode = static_cast<TcmTargetDriveMode>(nextT);
+                changed = true;
+            }
+            break;
+        }
+        case 2U: { // Normal Cruise Shift (0-50%): -15% .. +25%
             const int v = constrain(static_cast<int>(next.cruiseShiftPct) + dir, -15, 25);
             if (v != next.cruiseShiftPct) { next.cruiseShiftPct = static_cast<int8_t>(v); changed = true; }
             break;
         }
-        case 2U: { // Sport Shift (0-60%): -10% .. +30%
+        case 3U: { // Sport Shift (0-60%): -10% .. +30%
             const int v = constrain(static_cast<int>(next.sportShiftPct) + dir, -10, 30);
             if (v != next.sportShiftPct) { next.sportShiftPct = static_cast<int8_t>(v); changed = true; }
             break;
         }
-        case 3U: { // WOT Shift RPM (70-100%): STOCK (0) or 5800 .. 6400 RPM (50 RPM steps)
+        case 4U: { // Winter Shift Schedule Sync (0x9944 standalone Winter family ONLY — never copied to Normal!)
+            next.auxShiftSyncMask ^= 0x04U;
+            next.selectedAuxIdx = 2U;
+            changed = true;
+            break;
+        }
+        case 5U: { // WOT Shift RPM (70-100%): STOCK (0) or 5800 .. 6400 RPM (50 RPM steps)
             int cur = static_cast<int>(next.wotShiftRpm);
             if (cur == 0) {
                 cur = (dir > 0) ? 5950 : 5850;
@@ -347,7 +377,7 @@ void tmuiStepQuickRow(uint8_t row, int dir) {
             }
             break;
         }
-        case 4U: { // 1st/2nd Torque Cap: 280 .. 330 Nm (or 360 Nm when Allow >330 Nm is ON)
+        case 6U: { // 1st/2nd Torque / Firmness Cap: 280 .. 330 Nm (or 360 Nm when Allow >330 Nm is ON)
             const int rawTarget = static_cast<int>(next.torqueCapLowNm) + dir * 10;
             if (!ws->allowOver330Nm && rawTarget > 330) {
                 showToast("AW55 RATED 330 Nm (SEE BOTTOM TOGGLE)", 1600UL);
@@ -359,7 +389,7 @@ void tmuiStepQuickRow(uint8_t row, int dir) {
             }
             break;
         }
-        case 5U: { // 3rd-5th Torque Cap: 300 .. 330 Nm (or 360 Nm when Allow >330 Nm is ON)
+        case 7U: { // 3rd-5th Torque / Firmness Cap: 300 .. 330 Nm (or 360 Nm when Allow >330 Nm is ON)
             const int rawTarget = static_cast<int>(next.torqueCapHighNm) + dir * 10;
             if (!ws->allowOver330Nm && rawTarget > 330) {
                 showToast("AW55 RATED 330 Nm (SEE BOTTOM TOGGLE)", 1600UL);
@@ -371,22 +401,22 @@ void tmuiStepQuickRow(uint8_t row, int dir) {
             }
             break;
         }
-        case 6U: { // TCC Lockup (3rd-5th): -15 .. +15 km/h
+        case 8U: { // TCC Lockup (3rd-5th): -15 .. +15 km/h
             const int v = constrain(static_cast<int>(next.tccLockOffsetKph) + dir, -15, 15);
             if (v != next.tccLockOffsetKph) { next.tccLockOffsetKph = static_cast<int8_t>(v); changed = true; }
             break;
         }
-        case 7U: { // Sync Aux TCC toggle
+        case 9U: { // Sync Aux TCC toggle
             next.syncAuxTcc = !next.syncAuxTcc;
             changed = true;
             break;
         }
-        case 8U: { // Sentronic Min Speed: Stock (0%) .. -25%
+        case 10U: { // Sentronic Min Speed: Stock (0%) .. -25%
             const int v = constrain(static_cast<int>(next.sentronicFloorPct) + dir, -25, 0);
             if (v != next.sentronicFloorPct) { next.sentronicFloorPct = static_cast<int8_t>(v); changed = true; }
             break;
         }
-        case 9U: { // Mechanical Redline Ceiling: 5800 .. 6400 RPM (50 RPM steps)
+        case 11U: { // Mechanical Redline Ceiling: 5800 .. 6400 RPM (50 RPM steps)
             const int v = constrain(static_cast<int>(next.maxRpmCap) + dir * 50, 5800, 6400);
             if (static_cast<uint16_t>(v) != next.maxRpmCap) {
                 next.maxRpmCap = static_cast<uint16_t>(v);
@@ -395,7 +425,7 @@ void tmuiStepQuickRow(uint8_t row, int dir) {
             }
             break;
         }
-        case 10U: { // Allow >330 Nm (Max 360 Nm) advanced toggle for built AW55-50SN
+        case 12U: { // Allow >330 Nm (Max 360 Nm) advanced toggle for built AW55-50SN
             ws->allowOver330Nm = !ws->allowOver330Nm;
             if (!ws->allowOver330Nm) {
                 if (next.torqueCapLowNm > 330U)  { next.torqueCapLowNm  = 330U; changed = true; }
@@ -681,15 +711,19 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
             if (rIdx >= 0 && rIdx < TMUI_QUICK_ROWS) {
                 u.quickRowSel = static_cast<uint8_t>(rIdx);
                 curFrame().selectedIdx = rIdx;
-                if (rIdx == 0 || rIdx == 11) {
-                    if (rIdx == 0 && x >= 376 && x <= 462) {
+                if (rIdx == 0) {
+                    if (x >= 376 && x <= 462) {
                         u.useMph = !u.useMph;
                         showToast(u.useMph ? "UNITS: MPH" : "UNITS: KM/H", 1000UL);
                         markDirtyBody();
-                    } else if (x >= 6 && x <= 462) {
+                    } else if (x >= 6 && x <= 374) {
+                        tmuiStepQuickRow(0U, +1);
+                    }
+                } else if (rIdx == 13) {
+                    if (x >= 6 && x <= 462) {
                         tmuiRequestResetAllToDefault();
                     }
-                } else if (rIdx == 7 || rIdx == 10) {
+                } else if (rIdx == 4 || rIdx == 9 || rIdx == 12) {
                     if (x >= 8 && x <= 464) tmuiStepQuickRow(static_cast<uint8_t>(rIdx), +1);
                 } else if (x >= 266 && x <= 310) {
                     tmuiStepQuickRow(static_cast<uint8_t>(rIdx), -1);
@@ -728,13 +762,14 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
     }
 
     if (u.tab == TMUI_TAB_CURVES) {
-        // Sub-bar: [NORMAL] [SPORT] [TCC 3-5] + [< CURVE >] + [MPH/KMH]
+        // Sub-bar: [NORM] [SPORT] [WINT] [TCC] + [< CURVE >] + [MPH/KMH]
         if (y >= TMUI_SUBBAR_Y && y <= (TMUI_SUBBAR_Y + TMUI_SUBBAR_H)) {
-            for (uint8_t g = 0U; g < 3U; g++) {
-                const int gx = 6 + static_cast<int>(g) * 76;
-                if (x >= gx && x <= (gx + 72)) {
-                    u.curveGroup = g;
-                    const uint8_t maxC = (g == TCM_CGRP_TCC) ? 6U : 8U;
+            static constexpr uint8_t kGrpIds[4] = { TCM_CGRP_NORMAL, TCM_CGRP_SPORT, TCM_CGRP_AUX, TCM_CGRP_TCC };
+            for (uint8_t g = 0U; g < 4U; g++) {
+                const int gx = 6 + static_cast<int>(g) * 57;
+                if (x >= gx && x <= (gx + 54)) {
+                    u.curveGroup = kGrpIds[g];
+                    const uint8_t maxC = (u.curveGroup == TCM_CGRP_TCC) ? 6U : 8U;
                     if (u.curveIdx >= maxC) u.curveIdx = 0U;
                     strncpy(u.clampFeedback, "CLAMPS OK", sizeof(u.clampFeedback) - 1U);
                     u.clampTriggered = false;
@@ -886,9 +921,9 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
             return;
         }
 
-        // Row 1 buttons (y = 165..200): [READ IDs & BACKUP] | [RESET ADAPTATIONS]
+        // Row 1 buttons (y = 165..200): [BACKUP LIVE TCM] | [RESET ADAPT] | [TEST SPORT/W]
         if (y >= 164 && y <= 201) {
-            if (x >= 8 && x <= 236) {
+            if (x >= 8 && x <= 162) {
                 char err[64] = "";
                 if (!tcmModStartEcuJob(TCM_JOB_READ_BACKUP, err, sizeof(err))) {
                     showToast(err, 2000UL);
@@ -896,7 +931,7 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
                 markDirtyAll();
                 return;
             }
-            if (x >= 244 && x <= 472) {
+            if (x >= 168 && x <= 320) {
                 if (u.resetAdaptArmMs != 0UL && static_cast<int32_t>(nowMs - u.resetAdaptArmMs) < 0) {
                     u.resetAdaptArmMs = 0UL;
                     char err[64] = "";
@@ -906,6 +941,14 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
                 } else {
                     u.resetAdaptArmMs = nowMs + 3500UL;
                     showToast("TAP RESET ADAPT AGAIN TO CONFIRM", 2000UL);
+                }
+                markDirtyAll();
+                return;
+            }
+            if (x >= 326 && x <= 472) {
+                char err[64] = "";
+                if (!tcmModStartEcuJob(TCM_JOB_TEST_SPORT_W, err, sizeof(err))) {
+                    showToast(err, 2000UL);
                 }
                 markDirtyAll();
                 return;
@@ -1167,19 +1210,29 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
             const int cardY = ry + 1;
             const int cardH = TMUI_QUICK_ROW_H - 3;
 
-            // Top [ DEFAULT ] (row 0) and Bottom [ DEFAULT ] (row 11) matte action buttons
-            if (r == 0 || r == 11) {
-                const int defW = (r == 0) ? (rowW - 84) : rowW;
-                uiDrawIcmActionBtn(c, 6, cardY, defW, cardH,
+            // Top [ OEM+ PRESET ] (row 0) and Bottom [ DEFAULT ] (row 13) matte action buttons
+            if (r == 0) {
+                const int defW = rowW - 84;
+                const char* pTxt = "PRESET: STOCK (TAP FOR OEM+)";
+                if (ws && ws->calLoaded) {
+                    if (ws->params.preset == TCM_PRESET_OEM_PLUS)        pTxt = "PRESET: OEM+ DAILY (TAP CYCLE)";
+                    else if (ws->params.preset == TCM_PRESET_SPORT_STG1) pTxt = "PRESET: OEM+ TOURING (TAP CYCLE)";
+                    else if (ws->params.preset == TCM_PRESET_CUSTOM)     pTxt = "PRESET: CUSTOM (TAP FOR STOCK)";
+                }
+                uiDrawIcmActionBtn(c, 6, cardY, defW, cardH, pTxt, nullptr,
+                                   isMod ? UI_ACT_STYLE_PRIMARY : UI_ACT_STYLE_NEUTRAL,
+                                   sel, p, &g_font24, &fonts::Font0, 5);
+                tmuiDrawPillBtn(c, 6 + defW + 6, cardY, 78, cardH,
+                                u.useMph ? "MPH" : "KM/H",
+                                uiRecessedWellCol(p), COL_CYAN, COL_CYAN, &g_font24, false);
+                continue;
+            }
+            if (r == 13) {
+                uiDrawIcmActionBtn(c, 6, cardY, rowW, cardH,
                                    isMod ? "DEFAULT  (RESET EDITS)" : "DEFAULT  (STOCK BASELINE)",
                                    nullptr,
                                    isMod ? UI_ACT_STYLE_WARN : UI_ACT_STYLE_NEUTRAL,
                                    sel && isMod, p, &g_font24, &fonts::Font0, 5);
-                if (r == 0) {
-                    tmuiDrawPillBtn(c, 6 + defW + 6, cardY, 78, cardH,
-                                    u.useMph ? "MPH" : "KM/H",
-                                    uiRecessedWellCol(p), COL_CYAN, COL_CYAN, &g_font24, false);
-                }
                 continue;
             }
 
@@ -1199,17 +1252,28 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
             if (ws && ws->calLoaded) {
                 const TcmModParams& mp = ws->params;
                 switch (r) {
-                    case 1:
-                        lbl = "Cruise Shift";
+                    case 1: {
+                        lbl = "Drive Target";
+                        static const char* const kTgt[3] = { "NORM ONLY", "SPORT->D", "NORM+SPORT" };
+                        const int ti = constrain(static_cast<int>(mp.targetMode), 0, 2);
+                        snprintf(val, sizeof(val), "%s", kTgt[ti]);
+                        if (ti != 0) valCol = COL_EMERALD;
+                        break;
+                    }
+                    case 2:
+                        lbl = "Normal Shift";
                         snprintf(val, sizeof(val), "%+d%%", static_cast<int>(mp.cruiseShiftPct));
                         if (mp.cruiseShiftPct != 0) valCol = COL_CYAN;
                         break;
-                    case 2:
+                    case 3:
                         lbl = "Sport Shift";
                         snprintf(val, sizeof(val), "%+d%%", static_cast<int>(mp.sportShiftPct));
                         if (mp.sportShiftPct != 0) valCol = COL_EMERALD;
                         break;
-                    case 3:
+                    case 4:
+                        lbl = "Winter 0x9944 Sync";
+                        break;
+                    case 5:
                         lbl = "WOT Shift RPM";
                         if (mp.wotShiftRpm == 0U) {
                             snprintf(val, sizeof(val), "STOCK");
@@ -1218,19 +1282,19 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
                             valCol = COL_AMBER;
                         }
                         break;
-                    case 4:
-                        lbl = "1st/2nd Torque";
+                    case 6:
+                        lbl = "1st/2nd Firmness";
                         snprintf(val, sizeof(val), "%u Nm", static_cast<unsigned>(mp.torqueCapLowNm));
                         if (mp.torqueCapLowNm > 330U) valCol = COL_AMBER;
                         else if (mp.torqueCapLowNm != stk.torqueCapLowNm) valCol = COL_EMERALD;
                         break;
-                    case 5:
-                        lbl = "3rd-5th Torque";
+                    case 7:
+                        lbl = "3rd-5th Firmness";
                         snprintf(val, sizeof(val), "%u Nm", static_cast<unsigned>(mp.torqueCapHighNm));
                         if (mp.torqueCapHighNm > 330U) valCol = COL_AMBER;
                         else if (mp.torqueCapHighNm != stk.torqueCapHighNm) valCol = COL_EMERALD;
                         break;
-                    case 6:
+                    case 8:
                         lbl = "TCC Lockup";
                         if (u.useMph) {
                             const float dMph = static_cast<float>(mp.tccLockOffsetKph) * 0.621371f;
@@ -1240,10 +1304,10 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
                         }
                         if (mp.tccLockOffsetKph != 0) valCol = COL_CYAN;
                         break;
-                    case 7:
+                    case 9:
                         lbl = "Sync Aux TCC";
                         break;
-                    case 8:
+                    case 10:
                         lbl = "Sentronic Floor";
                         if (mp.sentronicFloorPct == 0) snprintf(val, sizeof(val), "STOCK");
                         else {
@@ -1251,12 +1315,12 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
                             valCol = COL_CYAN;
                         }
                         break;
-                    case 9:
+                    case 11:
                         lbl = "Redline Cap";
                         snprintf(val, sizeof(val), "%u RPM", static_cast<unsigned>(mp.maxRpmCap));
                         if (mp.maxRpmCap != stk.maxRpmCap) valCol = COL_AMBER;
                         break;
-                    case 10:
+                    case 12:
                         lbl = "Allow >330 Nm (Max 360 Nm)";
                         break;
                 }
@@ -1264,18 +1328,19 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
                 lbl = "No Cal Loaded";
             }
 
-            const bool isToggle = (r == 7 || r == 10);
+            const bool isToggle = (r == 4 || r == 9 || r == 12);
             const int lblX = sel ? 18 : 16;
             const int lblMaxW = isToggle ? 364 : 246;
             const lgfx::IFont* lf = (c.textWidth(lbl, &g_font24) <= lblMaxW)
                                         ? static_cast<const lgfx::IFont*>(&g_font24)
                                         : static_cast<const lgfx::IFont*>(&fonts::Font2);
             c.setTextDatum(ML_DATUM);
-            c.setTextColor((r == 10 && ws && ws->allowOver330Nm) ? COL_AMBER : (sel ? p.bright : p.primary));
+            c.setTextColor((r == 12 && ws && ws->allowOver330Nm) ? COL_AMBER : (sel ? p.bright : p.primary));
             c.drawString(lbl, lblX, ry + TMUI_QUICK_ROW_H / 2, lf);
 
             if (isToggle) {
-                const bool swOn = ws && ((r == 7) ? ws->params.syncAuxTcc : ws->allowOver330Nm);
+                const bool swOn = ws && ((r == 4) ? ((ws->params.auxShiftSyncMask & 0x04U) != 0U)
+                                       : ((r == 9) ? ws->params.syncAuxTcc : ws->allowOver330Nm));
                 uiDrawSaabOnOffSwitch(c, 388, ry + (TMUI_QUICK_ROW_H - 30) / 2, 68, 30,
                                       swOn, false, p, &g_font24, 5);
             } else {
@@ -1317,13 +1382,14 @@ void tmuiDrawQuickTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
 void tmuiDrawCurvesTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorkspace* ws) {
     const UiThemePalette& p = g_ui.pal;
 
-    // 1. Sub-bar: [NORMAL] [SPORT] [TCC 3-5] | [<] CURVE [>] | [MPH/KMH]
+    // 1. Sub-bar: [NORM] [SPORT] [WINT] [TCC] | [<] CURVE [>] | [MPH/KMH]
     if (c.intersectsY(TMUI_SUBBAR_Y, TMUI_SUBBAR_H)) {
-        static const char* const kGrp[3] = { "NORMAL", "SPORT", "TCC 3-5" };
-        for (uint8_t g = 0U; g < 3U; g++) {
-            const int gx = 6 + static_cast<int>(g) * 76;
-            const bool act = (u.curveGroup == g);
-            tmuiDrawPillBtn(c, gx, TMUI_SUBBAR_Y, 72, TMUI_SUBBAR_H, kGrp[g],
+        static const char* const kGrp[4] = { "NORM", "SPORT", "WINT", "TCC" };
+        static constexpr uint8_t kGrpIds[4] = { TCM_CGRP_NORMAL, TCM_CGRP_SPORT, TCM_CGRP_AUX, TCM_CGRP_TCC };
+        for (uint8_t g = 0U; g < 4U; g++) {
+            const int gx = 6 + static_cast<int>(g) * 57;
+            const bool act = (u.curveGroup == kGrpIds[g]);
+            tmuiDrawPillBtn(c, gx, TMUI_SUBBAR_Y, 54, TMUI_SUBBAR_H, kGrp[g],
                             act ? uiBlendRgb(COL_OEM_CHARCOAL, p.primary, 95U) : COL_OEM_WELL,
                             act ? p.primary : p.line,
                             act ? p.bright  : COL_SLATE_TX, &fonts::Font2, act);
@@ -1402,6 +1468,7 @@ void tmuiDrawCurvesTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorks
 
             const uint8_t nCurves = (u.curveGroup == TCM_CGRP_TCC) ? 6U : 8U;
             const uint32_t famBase = (u.curveGroup == TCM_CGRP_SPORT) ? TCM_OFF_SHIFT_SPORT_0
+                                   : (u.curveGroup == TCM_CGRP_AUX)   ? TCM_OFF_SHIFT_AUX_WINTER
                                    : (u.curveGroup == TCM_CGRP_TCC)   ? TCM_OFF_TCC_PRIMARY
                                                                       : TCM_OFF_SHIFT_NORM_A;
 
@@ -1748,15 +1815,17 @@ void tmuiDrawEcuTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorkspac
         const bool adaptArmed = (u.resetAdaptArmMs != 0UL) && (static_cast<int32_t>(nowMs - u.resetAdaptArmMs) < 0);
         const bool clrArmed   = (u.clearDtcArmMs != 0UL)   && (static_cast<int32_t>(nowMs - u.clearDtcArmMs) < 0);
 
-        tmuiDrawPillBtn(c, 8, 165, 228, 35, "BACKUP LIVE TCM",
+        tmuiDrawPillBtn(c, 8, 165, 152, 35, "BACKUP TCM",
                         uiRecessedWellCol(p), busy ? p.dim : COL_CYAN, busy ? p.dim : p.bright, &g_font24);
-        tmuiDrawPillBtn(c, 244, 165, 228, 35,
-                        adaptArmed ? "CONFIRM RESET ($AE 08)" : "RESET ADAPTATIONS",
+        tmuiDrawPillBtn(c, 168, 165, 152, 35,
+                        adaptArmed ? "CONFIRM ($AE 08)" : "RESET ADAPT",
                         adaptArmed ? 0x2A1A04UL : uiRecessedWellCol(p),
                         busy ? p.dim : (adaptArmed ? COL_AMBER : p.primary),
                         busy ? p.dim : (adaptArmed ? COL_AMBER : p.bright),
                         adaptArmed ? static_cast<const lgfx::IFont*>(&fonts::Font2) : static_cast<const lgfx::IFont*>(&g_font24),
                         adaptArmed);
+        tmuiDrawPillBtn(c, 328, 165, 144, 35, "SPORT/WINT",
+                        uiRecessedWellCol(p), busy ? p.dim : COL_EMERALD, busy ? p.dim : COL_EMERALD, &g_font24);
 
         tmuiDrawPillBtn(c, 8, 203, 148, 35, "READ DTCs",
                         uiRecessedWellCol(p), busy ? p.dim : p.line, busy ? p.dim : p.bright, &g_font24);

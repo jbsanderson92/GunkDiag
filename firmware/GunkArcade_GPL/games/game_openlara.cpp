@@ -93,7 +93,7 @@ void runMenu() {
     if (s_laraCheats & ICM_LARA_CHT_WEAPONS) uiMask |= 0x02U;
 
     ov::GunkSettingsDesc desc{};
-    desc.gameTitle     = "GUNK SETTINGS — OPENLARA (.PHD)";
+    desc.gameTitle     = "GUNK SETTINGS - OPENLARA (.PHD)";
     desc.saveLabel     = "QUICK SAVE";
     desc.onSave        = laraQuickSaveCb;
     desc.extraLabel    = "QUICK LOAD";

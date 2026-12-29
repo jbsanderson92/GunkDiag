@@ -14,7 +14,7 @@
 #define CIM_STOCK_APP_CRC32       (0x9EDE969FUL)
 
 #ifndef CIM_MOD749_LOADER_LOAD_ADDR
-#define CIM_MOD749_LOADER_LOAD_ADDR  (0x0C0000UL)
+#define CIM_MOD749_LOADER_LOAD_ADDR  (0x000400UL)
 #endif
 #ifndef CIM_MOD749_LOADER_SIZE_BYTES
 #define CIM_MOD749_LOADER_SIZE_BYTES (867U)
@@ -22,7 +22,7 @@
 
 /* Editable UI display labels isolated in one place */
 #ifndef CIM_UI_APP_TITLE
-#define CIM_UI_APP_TITLE          "CIM Adjustments"
+#define CIM_UI_APP_TITLE          "CIM & Keys"
 #endif
 #ifndef CIM_UI_OPT3_MENU_LABEL
 #define CIM_UI_OPT3_MENU_LABEL    "CIM Firmware Patch"

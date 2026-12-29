@@ -145,8 +145,7 @@ enum WizardSpecialUiMode : uint8_t {
     WIZ_UI_SCAN_TRIAGE   = 1, // Active vs Stored DTC list + WIS jump + Clear/Re-sweep
     WIZ_UI_START_CHAIN6  = 2, // Live 6-link start-chain matrix + key learn loop
     WIZ_UI_LED_LAMP_TEST = 3, // Exterior LED coding + 3s $AE lamp test & 0x380 watch
-    WIZ_UI_ACTUATOR_DECK = 4, // Split-screen [PULSE / LOW / HIGH / OFF] + live feedback PIDs
-    WIZ_UI_PRIVATE_REMAN = 5  // 4-step 93LC66A Bench Remanufacturing UI
+    WIZ_UI_ACTUATOR_DECK = 4  // Split-screen [PULSE / LOW / HIGH / OFF] + live feedback PIDs
 };
 
 struct WizardHubDef {

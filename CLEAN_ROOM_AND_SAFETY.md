@@ -1,30 +1,23 @@
 > [!CAUTION]
-> **PRE-CAR VERIFICATION BUILD (v2.4.6) — LIVE IN-VEHICLE RE-TESTING STILL REQUIRED**  
-> While offline Ghidra disassembly, hard bootloader-address whitelisting (`verifyNoBootloaderOverlap`), 3-stage Stock-First CRC verification, and automated bench `--selftest` (`14/14` suites) have passed, **live in-vehicle re-testing is still pending** before daily-driver reliance. Always connect a **`12.5–14.2 V` regulated battery maintainer**, use a **verified wired USB-C OTG cable** (Bluetooth flashing is hard-blocked), and save full **`93LC66A` / ECU backups** before flashing any vehicle module.
+> **PRE-CAR VERIFICATION BUILD (`v2.4.6-pretest`) — LIVE IN-VEHICLE RE-TESTING STILL REQUIRED**  
+> `v2.4.6-pretest` has passed offline disassembly, permanent-bootloader address whitelisting (`verifyNoBootloaderOverlap`), 3-stage stock-first + runtime `B1000` CRC proofs, and **22/22 `--selftest --offline` checks (`EXIT_CODE=0`)**, and **still requires live in-vehicle re-testing** before daily-driver reliance.  
+> Software, firmware patches, schematics, and documentation are provided strictly **"AS IS" without warranty of any kind**. Modifying ECU/CIM/TCM/ACC/UEC/REC/BCM firmware or coding, actuating windows/relays, altering exterior lighting/brake strobes, or servicing SRS/Airbag systems carries inherent risk of vehicle immobilization, component damage, or personal injury; users assume all responsibility for off-road/local-law compliance, pinch/visibility safety, regulated **`12.5–14.2 V` battery maintainer** support, **wired USB-C flashing** (BLE is hard-blocked for flashing), and saving full EEPROM/flash backups first.  
+> **Dual K-Line Hardware Warning:** Never plug a single-transceiver bridged `Pin 7 + Pin 8` K-Line adapter into Dodge / Plymouth / Chrysler / Mopar vehicles (which carry switched power/SCI on OBD Pin 8); always use `GunkDong`'s two isolated K-Line transceivers (`U4` Pin 7 + `U5` Pin 8) for safe universal operation.
 
-# Clean-Room Engineering, Anti-Brick Bootloader Whitelist & Dual-Partition Architecture (`GunkDiag` v2.4.6)
+# Clean-Room Engineering, 5-Layer Recovery & Dual-Partition Architecture (`GunkDiag` v2.4.6)
 
-## 1. Hard Bootloader Address Whitelist (Fail-Closed Before `$28` / `$34`)
+## 1. 5-Layer Mid-Flash Cable-Pull & Power-Loss Recovery
+1. **OBD-Powered `GunkDong` Autonomous `$3E` (`TesterPresent`) Session-Hold:** If the USB-C OTG cable is pulled or the handheld loses power mid-flash, OBD-powered `GunkDong` drops any partial COBS/CRC32 chunk and autonomously sends GMLAN `$3E` (`TesterPresent`) frames to hold the ECU's bootloader programming session open for recovery.
+2. **`.wal` Write-Ahead Resume Journal on MicroSD:** `GunkDiag` records target VIN, module ID, `SHA-256` payload digest, and committed `$36` block index in a MicroSD `.wal` Write-Ahead Resume Journal alongside automatic `/GUNKYstuff/BACKUPS/CIM_<VIN>_93LC66A.bin` backups.
+3. **Permanent Primary Bootloader Whitelist (`verifyNoBootloaderOverlap`):** Enforced in RAM **before** `$28` / `$34`, permanently protecting `0x0FC000..0x0FFFFF` (`03_CIM` M16C Boot ROM, with `02_MOD749` restricted strictly to volatile SRAM `0x000400..0x002BFF`), `0x0000..0x28FF` & `0xF800..0xFFFF` (`05_REC`/`04_UEC` NEC `78K0`), `0x000000..0x00FFFF` (`02_TCM` `SH7055`), and `PPAGE 0x3F` / `0xF000..0xFFFF` + `0x080A..0x0BE6` (`16_ACC` `MC9S12DG128`).
+4. **Wired USB-C OTG Flash Lock:** Connecting `GunkDong` over USB-C OTG immediately preempts BLE (`USB` top-bar badge). All `.gbf` flashes and `93LC66A` writes hard-require `isUsbConnected() == true` (`BLE` is blocked for flashing).
+5. **3-Stage Stock-First + Runtime `B1000` CRCs + `$A2` Gate + `1,500 ms` Bus Sweep:** Stage A proves CRC math on unmodified stock `.gbf` first -> Stage B independently re-verifies patched RAM bootloader + runtime `B1000` CRCs + Studio `SHA-256` parity + wire COBS `CRC-32` -> Stage C requires ECU bootloader `$A2 == 0xE2 0x00` before `$20` reboot and runs a `1,500 ms` post-flash `U2105..U2145` sweep at `RPM == 0`.
 
-`GunkDiag` (`flasher_engine.cpp`, `gunk_v245_handheld.cpp`, `tcm_mod_standalone.cpp`) enforces `verifyNoBootloaderOverlap(ecuId, segAddr, segLen, mode)` in RAM **before** issuing GMLAN `$28` or `$34`:
-
-- **`02_TCM` (`SH7055`):** `TCM Editor` allows **only** `0x070000..0x07FFFF` (`64 KB` CAL). Primary Bootloader `0x000000..0x00FFFF` is permanently hard-blocked in all modes.
-- **`03_CIM` (`M16C/6N4`):** Allows `02_MOD749` upload strictly to volatile SRAM (`0x000400..0x002BFF`) and Application Flash strictly to `0x0D0000..0x0FBDFF`. Permanent Primary Boot Block `0x0FC000..0x0FFFFF` is hard-blocked.
-- **`05_REC` & `04_UEC` (`NEC 78K0`):** Allows Application Flash `0x2900..0xEC5F` (and `0xF000..0xF7FF` for stock SPS CAL `.gbf`). Primary Bootloader `0x0000..0x28FF` and `0xF800..0xFFFF` are hard-blocked.
-- **`16_ACC` (`MC9S12DG128`):** Allows only `.gbf` banked `PPAGE` windows (and `0x0FE0..0x0FEF` for `$3B F7` 16B options). Fixed boot/reset block `0xF000..0xFFFF` (`PPAGE 0x3F`) and protected EEPROM `0x080A..0x0BE6` are hard-blocked.
-
-## 2. 3-Stage Stock-First Checksum Proof & Wired USB-C Lock
-
-1. **Stage A (Stock Baseline CRC Proof):** Verifies factory checksums on the **unmodified stock `.gbf`** before patching a single byte.
-2. **Stage B (Post-Patch Independent RAM Re-Verify & Wire `CRC-32`):** Re-verifies bootloader + runtime `B1000` checksums in RAM, matches `SHA-256` parity with `GunkDongleStudio`, and checks COBS + IEEE `CRC-32` on every USB-C OTG chunk.
-3. **Stage C (Hardware `$A2` Gate):** Requires GMLAN `$A2` (`ReportProgrammingState == 0xE2 0x00`) from the ECU bootloader before `$20` reboot + `1,500 ms` neighbor `U2105..U2145` cleanup.
-4. **Wired USB-C OTG Only + Auto `93LC66A` Backup:** Connecting `GunkDong` over USB-C OTG immediately preempts BLE (`USB` top-bar badge). All `.gbf` flashes and EEPROM writes abort immediately if on BLE. Before modifying `03_CIM`, `GunkDiag` requires Wired USB-C + `VBAT >= 12.0 V` + Battery Maintainer confirmation + Valid Hitag2 Key check, and auto-saves a read-only `512 B` backup to `/GUNKYstuff/BACKUPS/CIM_<VIN>_93LC66A.bin` while keeping Saab's stock `93LC66A` layout 100% unmodified.
-
-## 3. Clean-Room & `app0` / `app1` Executable Separation
-
+## 2. Clean-Room & Dual-Partition (`app0` / `app1`) Executable Separation
 - **`app0` (`0x10000` — `firmware/GunkDiag`):** DIY Saab diagnostic & Zero-DTC module suite (`PolyForm-Noncommercial-1.0.0`). **Zero game engine code is compiled or linked into `app0`.**
-- **`app1` (`0x650000` — `firmware/GunkArcade_GPL`):** Standalone open-source Arcade executable (`GPL-2.0-or-later`) hosting `Freedoom`, `OpenLara (.PHD Engine)`, `CubeBoy (8-Bit Handheld)`, and `Gunk City 3D`. See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/).
+- **`app1` (`0x650000` — `firmware/GunkArcade_GPL`):** Standalone open-source Arcade executable (`GPL-2.0-or-later`) hosting `Freedoom`, `OpenLara (.PHD Engine)`, `CubeBoy (8-Bit Handheld)`, and `Gunk City 3D` (**zero** diagnostic, flasher, or `GunkDong` code linked into `app1`). See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/).
+- **Zero OEM Binaries or Private Shop IP in Git:** Zero `.gbf`, `.utl`, OEM `.bin`/`.dll`/`.jar`, `rfile*`, `tech2*`, `eprom*`, `SAS*`, commercial `.WAD`/`.GRP`/`.PHD`/`.GBC` ROMs, `$27` secret tables, `Duke3D`/`BUILDLIC` files, or private shop files exist in this repository.
 
----
-
-*Independent aftermarket diagnostic project compatible with 1998–2011 Saab vehicles. Not affiliated with, sponsored by, or endorsed by Saab AB, Scania CV AB, Hedin Parts & Logistics, or General Motors.*
+## 3. Legal Disclaimers & Trademark Non-Affiliation
+- **"AS IS" No-Warranty Disclaimer:** PROVIDED STRICTLY **"AS IS"**, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. IN NO EVENT SHALL JOHN BENJAMIN SANDERSON OR SANDERSON TECH LLC BE LIABLE FOR ANY CLAIM, VEHICLE IMMOBILIZATION, MODULE DAMAGE, PERSONAL INJURY, OR INCIDENTAL/CONSEQUENTIAL DAMAGES.
+- **Trademark Non-Affiliation Notice:** Independent aftermarket diagnostic and research project compatible with 1998–2011 Saab vehicles. Not affiliated with, sponsored by, or endorsed by Saab AB, Scania CV AB, Hedin Parts & Logistics, or General Motors.

@@ -582,6 +582,10 @@ uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
   return retPts;
 }
 
+uint8_t boardHalLastTouchId(uint8_t idx) {
+  return idx;
+}
+
 bool boardHalReadTouch(int16_t& outX, int16_t& outY) {
   return boardHalReadTouchPoints(&outX, &outY, 1U) > 0U;
 }

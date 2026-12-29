@@ -23,11 +23,11 @@ uint8_t clampU8(uint8_t v, uint8_t lo, uint8_t hi) {
 } // namespace
 
 const ThemePresetInfo kThemePresets[THEME_PRESET_COUNT] = {
-    { "NIGHT PANEL GREEN",     "GREEN",    140U,  80U,  6U, 0x2EE86EUL },
-    { "BLACKOUT AMOLED",       "AMOLED",   160U, 100U,  0U, 0x00E599UL },
-    { "GUNK WORKSHOP SLATE",   "SLATE",    198U,  76U, 14U, 0x14B866UL },
-    { "ICE-BLOCK NORDIC BLUE", "NORDIC",   211U,  70U, 16U, 0x4DA3FFUL },
-    { "SHOP BAY DAYLIGHT",     "DAYLIGHT", 210U,  12U, 96U, 0xF3F5F8UL }
+    { "Night Panel Green",     "GREEN",    140U,  80U,  6U, 0x2EE86EUL },
+    { "Blackout AMOLED",       "AMOLED",   160U, 100U,  0U, 0x00E599UL },
+    { "Gunk Workshop Slate",   "SLATE",    198U,  76U, 14U, 0x14B866UL },
+    { "Ice-Block Nordic Blue", "NORDIC",   211U,  70U, 16U, 0x4DA3FFUL },
+    { "Shop Bay Daylight",     "DAYLIGHT", 210U,  12U, 96U, 0xF3F5F8UL }
 };
 
 UiThemeConfig makeStockSaabTheme() {

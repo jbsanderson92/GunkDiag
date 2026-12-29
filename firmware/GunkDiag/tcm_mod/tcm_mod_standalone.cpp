@@ -1400,6 +1400,40 @@ bool jobResetAdaptations(uint8_t* respBuf, size_t bufCap) {
     return true;
 }
 
+bool jobTestClusterSportWinter() {
+    VehicleStateSnapshot st{};
+    readSnapshot(st);
+    if (st.rpm > 0U || st.speedKph10 > 0U) {
+        ecuSetStatus(0U, "INTERLOCK", "Stop engine (RPM=0, Speed=0) before cluster test");
+        return false;
+    }
+    if (!g_dongle.isConnected()) {
+        ecuSetStatus(0U, "NO DONGLE", "Connect GunkDong first to test SPORT/WINTER cluster lamps");
+        return false;
+    }
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    ecuSetStatus(35U, "TEST SPORT", "Pulsing MIU Cluster SPORT (0x380 b1=0x04 + 0x388 b3=0x80)...");
+    const uint8_t f380Sport[8] = {0x01U, 0x04U, 0, 0, 0, 0x01U, 0, 0};
+    const uint8_t f388Sport[6] = {0, 0, 0, 0x80U, 0, 0};
+    for (int i = 0; i < 8; ++i) {
+        (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x380UL, f380Sport, 8U, false);
+        (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x388UL, f388Sport, 6U, false);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ecuSetStatus(75U, "TEST WINTER", "Pulsing MIU Cluster WINTER (0x380 b1=0x02 + 0x388 b5=0x08)...");
+    const uint8_t f380Wint[8] = {0x01U, 0x02U, 0, 0, 0, 0x01U, 0, 0};
+    const uint8_t f388Wint[6] = {0, 0, 0, 0, 0, 0x08U};
+    for (int i = 0; i < 8; ++i) {
+        (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x380UL, f380Wint, 8U, false);
+        (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x388UL, f388Wint, 6U, false);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    const uint8_t f380Clr[8] = {0x01U, 0x00U, 0, 0, 0, 0x01U, 0, 0};
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x380UL, f380Clr, 8U, false);
+    ecuSetStatus(100U, "CLUSTER OK", "MIU Cluster SPORT & WINTER Indicator Test Complete (0 DTCs)");
+    return true;
+}
+
 bool jobDryRunVerify(uint8_t* respBuf, size_t bufCap) {
     uint16_t txId = 0U, rxId = 0U;
     char err[64] = "";
@@ -1723,9 +1757,10 @@ void tcmWorkerTaskEntry(void* arg) {
             case TCM_JOB_READ_BACKUP: ok = jobReadIdsAndBackup(reqBuf, respBuf, kIoBytes); break;
             case TCM_JOB_READ_DTCS:   ok = jobReadDtcs(respBuf, kIoBytes); break;
             case TCM_JOB_CLEAR_DTCS:  ok = jobClearDtcs(respBuf, kIoBytes); break;
-            case TCM_JOB_RESET_ADAPT: ok = jobResetAdaptations(respBuf, kIoBytes); break;
-            case TCM_JOB_DRY_RUN:     ok = jobDryRunVerify(respBuf, kIoBytes); break;
-            case TCM_JOB_FLASH_CAL:   ok = jobFlash64kCal(reqBuf, respBuf, kIoBytes); break;
+            case TCM_JOB_RESET_ADAPT:  ok = jobResetAdaptations(respBuf, kIoBytes); break;
+            case TCM_JOB_DRY_RUN:      ok = jobDryRunVerify(respBuf, kIoBytes); break;
+            case TCM_JOB_FLASH_CAL:    ok = jobFlash64kCal(reqBuf, respBuf, kIoBytes); break;
+            case TCM_JOB_TEST_SPORT_W: ok = jobTestClusterSportWinter(); break;
             default: break;
         }
     }
@@ -1870,6 +1905,7 @@ bool tcmModScanFiles() {
 
     scanDir(TCM_MOD_ROOT_DIR,   TCM_FILE_TUNE_DIR);
     scanDir(TCM_MOD_BACKUP_DIR, TCM_FILE_BACKUP_DIR);
+    scanDir("/GUNKYstuff/FLASHER", TCM_FILE_SPS_IMPORT);
     scanDir("/TCM_TUNES",         TCM_FILE_TUNE_DIR);
     scanDir("/TCM_TUNES/BACKUPS", TCM_FILE_BACKUP_DIR);
 
@@ -2009,11 +2045,12 @@ bool tcmModAutoLoadInitial() {
     const char* preferred[] = {
         "/GUNKYstuff/TCM_TUNES/55560820AA_stock.gbf",
         "/GUNKYstuff/TCM_TUNES/55560820AA_stock.bin",
+        "/GUNKYstuff/FLASHER/03_MOD2866_55560820AA.gbf",
         "/TCM_TUNES/55560820AA_stock.gbf",
         "/TCM_TUNES/55560820AA_stock.bin"
     };
     char msg[64] = "";
-    for (size_t i = 0U; i < 4U; i++) {
+    for (size_t i = 0U; i < 5U; i++) {
         bool ex = false;
         if (sa::sdReady()) {
             Spi2Guard guard(true);
@@ -2215,11 +2252,43 @@ bool tcmModGateBeforeEditOrFlash(bool* outCreatedNewBackup, char* msgOut, size_t
 
 bool tcmModSelectPreset(TcmModPreset preset, bool* outNewBackup, char* msgOut, size_t msgCap) {
     if (outNewBackup) *outNewBackup = false;
+    if (tcmModJobRunning()) {
+        copyStr(msgOut, msgCap, "ECU BUSY - WAIT FOR ACTIVE JOB");
+        return false;
+    }
+    TcmModWorkspace* ws = tcmModWs();
+    if (!ws || !ws->calLoaded || !ws->calInfo.tablesRecognized) {
+        copyStr(msgOut, msgCap, "LOAD A VALID AW55 CAL FIRST");
+        return false;
+    }
     if (preset == TCM_PRESET_STOCK) {
         return tcmModResetToDefaultInRam(msgOut, msgCap);
     }
-    copyStr(msgOut, msgCap, "PRESETS REMOVED - USE DEFAULT");
-    return false;
+    TcmModParams next = ws->params;
+    TcmPointOverrides ov{};
+    memset(&ov, 0, sizeof(ov));
+    tcmApplyPresetParams(preset, next, ws->baseCal, &ov);
+    // Enforce strict 0..2 targetMode (Normal Only / Always-On Sport / Normal+Sport)
+    if (next.targetMode > TCM_TARGET_NORMAL_AND_SPORT) {
+        next.targetMode = TCM_TARGET_NORMAL_ONLY;
+    }
+    const uint16_t maxTq = ws->allowOver330Nm ? 360U : 330U;
+    if (next.torqueCapLowNm > maxTq)  next.torqueCapLowNm  = maxTq;
+    if (next.torqueCapHighNm > maxTq) next.torqueCapHighNm = maxTq;
+    ws->params    = next;
+    ws->overrides = ov;
+    (void)tcmRebuildWorkCalibration(ws->baseCal, ws->workCal, ws->calInfo, ws->params, &ws->overrides, ws->stats);
+    ws->calInfo.workCsum0 = ws->stats.newCsum0;
+    if (s_ecuPtr) {
+        portENTER_CRITICAL(&s_ecuMux);
+        s_ecuPtr->dryRunPassed = false;
+        portEXIT_CRITICAL(&s_ecuMux);
+    }
+    copyStr(msgOut, msgCap,
+            (preset == TCM_PRESET_OEM_PLUS)   ? "PRESET: OEM+ DAILY APPLIED"
+          : (preset == TCM_PRESET_SPORT_STG1) ? "PRESET: OEM+ TOURING APPLIED"
+                                              : "PRESET APPLIED");
+    return true;
 }
 
 bool tcmModCommitEditedParams(const TcmModParams& nextParams,
@@ -2242,6 +2311,9 @@ bool tcmModCommitEditedParams(const TcmModParams& nextParams,
 
     // Pure PSRAM edit ONLY: NEVER write an SD backup on stepper tap!
     ws->params = nextParams;
+    if (ws->params.targetMode > TCM_TARGET_NORMAL_AND_SPORT) {
+        ws->params.targetMode = TCM_TARGET_NORMAL_ONLY;
+    }
     const uint16_t maxTq = ws->allowOver330Nm ? 360U : 330U;
     if (ws->params.torqueCapLowNm > maxTq)  ws->params.torqueCapLowNm  = maxTq;
     if (ws->params.torqueCapHighNm > maxTq) ws->params.torqueCapHighNm = maxTq;

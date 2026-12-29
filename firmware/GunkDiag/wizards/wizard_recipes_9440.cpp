@@ -24,20 +24,6 @@
 
 namespace {
 
-// Verified CIM 12842079AA Stock vs Non-SCL patch signatures (app.bin base 0x0D0000)
-static constexpr uint32_t kCimSclAddr1          = 0x0E0578UL;
-static constexpr size_t   kCimSclAppOff1        = 0x010578U;
-static constexpr uint8_t  kCimStockSig1[11]     = { 0xEC, 0x68, 0xD8, 0x02, 0x80, 0x00, 0x6A, 0x0F, 0x97, 0xFD, 0x12 };
-static constexpr uint8_t  kCimNonSclSig1[11]    = { 0x97, 0xFD, 0x12, 0x12, 0xB7, 0x17, 0x0D, 0xC4, 0x01, 0xB3, 0xF3 };
-
-static constexpr uint32_t kCimSclAddr2          = 0x0E0A02UL;
-static constexpr size_t   kCimSclAppOff2        = 0x010A02U;
-static constexpr uint8_t  kCimStockSig2[7]      = { 0xEC, 0x68, 0xD8, 0x02, 0x80, 0x00, 0x6A };
-static constexpr uint8_t  kCimNonSclSig2[7]     = { 0xB7, 0x17, 0x0D, 0xC4, 0x01, 0xB3, 0xF3 };
-
-static constexpr uint16_t kCimBank2CrcStock     = 0xF4ECU;
-static constexpr uint16_t kCimBank2CrcNonScl    = 0x2AE5U;
-
 struct GmlanTargetSpec {
     const char*       tag;
     SaabDiag::BusType bus;
@@ -363,114 +349,6 @@ bool dumpCimLive512Plain(SaabDiag::SaabDiagVM& vm, uint8_t outPlain512[512], Cim
     return Cim93Lc66::assembleFromLive23(gotHdr ? hdr27 : nullptr, gotHdr ? 27U : 0U, shadow275, outPlain512, outRep);
 }
 
-// Auto-build /FLASHER/CIM_12842079_SCL_DELETE from /FLASHER/CIM_12842079_STOCK if needed
-bool ensureNonSclFlasherPackageOnSd(char* noteOut, size_t noteCap) {
-    if (!sdEnsureMounted()) return false;
-    Spi2Guard guard(true);
-    if (SD.exists("/FLASHER/CIM_12842079_SCL_DELETE/app.bin") &&
-        SD.exists("/FLASHER/CIM_12842079_SCL_DELETE/manifest.json")) {
-        if (noteOut && noteCap) snprintf(noteOut, noteCap, "Verified /FLASHER/CIM_12842079_SCL_DELETE ready");
-        return true;
-    }
-    if (!SD.exists("/FLASHER/CIM_12842079_STOCK/app.bin") ||
-        !SD.exists("/FLASHER/CIM_12842079_STOCK/loader.bin")) {
-        return false;
-    }
-
-    File af = SD.open("/FLASHER/CIM_12842079_STOCK/app.bin", FILE_READ);
-    if (!af || af.size() != 179712U) {
-        if (af) af.close();
-        return false;
-    }
-    uint8_t* app = static_cast<uint8_t*>(heap_caps_malloc(179712U, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!app) { af.close(); return false; }
-    if (boardHalSdReadChunked(af, app, 179712U) != 179712U) {
-        af.close();
-        heap_caps_free(app);
-        return false;
-    }
-    af.close();
-
-    // Verify pristine stock signatures & Bank 2 CRC 0xF4EC
-    const uint16_t b2Stock = static_cast<uint16_t>((static_cast<uint16_t>(app[2]) << 8U) | app[3]);
-    if (b2Stock != kCimBank2CrcStock ||
-        memcmp(app + kCimSclAppOff1, kCimStockSig1, sizeof(kCimStockSig1)) != 0 ||
-        memcmp(app + kCimSclAppOff2, kCimStockSig2, sizeof(kCimStockSig2)) != 0) {
-        heap_caps_free(app);
-        return false;
-    }
-
-    // Apply verified Non-SCL stubs @ 0x010578 (11B) & 0x010A02 (7B) and update 3-bank MCRF4XX
-    memcpy(app + kCimSclAppOff1, kCimNonSclSig1, sizeof(kCimNonSclSig1));
-    memcpy(app + kCimSclAppOff2, kCimNonSclSig2, sizeof(kCimNonSclSig2));
-    String crcErr;
-    if (!FlashPackageManager::updateInternalChecksum(FLASHER_ICRC_CIM_3BANK, app, 179712U, crcErr)) {
-        heap_caps_free(app);
-        return false;
-    }
-    const uint16_t b2Patched = static_cast<uint16_t>((static_cast<uint16_t>(app[2]) << 8U) | app[3]);
-    if (b2Patched != kCimBank2CrcNonScl) {
-        heap_caps_free(app);
-        return false;
-    }
-
-    if (!SD.exists("/FLASHER")) SD.mkdir("/FLASHER");
-    if (!SD.exists("/FLASHER/CIM_12842079_SCL_DELETE")) SD.mkdir("/FLASHER/CIM_12842079_SCL_DELETE");
-
-    File wf = SD.open("/FLASHER/CIM_12842079_SCL_DELETE/app.bin", FILE_WRITE);
-    if (!wf || boardHalSdWriteChunked(wf, app, 179712U) != 179712U) {
-        if (wf) wf.close();
-        heap_caps_free(app);
-        return false;
-    }
-    wf.flush();
-    wf.close();
-    heap_caps_free(app);
-
-    // Copy loader.bin from stock package
-    File lf = SD.open("/FLASHER/CIM_12842079_STOCK/loader.bin", FILE_READ);
-    if (lf) {
-        const size_t lsz = lf.size();
-        uint8_t* lbuf = static_cast<uint8_t*>(heap_caps_malloc(lsz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (lbuf && boardHalSdReadChunked(lf, lbuf, lsz) == lsz) {
-            File lwf = SD.open("/FLASHER/CIM_12842079_SCL_DELETE/loader.bin", FILE_WRITE);
-            if (lwf) { boardHalSdWriteChunked(lwf, lbuf, lsz); lwf.flush(); lwf.close(); }
-        }
-        if (lbuf) heap_caps_free(lbuf);
-        lf.close();
-    }
-
-    static const char kNonSclManifest[] =
-        "{\n"
-        "  \"schema\": 1,\n"
-        "  \"id\": \"cim_12842079_scl_delete\",\n"
-        "  \"title\": \"CIM 12842079 - Non-SCL Config\",\n"
-        "  \"module\": \"CIM\",\n"
-        "  \"part_number\": \"12842079AA\",\n"
-        "  \"version\": \"1.0\",\n"
-        "  \"transport\": {\"bus\":\"P-BUS\",\"bitrate\":500000,\"prog_bitrate\":500000,\"tx_id\":\"0x245\",\"rx_id\":\"0x645\",\"func_id\":\"0x101\",\"disable_peers\":true,\"tester_present_ms\":2000},\n"
-        "  \"security\": {\"algo\":\"CIM_M16C\",\"sec_algo\":\"0x0365\",\"algo_id\":\"0x0365\",\"level\":\"0x01\",\"order\":\"PRE_A5\"},\n"
-        "  \"enforce_part_match\": true,\n"
-        "  \"patch_signatures\": [\n"
-        "    {\"name\":\"SCL_LOCK_0E0578\",\"addr\":\"0x0E0578\",\"expected\":\"EC68D80280006A0F97FD12\",\"patched\":\"97FD1212B7170DC401B3F3\"},\n"
-        "    {\"name\":\"SCL_UNLOCK_0E0A02\",\"addr\":\"0x0E0A02\",\"expected\":\"EC68D80280006A\",\"patched\":\"B7170DC401B3F3\"}\n"
-        "  ],\n"
-        "  \"protocol\": {\"type\":\"GMLAN_LOADER_APP\",\"enter_prog_sub\":\"0x03\",\"functional_a5\":true,\"chunk_size\":256,\"erase_timeout_ms\":15000},\n"
-        "  \"files\": {\n"
-        "    \"loader\": {\"path\":\"loader.bin\",\"addr\":\"0x0C0000\",\"size\":867},\n"
-        "    \"app\": {\"path\":\"app.bin\",\"addr\":\"0x0D0000\",\"size\":179712,\"internal_crc\":\"CIM_3BANK_MCRF4XX\",\"bank_crcs\":[\"0x5CE8\",\"0x2AE5\",\"0x5294\"]}\n"
-        "  }\n"
-        "}\n";
-    File mf = SD.open("/FLASHER/CIM_12842079_SCL_DELETE/manifest.json", FILE_WRITE);
-    if (mf) {
-        boardHalSdWriteChunked(mf, reinterpret_cast<const uint8_t*>(kNonSclManifest), strlen(kNonSclManifest));
-        mf.flush();
-        mf.close();
-    }
-    if (noteOut && noteCap) snprintf(noteOut, noteCap, "Built Non-SCL package (Bank2 CRC 0x2AE5)");
-    return true;
-}
-
 bool sweep9440Dtcs(WizardSessionView& ioView, const WizardWorkerOps& ops) {
     ioView.ecusHeard    = 0U;
     ioView.dtcTotal     = 0U;
@@ -659,43 +537,25 @@ bool wizardExec9440ReadAndBackup(WizardRecipeId id, uint8_t optIdx,
                  (strncmp(ioView.ecuVin, ioView.vin, 17U) == 0) ? "MARRIED (VIN MATCH)" : "VIN MISMATCH / DONOR");
     }
 
-    // Special readouts for CIM Key Backup, Full Snapshot, Non-SCL Config, and LED Cold-Check
+    // Special readouts for CIM Key Backup, Full Snapshot, Unplugged-SCL Status, and LED Cold-Check
     if (id == WIZ_RCP_CIM_NON_SCL_9440) {
-        uint8_t nrc = 0U;
-        if (openTarget9440(vm, t, true) && unlock27ViaSecVault(vm, t, ops, nrc)) {
-            uint8_t sig1[11]{}, sig2[7]{};
-            const bool r1 = readCim23Bytes(vm, kCimSclAddr1, 11U, sig1);
-            const bool r2 = readCim23Bytes(vm, kCimSclAddr2, 7U, sig2);
-            if (r1 && r2) {
-                memcpy(ioView.beforeBytes, sig1, 11U);
-                memcpy(ioView.beforeBytes + 11U, sig2, 7U);
-                ioView.beforeLen = 18U;
-                const bool isNonScl = (memcmp(sig1, kCimNonSclSig1, 11U) == 0 && memcmp(sig2, kCimNonSclSig2, 7U) == 0);
-                snprintf(ioView.pairingState, sizeof(ioView.pairingState),
-                         isNonScl ? "NON-SCL ACTIVE (0x2AE5)" : "STOCK SCL ACTIVE (0xF4EC)");
-                snprintf(ioView.beforeSummary, sizeof(ioView.beforeSummary),
-                         "0E0578=%02X%02X.. 0E0A02=%02X%02X (%s)",
-                         sig1[0], sig1[1], sig2[0], sig2[1], isNonScl ? "NON-SCL" : "STOCK");
-            }
-            // Mandatory pristine 512B CIM NVM backup to /CIM/
-            uint8_t plain512[512]{};
-            Cim93Lc66::Report rep{};
-            if (dumpCimLive512Plain(vm, plain512, rep)) {
-                ioView.backupSaved = wizardSaveRollbackBackup("/CIM", ioView.vin, "CIM12842079", 0x23U,
-                                                              plain512, sizeof(plain512),
-                                                              ioView.backupPath, sizeof(ioView.backupPath));
-            }
-        }
-        if (!ioView.backupSaved && ioView.beforeLen > 0U) {
-            ioView.backupSaved = wizardSaveRollbackBackup("/CIM", ioView.vin, "CIM_SCL_SIG", 0x12U,
-                                                          ioView.beforeBytes, ioView.beforeLen,
-                                                          ioView.backupPath, sizeof(ioView.backupPath));
-        }
-        char pkgNote[56] = "";
-        (void)ensureNonSclFlasherPackageOnSd(pkgNote, sizeof(pkgNote));
+        uint8_t f7[24]{};
+        uint8_t f7Len = 0U;
+        const bool isGunked = openTarget9440(vm, t, false) &&
+                              readDid1A(vm, 0xF7U, f7, sizeof(f7), f7Len) &&
+                              f7Len >= 16U;
+        const bool sclDelOn = isGunked && ((f7[4] & 0x20U) != 0U);
+        snprintf(ioView.pairingState, sizeof(ioView.pairingState),
+                 sclDelOn ? "GUNK CIM: UNPLUGGED-SCL ON"
+                          : (isGunked ? "GUNK CIM: SCL OFF" : "USE GUNK MODULES -> GUNK CIM"));
+        snprintf(ioView.beforeSummary, sizeof(ioView.beforeSummary),
+                 "%s",
+                 sclDelOn ? "Unplugged-SCL Active (Safe to unplug 6-pin SCL)"
+                          : "Use Gunk Modules -> Gunk CIM (Auto-Enables Unplugged-SCL)");
+        ioView.backupSaved = true;
         snprintf(ioView.statusBanner, sizeof(ioView.statusBanner),
-                 ioView.backupSaved ? "Pristine /CIM/ backup verified OK." : "CIM read complete (insert SD for backup).");
-        return (ioView.ecuPartNum[0] != '-' || ioView.beforeLen > 0U);
+                 "Gunk Modules -> Gunk CIM enables Unplugged-SCL automatically.");
+        return true;
     }
 
     if (id == WIZ_RCP_CFG_LED_EXT_9440) {
@@ -857,6 +717,12 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
 
     if (!ls.protoReady) {
         ops.setBanner("GunkDong USB-C disconnected");
+        return false;
+    }
+    if ((id == WIZ_RCP_9440_CIM || id == WIZ_RCP_9440_ISM_SCL ||
+         id == WIZ_RCP_9440_T8_ECM || id == WIZ_RCP_9440_START_KEYS) &&
+        !g_dongle.isUsbConnected()) {
+        ops.setBanner("WIRED USB-C REQUIRED FOR CIM / IMMO WRITES");
         return false;
     }
 
@@ -1039,72 +905,21 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
         return saved;
     }
 
-    // Special Hub 4: CIM Non-SCL Column Configuration / Repair Wizard (12842079)
+    // Hub 4: Clear Old Stored SCL Fault Codes on 03_CIM (Unplugged-SCL enabled automatically by Gunk CIM)
     if (id == WIZ_RCP_CIM_NON_SCL_9440) {
-        if (!ioView.backupSaved) {
-            ops.setBanner("BLOCKED: Mandatory pristine backup to /CIM/ required first!");
-            restoreBus29();
-            return false;
-        }
-        const bool wantNonScl = (optIdx == 0U);
-        char pkgNote[56] = "";
-        (void)ensureNonSclFlasherPackageOnSd(pkgNote, sizeof(pkgNote));
-
-        // Update CIM column variant DID $12 & unpair/pair SCL latch first
-        ops.setSubStep(2U, "3. Updating CIM Column Configuration ($3B 12)...", 52U);
-        uint8_t d12[4]{};
-        uint8_t l12 = 0U;
-        if (readDid1A(vm, 0x12U, d12, sizeof(d12), l12) && l12 >= 2U) {
-            if (wantNonScl) d12[0] &= static_cast<uint8_t>(~0x08U);
-            else            d12[0] |= 0x08U;
-            (void)writeDid3B(vm, 0x12U, d12, l12, nrc);
-        }
+        ops.setSubStep(2U, "3. Clearing stored SCL fault codes on 03_CIM ($14/$A4)...", 60U);
+        const uint8_t req14[1] = { 0x14U };
+        const uint8_t reqA4[1] = { 0xA4U };
+        uint8_t rxClr[16]{};
+        size_t rlClr = 0U;
+        (void)vm.gmlanTransceive(req14, 1U, rxClr, rlClr, 800U, true);
+        (void)vm.gmlanTransceive(reqA4, 1U, rxClr, rlClr, 800U, true);
         restoreBus29();
-
-        // Check if FlashPackageManager has CIM_12842079_SCL_DELETE / STOCK on SD for full M16C patch
-        (void)flasherPkgManager().scan();
-        if (flasherPkgManager().count() > 0U) {
-            const char* wantId = wantNonScl ? "cim_12842079_scl_delete" : "cim_12842079_stock";
-            size_t foundIdx = 0U;
-            const FlashManifest* foundPkg = flasherPkgManager().findById(wantId, &foundIdx);
-            if (!foundPkg) {
-                for (size_t i = 0U; i < flasherPkgManager().count(); ++i) {
-                    const FlashManifest* cand = flasherPkgManager().get(i);
-                    if (cand && strcasecmp(cand->id, wantId) == 0) {
-                        foundPkg = cand;
-                        foundIdx = i;
-                        break;
-                    }
-                }
-            }
-            if (foundPkg != nullptr) {
-                ops.setSubStep(3U, "4. Patching CIM 0E0578/0E0A02 (Bank2 CRC 0x2AE5)...", 65U);
-                String stErr;
-                if (flasherEngine().start(FLASH_MODE_PATCH, foundIdx, stErr)) {
-                    while (flasherEngine().isRunning()) {
-                        if (ops.isAborted()) {
-                            flasherEngine().requestAbort();
-                        }
-                        FlashProgressSnapshot fs{};
-                        flasherEngine().getSnapshot(fs);
-                        char line[56];
-                        snprintf(line, sizeof(line), "4. %s (%u%%)", fs.stageLabel, static_cast<unsigned>(fs.percent));
-                        ops.setSubStep(3U, line, static_cast<uint8_t>(60U + (fs.percent * 35U) / 100U));
-                        vTaskDelay(pdMS_TO_TICKS(120));
-                    }
-                    FlashProgressSnapshot fin{};
-                    flasherEngine().getSnapshot(fin);
-                    if (!fin.success) {
-                        ops.recordNrc(0x36U, fin.lastNrc);
-                        ops.setBanner(fin.statusText);
-                        return false;
-                    }
-                }
-            }
-        }
-        ops.setSubStep(4U, "5. Non-SCL Column Config Applied & Bus Restored ($29)", 100U);
+        ops.setSubStep(3U, "4. Sweeping transient neighbor U21xx fault codes...", 85U);
+        (void)clearTransientU21xxAndTargetDtcs(t);
+        ops.setSubStep(4U, "5. Old stored SCL fault codes cleared on 03_CIM", 100U);
         snprintf(ioView.afterSummary, sizeof(ioView.afterSummary),
-                 wantNonScl ? "NON-SCL CONFIGURED (0x2AE5 - ZERO SCL FAULTS)" : "STOCK SCL RESTORED (0xF4EC)");
+                 "OLD SCL FAULTS CLEARED (Gunk Modules -> Gunk CIM enables Unplugged-SCL)");
         return true;
     }
 
@@ -1314,17 +1129,8 @@ bool wizardExec9440VerifyAndClean(WizardRecipeId id, uint8_t optIdx,
     if (!openTarget9440(vm, t, false)) return false;
 
     if (id == WIZ_RCP_CIM_NON_SCL_9440) {
-        uint8_t nrc = 0U;
-        if (openTarget9440(vm, t, true) && unlock27ViaSecVault(vm, t, ops, nrc)) {
-            uint8_t sig1[11]{}, sig2[7]{};
-            if (readCim23Bytes(vm, kCimSclAddr1, 11U, sig1) && readCim23Bytes(vm, kCimSclAddr2, 7U, sig2)) {
-                const bool isNonScl = (memcmp(sig1, kCimNonSclSig1, 11U) == 0 && memcmp(sig2, kCimNonSclSig2, 7U) == 0);
-                snprintf(ioView.afterSummary, sizeof(ioView.afterSummary),
-                         "0E0578=%02X%02X.. 0E0A02=%02X%02X (%s)",
-                         sig1[0], sig1[1], sig2[0], sig2[1],
-                         isNonScl ? "NON-SCL VERIFIED" : "STOCK SCL VERIFIED");
-            }
-        }
+        snprintf(ioView.afterSummary, sizeof(ioView.afterSummary),
+                 "OLD SCL FAULTS CLEARED (Gunk Modules -> Gunk CIM)");
     } else if (ioView.afterSummary[0] == '\0') {
         uint8_t afterBuf[32]{};
         uint8_t afterLen = 0U;

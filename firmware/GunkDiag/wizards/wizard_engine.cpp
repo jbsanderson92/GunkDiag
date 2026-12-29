@@ -42,12 +42,12 @@ enum WizJobType : uint8_t {
 };
 
 static const WizardHubDef kHubs[WIZ_HUB_COUNT] = {
-    { WIZ_HUB_SCAN_TRIAGE, "1. Full Scan & Fault Triage",   "ALL BUS",  "SCAN & FAULT TRIAGE"  },
-    { WIZ_HUB_ADD_REMOVE,  "2. Add / Remove Modules",       "MARRY",    "ADD / REMOVE MODULES" },
-    { WIZ_HUB_KEYS_START,  "3. Keys & 6-Link Start Chain",  "6-LINK",   "KEYS & START CHAIN"   },
-    { WIZ_HUB_CALIBRATE,   "4. Calibrations & Resets",      "CAL/RST",  "CALIBRATIONS & RESET" },
-    { WIZ_HUB_CODING_CIM,  "5. Variant Coding & CIM Suite", "$3B/CIM",  "CODING & CIM SUITE"   },
-    { WIZ_HUB_ACTUATORS,   "6. Bidirectional Actuators",    "$AE/$30",  "ACTUATOR TEST DECK"   },
+    { WIZ_HUB_SCAN_TRIAGE, "Full Scan & Fault Triage",   "ALL BUS",  "SCAN & FAULT TRIAGE"  },
+    { WIZ_HUB_ADD_REMOVE,  "Add / Remove Modules",       "MARRY",    "ADD / REMOVE MODULES" },
+    { WIZ_HUB_KEYS_START,  "Keys & 6-Link Start Chain",  "6-LINK",   "KEYS & START CHAIN"   },
+    { WIZ_HUB_CALIBRATE,   "Calibrations & Resets",      "CAL/RST",  "CALIBRATIONS & RESET" },
+    { WIZ_HUB_CODING_CIM,  "Variant Coding & CIM Suite", "$3B/CIM",  "CODING & CIM SUITE"   },
+    { WIZ_HUB_ACTUATORS,   "Bidirectional Actuators",    "$AE/$30",  "ACTUATOR TEST DECK"   },
 };
 
 static constexpr uint16_t kGateWriteSec =
@@ -308,7 +308,7 @@ static const WizardRecipeDef kRecipes[WIZ_RCP_COUNT] = {
 
     { WIZ_RCP_CFG_EXTRA_FACTORY_9440, WIZ_HUB_CODING_CIM, WIZ_PLAT_9440, 2003, 2014,
       kGateWriteNoSec, 11800, WIZ_UI_STANDARD,
-      "BCM/UEC", "Extra Factory Options (EU Fob & Lights)", "I-BUS",
+      "BCM/UEC", "EU Fob Windows & Follow-Home ($3B)", "I-BUS",
       "Doors closed, Ignition ON (0 RPM), 12V HVWU active", "Saves rollback .bak & enables EU Fob Windows / Follow-Home",
       4, { "EU Key-Fob Remote Windows + Sunroof ON", "Key-Out Auto-Unlock All Doors ON", "Follow-Me-Home 60s + Tear-Wipe ON", "Euro Fog-as-DRL Mode ON", nullptr } },
 
@@ -325,10 +325,11 @@ static const WizardRecipeDef kRecipes[WIZ_RCP_COUNT] = {
       1, { "Capture Full Snapshot to /CIM/<VIN>_<TS>/", nullptr, nullptr, nullptr, nullptr } },
 
     { WIZ_RCP_CIM_NON_SCL_9440, WIZ_HUB_CODING_CIM, WIZ_PLAT_9440, 2003, 2014,
-      kGateWriteSec, 12000, WIZ_UI_STANDARD,
-      "CIM", "CIM Non-SCL Column Config / Repair", "12842079",
-      "Confirm physical SCL bolt is retracted/removed & >=12.0V", "Enforces pristine /CIM/ backup -> applies Non-SCL config",
-      2, { "Apply Non-SCL Column Config (Zero Faults)", "Restore Stock SCL Column Config", nullptr, nullptr, nullptr } },
+      kGateCal, 11500, WIZ_UI_STANDARD,
+      "CIM", "Unplugged-SCL Status & Clear SCL Faults", "AUTO ON",
+      "Unplugged-SCL is enabled automatically in Gunk Modules -> Gunk CIM",
+      "Clears old stored SCL fault codes ($14/$A4) on 03_CIM",
+      1, { "Clear Old Stored SCL Fault Codes", nullptr, nullptr, nullptr, nullptr } },
 
     // ---- Hub 4: Variant Coding ($3B) K-Line (9600 / 9400) ----
     { WIZ_RCP_CFG_DRL_KL, WIZ_HUB_CODING_CIM, WIZ_PLAT_9600 | WIZ_PLAT_9400, 1998, 2009,

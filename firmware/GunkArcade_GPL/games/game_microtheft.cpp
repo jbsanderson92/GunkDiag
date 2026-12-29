@@ -876,7 +876,7 @@ static void microTheftTask(void* arg) {
 
         if (tin.openGear) {
             ov::GunkSettingsDesc desc{};
-            desc.gameTitle     = "GUNK SETTINGS — GUNK CITY 3D";
+            desc.gameTitle     = "GUNK SETTINGS - GUNK CITY 3D";
             desc.saveLabel     = "SAVE PROGRESS";
             desc.onSave        = mtSaveProgressCb;
             desc.extraLabel    = isDrivingMode() ? "PAUSE GAME" : "MAIN MENU";

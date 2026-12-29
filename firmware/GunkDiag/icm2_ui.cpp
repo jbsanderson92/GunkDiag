@@ -555,7 +555,10 @@ enum ScreenId : uint8_t {
     SCR_GAME_OPENLARA,        // Deterministic return target alias for OpenLara detail hub
     SCR_GAME_MICROTHEFT,      // Deterministic return target alias for Micro Theft 3D detail hub
     SCR_LED_ENABLE,           // In-process LED Enabler (UEC/REC THEME MenuRow switches)
-    SCR_CIM_ADJUST_HOME,      // In-process CIM Adjustments 5-row THEME menu
+    SCR_CIM_ADJUST_HOME,      // In-process CIM & Keys home menu
+    SCR_CIM_KEY_VIEWER,       // CIM & Keys -> 93LC66A Backup & Key Slot Viewer
+    SCR_CIM_5ISK_PAIR,        // CIM & Keys -> 5-ISK Multi-Car & Ignition Key Pairing
+    SCR_CIM_SCL_STATUS,       // CIM & Keys -> Unplugged-SCL Status & Old Fault Clear
     SCR_CIM_WIZ_PAGE,         // Uniform Page-by-Page Tech 2 CIM Wizard screen
     SCR_CIM_NVM_EDIT_MENU,    // Row 2 Page 3: Live 93LC66A NVM Adjustments list
     SCR_CIM_SERVICE_MENU,     // Row 4: CIM Tech 2 Service Wizards list
@@ -566,8 +569,9 @@ enum ScreenId : uint8_t {
     SCR_CIM_BACKUP_MENU,      // Row 5: Unique Saved Backups & Restore Wizard picker
     SCR_BLE_DONGLE_PICKER,    // SCR_HOME / Dongle Settings > Connect Dongle (lifetime 1-to-1 BLE pairing)
     SCR_TH_CTRL_LAYOUT,       // THEME > Controller Layout (full-screen live interactive preview + drag-to-move)
-    SCR_GUNK_MODULES_V25,     // APPS > Gunk Modules (v2.4.5 1-Pass Zero-DTC Installer)
-    SCR_EXTRA_FACTORY_V25,    // APPS > Extra Factory Options (<1s $3B F7 + CIM MAUTO Shifters)
+    SCR_GUNK_MODULES_V25,     // APPS > Gunk Modules (1-Pass Zero-DTC Installer)
+    SCR_EXTRA_FACTORY_V25,    // APPS > Extra Factory Gunk (5 Per-Module Submenus)
+    SCR_EXTRA_FACTORY_MOD,    // Extra Factory Gunk -> Staged Per-Module Submenu
     SCR_SDM_AIRBAG_V25,       // APPS > Airbag / SRS (SDM 0x250 Squib Ohms & Non-Crash Clear)
     SCR_OPEN_SOURCE_CREDITS,  // GAMES / SYSTEM > Credits & Open-Source Licenses viewer
     SCR_SCREEN_ID_COUNT
@@ -587,7 +591,6 @@ enum UiConfirmKind : uint8_t {
     UI_CONFIRM_LAUNCH       = 1,   // "Are you sure you want to launch?"  [ CANCEL ] / [ LAUNCH ]
     UI_CONFIRM_EXIT         = 2,   // "Are you sure you want to exit?"    [ CANCEL ] / [ EXIT ]
     UI_CONFIRM_WIS_DTC      = 3,   // "ARE YOU SURE?" / "OPEN WIS DOC FOR [DTC]?" [ CANCEL ] / [ YES ]
-    UI_CONFIRM_SAS_GRANT    = 4,   // "GRANT SECURITY ACCESS?" [ CANCEL ] / [ GRANT ]
     UI_CONFIRM_SAS_VIRGIN   = 5,   // "VIRGINIZE SSA SECTOR?"  [ CANCEL ] / [ VIRGINIZE ]
     UI_CONFIRM_SAS_RESTORE  = 6,   // "RESTORE SSA BACKUP?"    [ CANCEL ] / [ RESTORE ]
     UI_CONFIRM_CAN_FILT_CLR = 7,   // "CLEAR CAN WHITELIST?"   [ CANCEL ] / [ CLEAR ]
@@ -599,7 +602,9 @@ enum UiConfirmKind : uint8_t {
     UI_CONFIRM_SEC_NVS_WIPE = 13,  // "CLEAR INTERNAL SEC_NVS CACHE?"                        [ CANCEL ] / [ WIPE ]
     UI_CONFIRM_ABORT_TX     = 14,  // "ABORT ACTIVE CAN WRITE?"                              [ CANCEL ] / [ ABORT ]
     UI_CONFIRM_DONGLE_BLE_OFF = 15,
-    UI_CONFIRM_UNPAIR_DONGLE  = 16 // "TURN DONGLE BLE OFF? NEEDS USB-C TO RE-ENABLE"        [ CANCEL ] / [ TURN OFF ]
+    UI_CONFIRM_UNPAIR_DONGLE  = 16, // "TURN DONGLE BLE OFF? NEEDS USB-C TO RE-ENABLE"        [ CANCEL ] / [ TURN OFF ]
+    UI_CONFIRM_APPLY_GUNK_OPTS= 17, // Staged Extra Factory Gunk -> [APPLY TO CIM / MODULE]
+    UI_CONFIRM_APPLY_5ISK     = 18  // Staged 5-ISK Multi-Car Key Sharing -> [SAVE & APPLY TO GUNK CIM]
 };
 
 enum UiPendingAction : uint8_t {
@@ -614,7 +619,6 @@ enum UiPendingAction : uint8_t {
     UI_ACT_LAUNCH_GAME_MICROTHEFT,
     UI_ACT_LAUNCH_WIS_TRACE,
     UI_ACT_EXIT_SHELL,
-    UI_ACT_SAS_GRANT,
     UI_ACT_SAS_VIRGIN,
     UI_ACT_SAS_RESTORE,
     UI_ACT_CAN_FILT_CLR,
@@ -629,7 +633,10 @@ enum UiPendingAction : uint8_t {
     UI_ACT_SEC_NVS_WIPE,       // SECURITY ACCESS > Offline NVS Setup > Clear Internal NVS Cache
     UI_ACT_ABORT_INPROC_WRITE, // Abort active CAN flash / EEPROM write after explicit modal confirm
     UI_ACT_DONGLE_BLE_OFF,
-    UI_ACT_UNPAIR_DONGLE      // Dongle Settings > Dongle Bluetooth OFF while linked over BLE
+    UI_ACT_UNPAIR_DONGLE,      // Dongle Settings > Dongle Bluetooth OFF while linked over BLE
+    UI_ACT_APPLY_GUNK_OPTS,    // Execute confirmed staged Extra Factory Gunk write
+    UI_ACT_APPLY_5ISK,         // Execute confirmed staged 5-ISK slot write ($3B F8/$3B F9)
+    UI_ACT_CIM_VIRGIN_REMAN    // Launch confirmed OBD-II CIM Virginize / Remanufacture wizard
 };
 
 // Menu row presentation kinds (one shared list renderer for every category / sub-screen)
@@ -2190,6 +2197,9 @@ bool isZeroTopHubScreen(ScreenId scr) {
         case SCR_TCM_MOD_MAIN:
         case SCR_LED_ENABLE:
         case SCR_CIM_ADJUST_HOME:
+        case SCR_CIM_KEY_VIEWER:
+        case SCR_CIM_5ISK_PAIR:
+        case SCR_CIM_SCL_STATUS:
         case SCR_CIM_WIZ_PAGE:
         case SCR_CIM_NVM_EDIT_MENU:
         case SCR_CIM_SERVICE_MENU:
@@ -2200,6 +2210,7 @@ bool isZeroTopHubScreen(ScreenId scr) {
         case SCR_CIM_BACKUP_MENU:
         case SCR_GUNK_MODULES_V25:
         case SCR_EXTRA_FACTORY_V25:
+        case SCR_EXTRA_FACTORY_MOD:
         case SCR_SDM_AIRBAG_V25:
         case SCR_OPEN_SOURCE_CREDITS:
             return true;
@@ -2278,6 +2289,9 @@ bool isCustomAppMatteListScreen(ScreenId scr) {
         case SCR_FLASHER_SETTINGS:
         case SCR_LED_ENABLE:
         case SCR_CIM_ADJUST_HOME:
+        case SCR_CIM_KEY_VIEWER:
+        case SCR_CIM_5ISK_PAIR:
+        case SCR_CIM_SCL_STATUS:
         case SCR_CIM_NVM_EDIT_MENU:
         case SCR_CIM_SERVICE_MENU:
         case SCR_CIM_BUS_MODS_MENU:
@@ -2287,6 +2301,7 @@ bool isCustomAppMatteListScreen(ScreenId scr) {
         case SCR_CIM_BACKUP_MENU:
         case SCR_GUNK_MODULES_V25:
         case SCR_EXTRA_FACTORY_V25:
+        case SCR_EXTRA_FACTORY_MOD:
         case SCR_SDM_AIRBAG_V25:
         case SCR_OPEN_SOURCE_CREDITS:
             return true;
@@ -3362,11 +3377,11 @@ void pushScreen(ScreenId next, const VehicleStateSnapshot* st = nullptr) {
     const bool allowPageTrans =
         (g_ux.transStyle != ICM_TRANS_OFF) && g_ui.bootRevealDone && !flasherEngine().isRunning();
     if (allowPageTrans) {
-        const bool hdrless = isHeaderlessShellScreen(next);
-        // Strictly clip pushScreen transition to y >= UI_SUB_BODY_TOP (TOP_BAR_H = 43) so top nav bar never ghosts
+        // Strictly push ONLY LCD GRAM rows y = UI_SUB_BODY_TOP..ICM_LCD_HEIGHT-1 (TOP_BAR_H..SCREEN_H-1)
+        // so stationary drawSubHeader() at y = 0..TOP_BAR_H-1 never ghosts during pushScreen.
         g_displayHw.armPageTransition(-1,
                                       UI_SUB_BODY_TOP,
-                                      hdrless ? ICM_LCD_HEIGHT : effectiveBodyBot(next, false),
+                                      ICM_LCD_HEIGHT,
                                       g_ux.transStyle, g_ui.pal.primary);
     }
     g_ui.stack[g_ui.depth++]    = { next, 0, 0.0f };
@@ -3422,12 +3437,11 @@ void popScreen() {
     const bool allowPageTrans =
         (g_ux.transStyle != ICM_TRANS_OFF) && g_ui.bootRevealDone && !flasherEngine().isRunning();
     if (allowPageTrans) {
-        const ScreenId dest = curFrame().screen;
-        const bool hdrless = isHeaderlessShellScreen(dest);
-        // Strictly clip popScreen transition to y >= UI_SUB_BODY_TOP (TOP_BAR_H = 43) so top nav bar never ghosts
+        // Strictly push ONLY LCD GRAM rows y = UI_SUB_BODY_TOP..ICM_LCD_HEIGHT-1 (TOP_BAR_H..SCREEN_H-1)
+        // so stationary drawSubHeader() at y = 0..TOP_BAR_H-1 never ghosts during popScreen.
         g_displayHw.armPageTransition(+1,
                                       UI_SUB_BODY_TOP,
-                                      hdrless ? ICM_LCD_HEIGHT : effectiveBodyBot(dest, false),
+                                      ICM_LCD_HEIGHT,
                                       g_ux.transStyle, g_ui.pal.primary);
     }
     markDirtyAll();
@@ -3653,6 +3667,9 @@ void cancelConfirm() {
 
 void gameRestoreSelectedBackup();
 void gameDeleteSelectedBackup();
+void cimUiLaunchServiceWizard(uint8_t svcKind, const VehicleStateSnapshot& st);
+char s_gunkModalQuestion[64] = "";
+char s_gunkModalDetail[72]   = "";
 
 // Dismiss the dialog cleanly (no status text). Immediate in-app actions (SECURITY ACCESS / CAN FILTER / GAMES)
 // execute directly here; standalone reboot actions defer until a clean frame is back in GRAM.
@@ -3699,12 +3716,6 @@ void acceptConfirm() {
         return;
     }
 
-    if (act == UI_ACT_SAS_GRANT) {
-        showToast("SAS GRANT DISABLED IN BUILD", 2000UL);
-        syncTouchModeForCurrentScreen();
-        markDirtyAll();
-        return;
-    }
     if (act == UI_ACT_SAS_VIRGIN) {
         const bool ok = sasRemoveAccess(s_sasUiInfo, s_sasUiStatus, sizeof(s_sasUiStatus));
         secVaultSyncFromTech2(s_secVaultStatus);
@@ -3748,6 +3759,31 @@ void acceptConfirm() {
         g_ui.rowsNeedCheck = true;
         showToast("INTERNAL NVS CACHE CLEARED", 2000UL);
         audioEnginePlayAlert(AUDIO_ALERT_WARN);
+        syncTouchModeForCurrentScreen();
+        markDirtyAll();
+        return;
+    }
+
+    if (act == UI_ACT_APPLY_GUNK_OPTS) {
+        gunkV245ExecuteConfirmedExtraApply();
+        syncTouchModeForCurrentScreen();
+        markDirtyAll();
+        return;
+    }
+    if (act == UI_ACT_APPLY_5ISK) {
+        gunkV245ExecuteConfirmed5IskApply();
+        syncTouchModeForCurrentScreen();
+        markDirtyAll();
+        return;
+    }
+    if (act == UI_ACT_CIM_VIRGIN_REMAN) {
+        if (!g_dongle.isUsbConnected()) {
+            showToast("WIRED USB-C REQUIRED FOR CIM VIRGINIZE", 2200UL);
+        } else {
+            VehicleStateSnapshot snap{};
+            readSnapshot(snap);
+            cimUiLaunchServiceWizard(SD_CIM_SVC_DIVORCE_CIM, snap);
+        }
         syncTouchModeForCurrentScreen();
         markDirtyAll();
         return;
@@ -4056,7 +4092,7 @@ int cToF(int c) {
 }
 
 struct MenuRow {
-    char     label[36];
+    char     label[44];
     char     value[28];
     bool     hasSubmenu;
     bool     placeholder;
@@ -5798,7 +5834,7 @@ int listStartY(ScreenId scr) {
     if (scr == SCR_SYS_OVERTEMP)                        return OVERTEMP_LIST_TOP_Y;
     if (scr == SCR_SECURITY_ACCESS || scr == SCR_SECURITY_NVS_SETUP ||
         scr == SCR_SYS_SETUP_EMU_ACCESS) return SAS_LIST_TOP_Y;
-    if (scr == SCR_BLINKERS_APP || scr == SCR_SYS_ERROR_LOG) return BLINKERS_LIST_TOP_Y;
+    if (scr == SCR_BLINKERS_APP || scr == SCR_SYS_ERROR_LOG || scr == SCR_GUNK_MODULES_V25) return BLINKERS_LIST_TOP_Y;
     return subBodyTopY(scr);
 }
 
@@ -5819,11 +5855,11 @@ void markDirtyList(ScreenId scr) {
 struct UiNamedPreset { const char* name; uint8_t presetIdx; };
 constexpr uint8_t UI_NAMED_PRESET_COUNT = 5U;
 const UiNamedPreset kUiNamedPresets[UI_NAMED_PRESET_COUNT] = {
-    { "Classic Saab Green", 0U },
-    { "Night Amber",        1U },
-    { "Turbo Red",          3U },
-    { "Hirsch White",       4U },
-    { "Aero Cyan",          2U }
+    { "Night Panel Green",     0U },
+    { "Blackout AMOLED",       1U },
+    { "Gunk Workshop Slate",   2U },
+    { "Ice-Block Nordic Blue", 3U },
+    { "Shop Bay Daylight",     4U }
 };
 
 [[maybe_unused]] const char* uxThemeName() {
@@ -6211,10 +6247,10 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("USB & CAN Tools", usbCanAct ? "ACTIVE" : "", true);
                         break;
                     case APP_ROW_GUNK_MODULES_V25:
-                        add("Gunk Modules", "1-PASS v2.5", true);
+                        add("Gunk Modules", g_dongle.isUsbConnected() ? "USB-C OK" : "USB-C REQ", true);
                         break;
                     case APP_ROW_EXTRA_FACTORY_V25:
-                        add("Extra Factory Options", "MAUTO/$3B", true);
+                        add("Extra Factory Gunk", gunkV245HasUnsavedExtraChanges(-1) ? "UNSAVED*" : "5 MODULES", true);
                         break;
                     case APP_ROW_SDM_AIRBAG_V25:
                         add("Airbag / SRS (SDM 0x250)", "OHMS/$14", true);
@@ -6234,22 +6270,22 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             break;
         }
 
-        case SCR_GUNK_MODULES_V25: {
-            GunkV245MenuRowOut rows[12]{};
-            const int n = gunkV245BuildModulesRows(rows, 12);
-            for (int i = 0; i < n; ++i) {
-                addK(rows[i].label, rows[i].value,
-                     rows[i].isAction ? ROW_ACTION : (rows[i].isInfoOnly ? ROW_INFO : ROW_NORMAL));
-            }
-            break;
-        }
-
-        case SCR_EXTRA_FACTORY_V25: {
-            GunkV245MenuRowOut rows[16]{};
-            const int n = gunkV245BuildExtraOptionsRows(rows, 16);
-            for (int i = 0; i < n; ++i) {
-                addK(rows[i].label, rows[i].value,
-                     rows[i].isAction ? ROW_ACTION : (rows[i].isInfoOnly ? ROW_INFO : ROW_NORMAL));
+        case SCR_GUNK_MODULES_V25:
+        case SCR_EXTRA_FACTORY_V25:
+        case SCR_EXTRA_FACTORY_MOD: {
+            GunkV245MenuRowOut gr[32]{};
+            const int gn = (scr == SCR_GUNK_MODULES_V25)  ? gunkV245BuildModulesRows(gr, 32)
+                         : (scr == SCR_EXTRA_FACTORY_V25) ? gunkV245BuildExtraHubRows(gr, 32)
+                                                          : gunkV245BuildExtraModRows(gr, 32);
+            for (int i = 0; i < gn && n < maxRows; ++i) {
+                MenuRow& r = rows[n];
+                add(gr[i].label, gr[i].value, gr[i].hasSubmenu, false);
+                r.swatch = gr[i].swatchCol;
+                r.kind   = gr[i].isAction   ? ROW_ACTION
+                         : gr[i].isStepper  ? ROW_STEPPER
+                         : gr[i].isSwatch   ? ROW_SWATCH
+                         : gr[i].isInfoOnly ? ROW_INFO
+                                            : ROW_NORMAL;
             }
             break;
         }
@@ -6395,9 +6431,9 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             constexpr bool kHasGunkCity   = (ICM_ENABLE_MICROTHEFT != 0) || kHasArcade;
             add("Freedoom", kHasDoom ? "BSD-3 / GPL-2" : "N/A", kHasDoom);
             add("OpenLara (.PHD Engine)", kHasOpenLara ? "BSD-2" : "N/A", kHasOpenLara);
-            add("CubeBoy (8-Bit Handheld)", kHasCubeBoy ? "GPL-2" : "N/A", kHasCubeBoy);
+            add("CubeBoy (8-Bit)", kHasCubeBoy ? "GPL-2" : "N/A", kHasCubeBoy);
             add("Gunk City 3D", kHasGunkCity ? "MIT" : "N/A", kHasGunkCity);
-            add("Credits & Open-Source Licenses", "VIEW", true);
+            add("[Credits & Open-Source Licenses]", "VIEW", true);
             break;
         }
 
@@ -6654,7 +6690,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             add("Border Accent", uxBorderName(g_ux.borderStyle));
             add("Nav Accent Color", navTouchColorName(g_ui.navTouchColorIdx));
             add("Custom Color Editor", (g_ui.savedTheme.presetId < 0) ? "ACTIVE" : "", true);
-            add("Flip Screen 180Â°", boardHalGetLandscapeFlip() ? "ON" : "OFF");
+            add("Flip Screen 180 deg", boardHalGetLandscapeFlip() ? "ON" : "OFF");
             break;
 
         case SCR_TH_TRANSITIONS:
@@ -7895,6 +7931,9 @@ void uxStepper(ScreenId scr, int idx, int delta) {
         markDirtyList(SCR_TH_DONGLE_LEDS);
     } else if (cimAdjustUiIsStepperScreen(scr)) {
         cimAdjustUiStepper(scr, idx, delta);
+    } else if (scr == SCR_EXTRA_FACTORY_MOD && gunkV245IsExtraModStepperRow(idx)) {
+        gunkV245StepExtraModRow(idx, (delta >= 0) ? +1 : -1);
+        markDirtyList(SCR_EXTRA_FACTORY_MOD);
     }
     g_ui.rowsNeedCheck = true;
 }
@@ -8089,8 +8128,26 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
 
         case SCR_EXTRA_FACTORY_V25:
-            gunkV245ActivateExtraOptionsRow(idx);
+            if (idx >= 0 && idx < 5) {
+                gunkV245SetActiveExtraSubMod(idx);
+                pushScreen(SCR_EXTRA_FACTORY_MOD);
+            }
             break;
+
+        case SCR_EXTRA_FACTORY_MOD: {
+            bool wantApplyModal = false;
+            (void)gunkV245ActivateExtraModRow(idx, wantApplyModal);
+            if (wantApplyModal) {
+                char subT[44]{};
+                gunkV245FormatExtraApplyConfirm(subT, sizeof(subT),
+                                                s_gunkModalQuestion, sizeof(s_gunkModalQuestion),
+                                                s_gunkModalDetail, sizeof(s_gunkModalDetail));
+                openConfirm(UI_CONFIRM_APPLY_GUNK_OPTS, UI_ACT_APPLY_GUNK_OPTS, subT);
+            }
+            g_ui.rowsNeedCheck = true;
+            markDirtyAll();
+            break;
+        }
 
         case SCR_SDM_AIRBAG_V25:
             gunkV245ActivateSdmAirbagRow(idx);
@@ -8488,10 +8545,10 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                             g_gameCfg.doomCheatMask,
                             g_gameCfg.laraCheatMask,
                             static_cast<uint8_t>(s_activeGameId));
-                        const UiPendingAction act = (s_activeGameId == GAME_ID_CUBEBOY)  ? UI_ACT_LAUNCH_GAME_CUBEBOY
-                                                  : (s_activeGameId == GAME_ID_DOOM)     ? UI_ACT_LAUNCH_GAME_DOOM
-                                                  : (s_activeGameId == GAME_ID_OPENLARA) ? UI_ACT_LAUNCH_GAME_LARA
-                                                                                         : UI_ACT_LAUNCH_GAME_MICROTHEFT;
+                        const UiPendingAction act = (s_activeGameId == GAME_ID_CUBEBOY)    ? UI_ACT_LAUNCH_GAME_CUBEBOY
+                                                  : (s_activeGameId == GAME_ID_DOOM)       ? UI_ACT_LAUNCH_GAME_DOOM
+                                                  : (s_activeGameId == GAME_ID_OPENLARA)   ? UI_ACT_LAUNCH_GAME_LARA
+                                                  : UI_ACT_LAUNCH_GAME_MICROTHEFT;
                         requestLaunch(act, st);
                         break;
                     }
@@ -9628,7 +9685,8 @@ const char* screenTitle(ScreenId scr) {
         case SCR_SYS_SETUP_EMU_ACCESS:return "SET-UP EMU & ACCESS";
         case SCR_SYS_ERROR_LOG:       return "ERROR & EVENT LOG";
         case SCR_GUNK_MODULES_V25:    return "GUNK MODULES";
-        case SCR_EXTRA_FACTORY_V25:   return "EXTRA FACTORY OPTIONS";
+        case SCR_EXTRA_FACTORY_V25:   return "EXTRA FACTORY GUNK";
+        case SCR_EXTRA_FACTORY_MOD:   return gunkV245ExtraSubScreenTitle();
         case SCR_SDM_AIRBAG_V25:      return "AIRBAG / SRS (0x250)";
         default:
             if (cimAdjustUiIsMenuScreen(scr) || cimAdjustUiIsWizardScreen(scr)) {
@@ -10596,7 +10654,9 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
              scr == SCR_SECURITY_NVS_SETUP ||
              scr == SCR_SECURITY_RESTORE ||
              scr == SCR_TH_SID_CUSTOM ||
-             scr == SCR_SYS_ACC_START)                    titleRight = ICM_LCD_WIDTH - 102;
+             scr == SCR_SYS_ACC_START ||
+             scr == SCR_EXTRA_FACTORY_V25 ||
+             scr == SCR_EXTRA_FACTORY_MOD)                titleRight = ICM_LCD_WIDTH - 138;
 
     uiDrawIcmHeaderBar(c, subY, subH, ICM_LCD_WIDTH,
                        HDR_BACK_X, HDR_BACK_W,
@@ -10771,10 +10831,22 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
         const uint32_t fg = blocked ? COL_AMBER  : (accSnap.accOnline ? COL_EMERALD : uiSubtleTextCol(p));
         uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 96, pillY, 88, 21, bTxt, bg, bd, fg, &fonts::Font2, 4);
     } else if (cimAdjustUiIsWizardScreen(scr) || cimAdjustUiIsMenuScreen(scr)) {
+        GunkDongLiveState lsTop{};
+        g_dongle.getLiveState(lsTop);
+        int badgeRight = ICM_LCD_WIDTH - 8;
+        if (lsTop.usbAttached) {
+            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "USB",
+                               0x0A2A16UL, COL_EMERALD, COL_EMERALD, &fonts::Font2, 4);
+            badgeRight = ICM_LCD_WIDTH - 54;
+        } else if (lsTop.bleConnected) {
+            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "BLE",
+                               0x08242EUL, COL_CYAN, COL_CYAN, &fonts::Font2, 4);
+            badgeRight = ICM_LCD_WIDTH - 54;
+        }
         char cb[20] = "";
         uint32_t cbg = p.card, cbd = p.line, cfg = p.primary;
         if (cimAdjustUiHeaderBadge(scr, cb, sizeof(cb), cbg, cbd, cfg, p)) {
-            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 96, pillY, 88, 21, cb, cbg, cbd, cfg, &fonts::Font2, 4);
+            uiDrawIcmPillBadge(c, badgeRight - 82, pillY, 82, 21, cb, cbg, cbd, cfg, &fonts::Font2, 4);
         }
     } else {
         // Crisp Top-Bar USB vs BLE Transport Badge (auto-preempts BLE the instant USB-C OTG attaches!)
@@ -10789,6 +10861,16 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
             uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "BLE",
                                0x08242EUL, COL_CYAN, COL_CYAN, &fonts::Font2, 4);
             rx = ICM_LCD_WIDTH - 52;
+        }
+        if (scr == SCR_EXTRA_FACTORY_V25 || scr == SCR_EXTRA_FACTORY_MOD) {
+            const bool unsaved = (scr == SCR_EXTRA_FACTORY_MOD)
+                                     ? gunkV245HasUnsavedExtraChanges(gunkV245GetActiveExtraSubMod())
+                                     : gunkV245HasUnsavedExtraChanges(-1);
+            if (unsaved) {
+                uiDrawIcmPillBadge(c, rx - 82, pillY, 80, 21, "UNSAVED",
+                                   COL_AMBER, COL_AMBER, COL_BLACK, &fonts::Font2, 4);
+                rx -= 84;
+            }
         }
 
         // Top-Bar P / I / K / B Packet Activity Flashers (~60 ms ON / 60 ms cooldown on real TX/RX only!)
@@ -14447,12 +14529,6 @@ void drawUnifiedConfirmModal(StripCanvas& c, uint32_t nowMs) {
             okLbl   = "YES";
             okStyle = UI_ACT_STYLE_ACCENT;
             break;
-        case UI_CONFIRM_SAS_GRANT:
-            q       = "Solve PRE_AUTH seeds & patch SSA?";
-            sub     = "Writes POST_AUTH @ 0x00FE0000 & clears Tech2 cache";
-            okLbl   = "GRANT";
-            okStyle = UI_ACT_STYLE_SUCCESS;
-            break;
         case UI_CONFIRM_SAS_VIRGIN:
             q       = "Wipe 714-byte SAS sector on tech2.bin?";
             sub     = "Auto-saves rollback & clears /SECURITY/sec_vault.bin";
@@ -14528,6 +14604,18 @@ void drawUnifiedConfirmModal(StripCanvas& c, uint32_t nowMs) {
             sub     = "FORGET SAVED BLUETOOTH DONGLE";
             okLbl   = "UNPAIR";
             okStyle = UI_ACT_STYLE_WARN;
+            break;
+        case UI_CONFIRM_APPLY_GUNK_OPTS:
+            q       = s_gunkModalQuestion[0] ? s_gunkModalQuestion : "APPLY STAGED OPTIONS?";
+            sub     = s_gunkModalDetail[0]   ? s_gunkModalDetail   : "Writes staged settings via $27 + $3B";
+            okLbl   = "APPLY";
+            okStyle = UI_ACT_STYLE_SUCCESS;
+            break;
+        case UI_CONFIRM_APPLY_5ISK:
+            q       = s_gunkModalQuestion[0] ? s_gunkModalQuestion : "SAVE & APPLY 5-ISK SLOTS?";
+            sub     = s_gunkModalDetail[0]   ? s_gunkModalDetail   : "Key #1 & 512B 93LC66A remain untouched";
+            okLbl   = "SAVE & APPLY";
+            okStyle = UI_ACT_STYLE_SUCCESS;
             break;
         default:
             break;
@@ -14969,6 +15057,19 @@ void renderStripCallback(LGFX_Sprite& sp, int16_t stripY, int16_t stripH, void* 
                 drawErrorEventLogTopBar(c);
             } else if (scr == SCR_BLINKERS_APP) {
                 drawBlinkersTabBar(c);
+            } else if (scr == SCR_GUNK_MODULES_V25) {
+                const int by = UI_SUB_BODY_TOP + 2;
+                const int bh = 35;
+                if (c.intersectsY(by, bh + 2)) {
+                    c.fillRoundRect(8, by, ICM_LCD_WIDTH - 16, bh, 5, 0x2A1C06UL);
+                    c.drawRoundRect(8, by, ICM_LCD_WIDTH - 16, bh, 5, COL_AMBER);
+                    c.fillRoundRect(11, by + 4, 3, bh - 8, 1, COL_AMBER);
+                    c.setTextDatum(ML_DATUM);
+                    c.setTextColor(COL_AMBER);
+                    c.drawString("PRE-CAR TEST BUILD", 20, by + 10, &fonts::Font2);
+                    c.setTextColor(COL_WHITE);
+                    c.drawString("Connect 12V battery maintainer & wired USB-C", 20, by + 25, &fonts::Font2);
+                }
             }
             drawScrollableList(c, scr, s_cachedRows, rctx->rowCount);
 
@@ -15142,6 +15243,8 @@ bool isLiveTelemetryMenu(ScreenId scr) {
            scr == SCR_EXTRA_ICM2_OBUS || scr == SCR_APP_USB_CAN || scr == SCR_TH_SID ||
            scr == SCR_TH_SID_CUSTOM || scr == SCR_SYS_ACC_START || scr == SCR_BLE_DONGLE_PICKER ||
            scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25 ||
+           scr == SCR_EXTRA_FACTORY_MOD || scr == SCR_CIM_KEY_VIEWER ||
+           scr == SCR_CIM_5ISK_PAIR || scr == SCR_CIM_SCL_STATUS ||
            scr == SCR_SDM_AIRBAG_V25 || scr == SCR_OPEN_SOURCE_CREDITS;
 }
 
@@ -15571,6 +15674,17 @@ void updateUiDirtyState(const VehicleStateSnapshot& st, uint32_t nowMs, bool ove
             }
             sh = fnvHash(sh, saabDiagCimIsWriteTransmitting() ? 1U : 0U);
             sh = fnvHash(sh, ledEnableInProcIsWriteActive() ? 1U : 0U);
+            GunkDongLiveState lsSh{};
+            g_dongle.getLiveState(lsSh);
+            sh = fnvHash(sh, (lsSh.usbAttached ? 2U : 0U) | (lsSh.bleConnected ? 1U : 0U));
+        } else if (scr == SCR_EXTRA_FACTORY_V25 || scr == SCR_EXTRA_FACTORY_MOD) {
+            GunkDongLiveState lsSh{};
+            g_dongle.getLiveState(lsSh);
+            sh = fnvHash(sh, (lsSh.usbAttached ? 2U : 0U) | (lsSh.bleConnected ? 1U : 0U));
+            const bool uns = (scr == SCR_EXTRA_FACTORY_MOD)
+                                 ? gunkV245HasUnsavedExtraChanges(gunkV245GetActiveExtraSubMod())
+                                 : gunkV245HasUnsavedExtraChanges(-1);
+            sh = fnvHash(sh, uns ? 1U : 0U);
         }
         if (sh != s_prevUnifiedSubHdrHash) {
             s_prevUnifiedSubHdrHash = sh;
@@ -17070,6 +17184,9 @@ void handleTap(int16_t x, int16_t y, const VehicleStateSnapshot& st) {
             if (delta != 0) {
                 if (scr != SCR_TH_AUDIO) audioEnginePlayUiEvent(UI_AUDIO_STEP);
                 uxStepper(scr, hitIdx, delta);
+            } else if (scr == SCR_EXTRA_FACTORY_MOD && gunkV245IsExtraModStepperRow(hitIdx)) {
+                audioEnginePlayUiEvent(UI_AUDIO_STEP);
+                uxStepper(scr, hitIdx, +1);
             }
             return;
         }
@@ -17291,6 +17408,10 @@ void serviceUxRuntime(const VehicleStateSnapshot& rawSt, uint32_t nowMs) {
                 stepBlinkersComfortRow(rIdx, dir);
             } else if (cimAdjustUiIsStepperScreen(curS)) {
                 cimAdjustUiStepper(curS, rIdx, dir);
+            } else if (curS == SCR_EXTRA_FACTORY_MOD && gunkV245IsExtraModStepperRow(rIdx)) {
+                gunkV245StepExtraModRow(rIdx, dir);
+                g_ui.rowsNeedCheck = true;
+                markDirtyList(SCR_EXTRA_FACTORY_MOD);
             }
             emitUiAudioTick(false);
         }
@@ -17322,8 +17443,7 @@ void executePendingAction(uint8_t targetBl) {
             retScr = (curFrame().screen == SCR_CAT_GAMES) ? static_cast<uint16_t>(SCR_CAT_GAMES)
                                                           : static_cast<uint16_t>(SCR_GAME_MICROTHEFT);
             if (curFrame().screen == SCR_CAT_GAMES) retSel = static_cast<int16_t>(GAME_ID_MICROTHEFT);
-        }
-        icmHandoffPrepareReturnMenu(retScr,
+        } else        icmHandoffPrepareReturnMenu(retScr,
                                     static_cast<int16_t>(lroundf(curFrame().scrollPx)),
                                     retSel);
     }
@@ -17590,7 +17710,6 @@ void icm2UiRestoreReturnMenu(uint16_t screenRaw, int16_t scrollPx, int16_t selId
             effTarget      = SCR_GAME_DETAIL;
         } else if (target == SCR_GAME_MICROTHEFT) {
             s_activeGameId = GAME_ID_MICROTHEFT;
-            effTarget      = SCR_GAME_DETAIL;
             effTarget      = SCR_GAME_DETAIL;
         } else {
             const uint8_t hGame = icmHandoffCurrent().returnGameId;
@@ -18719,6 +18838,7 @@ void taskUiRender(void* param) {
                         g_ui.menuAutoCenterActive = false;
                         if ((scr == SCR_TH_SID || scr == SCR_TH_AUTODIM || scr == SCR_TH_SID_CUSTOM ||
                              scr == SCR_SYS_ACC_START || scr == SCR_SYS_OVERTEMP ||
+                             scr == SCR_EXTRA_FACTORY_MOD ||
                              cimAdjustUiIsStepperScreen(scr) ||
                              (scr == SCR_BLINKERS_APP && s_blinkersTab == 0U)) &&
                             (swNav || ev.y < (FOOT_PILL_Y - 2))) {
@@ -18769,7 +18889,12 @@ void taskUiRender(void* param) {
                                     else if (ev.x >= (xp - 3) && ev.x <= (xp + 39)) holdDir = +1;
                                 } else if (cimAdjustUiIsStepperScreen(scr) &&
                                            ((scr == SCR_CIM_NVM_EDIT_MENU && hRow >= 1 && hRow <= 4) ||
-                                            (scr == SCR_CIM_PIN_MENU && hRow >= 0 && hRow <= 3))) {
+                                            (scr == SCR_CIM_PIN_MENU && hRow >= 0 && hRow <= 3) ||
+                                            (scr == SCR_CIM_5ISK_PAIR && gunkV245IsCim5IskStepperRow(hRow)))) {
+                                    const int d = stepperDeltaAt(ev.x);
+                                    if (d < 0) holdDir = -1;
+                                    else if (d > 0) holdDir = +1;
+                                } else if (scr == SCR_EXTRA_FACTORY_MOD && gunkV245IsExtraModStepperRow(hRow)) {
                                     const int d = stepperDeltaAt(ev.x);
                                     if (d < 0) holdDir = -1;
                                     else if (d > 0) holdDir = +1;

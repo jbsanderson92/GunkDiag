@@ -527,7 +527,7 @@ bool cubeBoyOnSaveCb(char* msgOut, size_t msgCap) {
 // Returns: 0 resume, 1 rom list, 2 exit
 int runMenu() {
     ov::GunkSettingsDesc desc{};
-    desc.gameTitle     = "GUNK SETTINGS — CUBEBOY (8-BIT)";
+    desc.gameTitle     = "GUNK SETTINGS - CUBEBOY (8-BIT)";
     desc.saveLabel     = "SAVE SRAM + RTC";
     desc.onSave        = cubeBoyOnSaveCb;
     desc.extraLabel    = "SWITCH ROM";

@@ -425,7 +425,7 @@ void ctrlLayoutEditorDrawStrip(LGFX_Sprite& sp,
         sp.setTextDatum(TC_DATUM);
         sp.setFont(&fonts::Font0);
         sp.setTextColor(0x7E96AEUL);
-        sp.drawString("DRAG ANY BUTTON CLUSTER TO MOVE  •  SAVED TO ALL GAMES", 240, hintY);
+        sp.drawString("DRAG ANY BUTTON CLUSTER TO MOVE  -  SAVED TO ALL GAMES", 240, hintY);
     }
 }
 

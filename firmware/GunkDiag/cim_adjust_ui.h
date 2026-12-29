@@ -99,6 +99,9 @@ bool cimAdjustUiIsMenuScreen(ScreenId scr) {
     switch (scr) {
         case SCR_LED_ENABLE:
         case SCR_CIM_ADJUST_HOME:
+        case SCR_CIM_KEY_VIEWER:
+        case SCR_CIM_5ISK_PAIR:
+        case SCR_CIM_SCL_STATUS:
         case SCR_CIM_NVM_EDIT_MENU:
         case SCR_CIM_SERVICE_MENU:
         case SCR_CIM_BUS_MODS_MENU:
@@ -117,7 +120,7 @@ bool cimAdjustUiIsWizardScreen(ScreenId scr) {
 }
 
 bool cimAdjustUiIsStepperScreen(ScreenId scr) {
-    return scr == SCR_CIM_NVM_EDIT_MENU || scr == SCR_CIM_PIN_MENU;
+    return scr == SCR_CIM_NVM_EDIT_MENU || scr == SCR_CIM_PIN_MENU || scr == SCR_CIM_5ISK_PAIR;
 }
 
 bool cimAdjustUiKeepAwake(ScreenId scr) {
@@ -228,8 +231,11 @@ const char* cimAdjustUiScreenTitle(ScreenId scr) {
     switch (scr) {
         case SCR_LED_ENABLE:        return "LED ENABLER";
         case SCR_CIM_ADJUST_HOME:   return CIM_UI_APP_TITLE;
+        case SCR_CIM_KEY_VIEWER:    return "93LC66A & KEY SLOTS";
+        case SCR_CIM_5ISK_PAIR:     return "5-ISK & KEY PAIRING";
+        case SCR_CIM_SCL_STATUS:    return "UNPLUGGED-SCL STATUS";
         case SCR_CIM_NVM_EDIT_MENU: return "EEPROM CONFIGURATION";
-        case SCR_CIM_SERVICE_MENU:  return "SERVICE WIZARDS";
+        case SCR_CIM_SERVICE_MENU:  return "MARRIAGE & VIN TOOLS";
         case SCR_CIM_BUS_MODS_MENU: return "CONFIGURED MODULES";
         case SCR_CIM_VIN_SYNC_MENU: return "SYNC CHASSIS VIN";
         case SCR_CIM_KEYS_MENU:     return "KEYS & REMOTES";
@@ -248,6 +254,14 @@ const char* cimAdjustUiScreenTitle(ScreenId scr) {
 bool cimAdjustUiHeaderBadge(ScreenId scr, char* outTxt, size_t cap,
                             uint32_t& bg, uint32_t& bd, uint32_t& fg,
                             const UiThemePalette& p) {
+    if (scr == SCR_CIM_5ISK_PAIR) {
+        if (gunkV245HasUnsaved5IskChanges()) {
+            snprintf(outTxt, cap, "UNSAVED");
+            bg = COL_AMBER; bd = COL_AMBER; fg = COL_BLACK;
+            return true;
+        }
+        return false;
+    }
     if (scr == SCR_CIM_WIZ_PAGE) {
         const uint8_t cp = s_cimUiPtr ? s_cimUiPtr->curPage : 1U;
         const uint8_t tp = s_cimUiPtr ? s_cimUiPtr->totalPages : 3U;
@@ -375,15 +389,34 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
 
     switch (scr) {
         case SCR_CIM_ADJUST_HOME: {
-            // Exact 6-Row CIM Adjustments Menu (Zero Number Prefixes!)
-            add("CIM Master Backup", "512B+179K", true);
-            add(CIM_UI_OPT3_MENU_LABEL, "12842079", true);
-            add("EEPROM Configuration", "93LC66A", true);
-            snprintf(vbuf, sizeof(vbuf), "%u SAVED",
-                     static_cast<unsigned>(ws ? ws->backupCount : 0U));
-            add("Restore CIM Backup", vbuf, true);
-            add("Steering Angle Calibration", "0.0 DEG", true);
-            add("Service Wizards", "7 TOOLS", true);
+            add("93LC66A Backup & Key Slots", "KEY #1 SAFE", true);
+            add("5-ISK & Ignition Key Pairing", gunkV245HasUnsaved5IskChanges() ? "UNSAVED*" : "READ KEY", true);
+            add("SAS 0.0\xC2\xB0 Steering Angle Cal", "0.0 DEG", true);
+            add("Unplugged-SCL Status & Faults", "AUTO ON", true);
+            add("CIM Marriage, VIN & Backups", "TOOLS", true);
+            break;
+        }
+
+        case SCR_CIM_KEY_VIEWER:
+        case SCR_CIM_5ISK_PAIR:
+        case SCR_CIM_SCL_STATUS: {
+            GunkV245MenuRowOut gr[24]{};
+            const int gn = (scr == SCR_CIM_KEY_VIEWER) ? gunkV245BuildCimKeyViewerRows(gr, 24)
+                         : (scr == SCR_CIM_5ISK_PAIR)  ? gunkV245BuildCim5IskRows(gr, 24)
+                                                       : gunkV245BuildCimSclStatusRows(gr, 24);
+            for (int i = 0; i < gn && n < maxRows; ++i) {
+                MenuRow& r = rows[n++];
+                memset(&r, 0, sizeof(r));
+                strncpy(r.label, gr[i].label, sizeof(r.label) - 1U);
+                strncpy(r.value, gr[i].value, sizeof(r.value) - 1U);
+                r.hasSubmenu = gr[i].hasSubmenu;
+                r.swatch     = gr[i].swatchCol;
+                r.kind       = gr[i].isAction   ? ROW_ACTION
+                             : gr[i].isStepper  ? ROW_STEPPER
+                             : gr[i].isSwatch   ? ROW_SWATCH
+                             : gr[i].isInfoOnly ? ROW_INFO
+                                                : ROW_NORMAL;
+            }
             break;
         }
 
@@ -416,12 +449,13 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
         case SCR_CIM_SERVICE_MENU: {
             add("Pair Engine ECU (T8) to CIM", "WIZARD", true);
             add("Marry Replacement / Virgin CIM", "WIZARD", true);
-            add("Divorce / Release Installed CIM", "WIZARD", true);
-            add("Keep SCL Latch on Divorce", (ws && ws->divorceKeepScl) ? "ON" : "OFF");
-            add("Pair Steering Column Lock (SCL)", "WIZARD", true);
             add("Configured Bus Modules", "24 ECUs", true);
             add("Sync Chassis VIN Across Modules", "$3B 90", true);
-            add("Transponder Keys & Remotes", "HITAG2", true);
+            snprintf(vbuf, sizeof(vbuf), "%u SAVED",
+                     static_cast<unsigned>(ws ? ws->backupCount : 0U));
+            add("Restore Saved CIM Backup", vbuf, true);
+            add("93LC66A EEPROM Configuration", "93LC66A", true);
+            add("Transponder Keys & PIN Tools", "HITAG2", true);
             break;
         }
 
@@ -530,6 +564,13 @@ void cimAdjustUiStepper(ScreenId scr, int idx, int delta) {
     CimAdjustUiWorkspace* ws = cimUiEnsureWs();
     if (!ws) return;
     const int step = (delta >= 0) ? +1 : -1;
+    if (scr == SCR_CIM_5ISK_PAIR) {
+        gunkV245StepCim5IskRow(idx, delta);
+        g_ui.rowsNeedCheck = true;
+        markDirtyList(scr);
+        markDirtySubHeader();
+        return;
+    }
     if (scr == SCR_CIM_NVM_EDIT_MENU && idx >= 1 && idx <= 4) {
         saabDiagStageCimNvmAdjustment(static_cast<uint8_t>(SD_CIM_NVM_PIN_B0 + (idx - 1)), step);
         cimUiSyncFromEngine(true);
@@ -594,27 +635,66 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
     switch (scr) {
         case SCR_CIM_ADJUST_HOME:
             if (idx == 0) {
-                // Row 1: CIM Master Backup (2 Pages: Pre-Flight -> Read 512B+XOR32+179K & Mandatory Save)
-                cimUiLaunchWizard(CWIZ_MASTER_BACKUP, 2U, "CIM MASTER BACKUP", false, st);
+                pushScreen(SCR_CIM_KEY_VIEWER, &st);
             } else if (idx == 1) {
-                // Row 2: CIM Firmware Patch (4 Pages, keeps existing PSRAM flash cache if valid!)
-                (void)saabDiagCimFwWizardReset(false);
-                cimUiLaunchWizard(CWIZ_FW_MOD, 4U, "CIM FIRMWARE PATCH", true, st);
+                pushScreen(SCR_CIM_5ISK_PAIR, &st);
             } else if (idx == 2) {
-                // Row 3: EEPROM Configuration (Pre-Flight -> Live Read & Save -> MenuRow Editor -> Commit)
-                cimUiLaunchWizard(CWIZ_LIVE_EEP_READ, 4U, "EEPROM CONFIGURATION", false, st);
-            } else if (idx == 3) {
-                // Row 4: Restore CIM Backup
-                cimUiScanSavedBackups();
-                pushScreen(SCR_CIM_BACKUP_MENU, &st);
-            } else if (idx == 4) {
-                // Row 5: Steering Angle Calibration (3-Page Guided SAS Zeroing Wizard)
                 cimUiLaunchServiceWizard(SD_CIM_SVC_SAS_CAL, st);
-            } else if (idx == 5) {
-                // Row 6: Service Wizards
+            } else if (idx == 3) {
+                pushScreen(SCR_CIM_SCL_STATUS, &st);
+            } else if (idx == 4) {
+                cimUiScanSavedBackups();
                 pushScreen(SCR_CIM_SERVICE_MENU, &st);
             }
             break;
+
+        case SCR_CIM_KEY_VIEWER: {
+            bool openMaster = false;
+            gunkV245ActivateCimKeyViewerRow(idx, openMaster);
+            if (openMaster) {
+                if (!g_dongle.isUsbConnected()) {
+                    showToast("WIRED USB-C REQUIRED FOR 179K MASTER BACKUP");
+                } else {
+                    cimUiLaunchWizard(CWIZ_MASTER_BACKUP, 2U, "CIM MASTER BACKUP", false, st);
+                }
+            }
+            g_ui.rowsNeedCheck = true;
+            markDirtyAll();
+            break;
+        }
+
+        case SCR_CIM_5ISK_PAIR: {
+            bool wantApplyModal = false;
+            bool openVirginWiz  = false;
+            gunkV245ActivateCim5IskRow(idx, wantApplyModal, openVirginWiz);
+            if (openVirginWiz) {
+                if (!g_dongle.isUsbConnected()) {
+                    showToast("WIRED USB-C REQUIRED FOR KEY MARRIAGE");
+                } else {
+                    cimUiLaunchWizard(CWIZ_HITAG2_KEYS, 3U, "VIRGIN KEY MARRIAGE", false, st);
+                }
+            } else if (wantApplyModal) {
+                char subT[44]{};
+                gunkV245Format5IskConfirm(subT, sizeof(subT),
+                                          s_gunkModalQuestion, sizeof(s_gunkModalQuestion),
+                                          s_gunkModalDetail, sizeof(s_gunkModalDetail));
+                openConfirm(UI_CONFIRM_APPLY_5ISK, UI_ACT_APPLY_5ISK, subT);
+            }
+            g_ui.rowsNeedCheck = true;
+            markDirtyAll();
+            break;
+        }
+
+        case SCR_CIM_SCL_STATUS: {
+            bool jumpGunkMods = false;
+            gunkV245ActivateCimSclStatusRow(idx, jumpGunkMods);
+            if (jumpGunkMods) {
+                pushScreen(SCR_GUNK_MODULES_V25, &st);
+            }
+            g_ui.rowsNeedCheck = true;
+            markDirtyAll();
+            break;
+        }
 
         case SCR_CIM_NVM_EDIT_MENU: {
             const SaabDiagCimPageWizView& pw = ws->sdSec.pageWiz;
@@ -655,20 +735,18 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
         case SCR_CIM_SERVICE_MENU:
             if (idx == 0)      cimUiLaunchServiceWizard(SD_CIM_SVC_PAIR_ECM, st);
             else if (idx == 1) cimUiLaunchServiceWizard(SD_CIM_SVC_MARRY_CIM, st);
-            else if (idx == 2) cimUiLaunchServiceWizard(SD_CIM_SVC_DIVORCE_CIM, st);
-            else if (idx == 3) {
-                ws->divorceKeepScl = !ws->divorceKeepScl;
-                g_ui.rowsNeedCheck = true;
-                markDirtyList(scr);
-            } else if (idx == 4) {
-                cimUiLaunchServiceWizard(SD_CIM_SVC_PAIR_SCL, st);
-            } else if (idx == 5) {
+            else if (idx == 2) {
                 if (!ws->masksSeeded) (void)saabDiagRequestReadMarriageMasks();
                 pushScreen(SCR_CIM_BUS_MODS_MENU, &st);
-            } else if (idx == 6) {
+            } else if (idx == 3) {
                 (void)saabDiagRequestReadMarriageMasks();
                 pushScreen(SCR_CIM_VIN_SYNC_MENU, &st);
-            } else if (idx == 7) {
+            } else if (idx == 4) {
+                cimUiScanSavedBackups();
+                pushScreen(SCR_CIM_BACKUP_MENU, &st);
+            } else if (idx == 5) {
+                cimUiLaunchWizard(CWIZ_LIVE_EEP_READ, 4U, "EEPROM CONFIGURATION", false, st);
+            } else if (idx == 6) {
                 (void)saabDiagRequestReadKeysAndRemotes();
                 pushScreen(SCR_CIM_KEYS_MENU, &st);
             }
