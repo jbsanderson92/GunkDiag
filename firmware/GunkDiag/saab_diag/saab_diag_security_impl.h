@@ -114,7 +114,7 @@ void secMaybePopulatePinFromSas(const char* vin17) {
     }
 }
 
-// ---- Safety Interlock Gate (Key ON, RPM==0, Speed==0, Batt > 11.8V) ---------
+// ---- Safety Interlock Gate (Key ON, RPM==0, Speed==0, Batt >= 11.4V) ---------
 bool secOpenGmlanTarget(const char* moduleId,
                         SaabDiag::BusType bus,
                         uint16_t reqId,
@@ -175,9 +175,9 @@ bool secVerifyLiveInterlocks(char* errOut, size_t errCap, bool checkBenchPing = 
     } else if (snap.speedKph10 > 0U) {
         ok = false;
         sdCopyStr(reason, sizeof(reason), "VEHICLE MUST BE STATIONARY");
-    } else if (battMv > 0U && battMv <= 11800U) {
+    } else if (battMv > 0U && battMv < 11400U) {
         ok = false;
-        snprintf(reason, sizeof(reason), "LOW BATTERY (%.1fV <= 11.8V)", battMv / 1000.0f);
+        snprintf(reason, sizeof(reason), "LOW BATTERY (%.1fV < 11.4V)", battMv / 1000.0f);
     } else if (battMv == 0U && snap.c1LinkOk) {
         // Pure P-Bus bench or missing I-Bus 0x060: try OBD Mode 01 PID 0x42 on T8 0x7E0/0x7E8
         if (secOpenGmlanTarget("gmlan_ecm_pbus_7e0", SaabDiag::BusType::PBUS_500K, 0x7E0, 0x7E8, 0x5E8, 0, false)) {
@@ -187,9 +187,9 @@ bool secVerifyLiveInterlocks(char* errOut, size_t errCap, bool checkBenchPing = 
             if (g_ws->vm.gmlanTransceive(req, 2, rx, rxLen, SaabDiag::SaabDiagVM::P2_INTERLOCK_MS) &&
                 rxLen >= 4U && rx[0] == 0x41 && rx[1] == 0x42) {
                 battMv = static_cast<uint16_t>((static_cast<uint16_t>(rx[2]) << 8U) | rx[3]);
-                if (battMv > 0U && battMv <= 11800U) {
+                if (battMv > 0U && battMv < 11400U) {
                     ok = false;
-                    snprintf(reason, sizeof(reason), "LOW BATTERY (%.1fV <= 11.8V)", battMv / 1000.0f);
+                    snprintf(reason, sizeof(reason), "LOW BATTERY (%.1fV < 11.4V)", battMv / 1000.0f);
                 }
             }
         }
@@ -2712,7 +2712,7 @@ bool secVerifyInCarCimKeyAuth(char* errOut, size_t errCap) {
     if (!g_dongle.isFlashTransportReady(errOut, errCap)) {
         return false;
     }
-    // Point 1: Strict Key ON, RPM==0, Speed==0, Battery > 11.8V (NO bench ping bypass)
+    // Point 1: Strict Key ON, RPM==0, Speed==0, Battery >= 11.4V (NO bench ping bypass)
     VehicleStateSnapshot snap{};
     readSnapshot(snap);
     const bool keyOn = (snap.powerMode >= ICM_PWR_IGN_ON) ||
@@ -2734,8 +2734,8 @@ bool secVerifyInCarCimKeyAuth(char* errOut, size_t errCap) {
         if (errOut) sdCopyStr(errOut, errCap, "VEHICLE MUST BE STATIONARY");
         return false;
     }
-    if (snap.batteryMv > 0U && snap.batteryMv <= 11800U) {
-        if (errOut) snprintf(errOut, errCap, "LOW BATTERY (%.1fV <= 11.8V)", snap.batteryMv / 1000.0f);
+    if (snap.batteryMv > 0U && snap.batteryMv < 11400U) {
+        if (errOut) snprintf(errOut, errCap, "LOW BATTERY (%.1fV < 11.4V)", snap.batteryMv / 1000.0f);
         return false;
     }
     if (!snap.c1LinkOk) {
@@ -2756,14 +2756,14 @@ bool secVerifyInCarCimKeyAuth(char* errOut, size_t errCap) {
             if (errOut) sdCopyStr(errOut, errCap, "IN-CAR REQ: 01_ECM (0x7E8) OFFLINE");
             return false;
         }
-        // Check battery > 11.8V via T8 OBD 01 42 if I-Bus 0x060 voltage wasn't present
+        // Check battery >= 11.4V via T8 OBD 01 42 if I-Bus 0x060 voltage wasn't present
         if (snap.batteryMv == 0U) {
             const uint8_t bReq[2] = { 0x01, 0x42 };
             if (g_ws->vm.gmlanTransceive(bReq, 2, rx, rxLen, SaabDiag::SaabDiagVM::P2_INTERLOCK_MS) &&
                 rxLen >= 4U && rx[0] == 0x41 && rx[1] == 0x42) {
                 const uint16_t mv = static_cast<uint16_t>((static_cast<uint16_t>(rx[2]) << 8U) | rx[3]);
-                if (mv > 0U && mv <= 11800U) {
-                    if (errOut) snprintf(errOut, errCap, "LOW BATTERY (%.1fV <= 11.8V)", mv / 1000.0f);
+                if (mv > 0U && mv < 11400U) {
+                    if (errOut) snprintf(errOut, errCap, "LOW BATTERY (%.1fV < 11.4V)", mv / 1000.0f);
                     return false;
                 }
             }
@@ -2999,7 +2999,7 @@ void handleCimFwWizResetInWorker(bool freePsram) {
     w.psramAllocated = stillAlloc;
     w.targetApplyMod = true;
     sdCopyStr(w.headline, sizeof(w.headline), "Step 1/4: Connect Wired USB-C to Vehicle");
-    sdCopyStr(w.detail, sizeof(w.detail), "Checks USB-C link, battery >11.8V & CIM 12842079AA ID");
+    sdCopyStr(w.detail, sizeof(w.detail), "Checks USB-C link, battery >=11.4V & CIM 12842079AA ID");
     bumpStateSeqLocked();
     xSemaphoreGive(g_stateMux);
 }
@@ -3322,7 +3322,7 @@ void handleCimWizPreflightInWorker(bool withAutoEep) {
     }
 
     const bool motionBlocked = (snap.rpm > 0U) || (snap.speedKph10 > 0U);
-    const bool vbatLow       = (vbatMv > 0U && vbatMv < 11600U);
+    const bool vbatLow       = (vbatMv > 0U && vbatMv < 11400U);
     if (!linkReady || motionBlocked || vbatLow) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
@@ -3333,7 +3333,7 @@ void handleCimWizPreflightInWorker(bool withAutoEep) {
         } else if (motionBlocked) {
             sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Stop engine & vehicle (0 RPM / 0 km/h)");
         } else {
-            snprintf(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Battery low: %.2fV (need >= 11.6V)",
+            snprintf(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Battery low: %.2fV (need >= 11.4V)",
                      vbatMv / 1000.0f);
         }
         pw.pfRunning = false;

@@ -993,7 +993,7 @@ bool checkInterlocksForFlash(bool requireLiveIdentMatch, char* reasonOut, size_t
         }
     }
 
-    // 4. Live vehicle safety interlocks (C6_1 online, RPM==0, Speed==0, Vbat >= 12.2V or Bench Override)
+    // 4. Live vehicle safety interlocks (C6_1 online, RPM==0, Speed==0, Vbat >= 11.4V or Bench Override)
     VehicleStateSnapshot st{};
     readSnapshot(st);
     if (!st.c1LinkOk) {
@@ -1019,7 +1019,7 @@ bool checkInterlocksForFlash(bool requireLiveIdentMatch, char* reasonOut, size_t
     }
     if (ecmSeen) benchOv = false;
 
-    if (st.batteryMv < 12200U) {
+    if (st.batteryMv < 11400U) {
         if (!benchOv) {
             if (st.batteryMv == 0U && !ecmSeen) {
                 copyStr(reasonOut, reasonCap, "NO 0x060 VBAT (USE BENCH OVERRIDE IF ON BENCH)");

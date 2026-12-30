@@ -502,6 +502,145 @@ bool qdtcTransceiveIsotp(bool useBlkxBle, uint8_t gdBus, uint16_t reqId, uint16_
                                       rxBuf, rxCap, outRxLen, p2Ms, true, outNrc);
 }
 
+struct QdtcRawTuple {
+    uint16_t raw;
+    uint8_t  ft;
+    uint8_t  st;
+};
+
+static bool qdtcReadGmlanA9Usb(uint8_t gdBus, uint16_t reqId, uint16_t respId, uint8_t stMask,
+                               QdtcRawTuple* outList, size_t maxOut, size_t& outCnt,
+                               bool& outHeard, uint8_t& outNrc) {
+    outCnt   = 0U;
+    outHeard = false;
+    outNrc   = 0U;
+
+    const bool isPbus = (gdBus == GD_BUS_PBUS_500K);
+    const SaabDiag::BusType sBus = isPbus ? SaabDiag::BusType::PBUS_500K : SaabDiag::BusType::IBUS_33K3;
+    uint16_t uudtId = 0U;
+    if (reqId >= 0x7E0U && reqId <= 0x7E7U)      uudtId = static_cast<uint16_t>(reqId - 0x1F8U);
+    else if (reqId >= 0x240U && reqId <= 0x25FU) uudtId = static_cast<uint16_t>(reqId + 0x300U);
+
+    // Ensure on-dongle ISO-TP filter does not swallow respId frames from the raw stream
+    (void)g_dongle.configureHwIsotp(gdBus, reqId, respId, false, true, 0x00U, false, 2000U);
+    g_dongle.canFlushRx(sBus);
+
+    const uint8_t sf[8] = { 0x03U, 0xA9U, 0x81U, stMask, 0U, 0U, 0U, 0U };
+    if (!g_dongle.canSendFrame(sBus, reqId, sf, 8U)) {
+        return false;
+    }
+
+    const uint32_t t0          = millis();
+    const uint32_t maxDeadline = t0 + 2800UL;
+    uint32_t       deadline    = t0 + (isPbus ? 240UL : 420UL);
+
+    auto extendAtLeast = [&](uint32_t addMs) {
+        const uint32_t now = millis();
+        uint32_t cand = now + addMs;
+        if (static_cast<int32_t>(cand - maxDeadline) > 0) cand = maxDeadline;
+        if (static_cast<int32_t>(cand - deadline) > 0)    deadline = cand;
+    };
+    auto pushTuple = [&](uint16_t raw, uint8_t ft, uint8_t st) {
+        if (raw == 0x0000U || outCnt >= maxOut) return;
+        for (size_t k = 0U; k < outCnt; ++k) {
+            if (outList[k].raw == raw && outList[k].ft == ft) {
+                outList[k].st = st;
+                return;
+            }
+        }
+        outList[outCnt++] = { raw, ft, st };
+    };
+
+    uint8_t  usdtBuf[260]{};
+    uint16_t usdtExp = 0U, usdtLen = 0U;
+    uint8_t  usdtSeq = 1U;
+    bool     usdtCollecting = false;
+
+    while (static_cast<int32_t>(deadline - millis()) > 0) {
+        uint16_t cid = 0U;
+        uint8_t  f[8]{};
+        uint8_t  dlc = 0U;
+        const uint32_t rem = static_cast<uint32_t>(deadline - millis());
+        if (!g_dongle.canReceiveFrame(sBus, cid, f, dlc, (rem > 16U) ? 16U : rem)) continue;
+        if (dlc == 0U) continue;
+
+        // 1. GMLAN UUDT reply on 0x5E8..0x5EF or 0x540..0x55F: [0x81, dtcHi, dtcLo, ft, st, ...]
+        if (uudtId != 0U && cid == uudtId && dlc >= 3U && f[0] == 0x81U) {
+            outHeard = true;
+            const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(f[1]) << 8) | f[2]);
+            if (raw == 0x0000U) {
+                break; // End-of-DTC sentinel frame
+            }
+            if (dlc >= 5U) {
+                pushTuple(raw, f[3], f[4]);
+            }
+            extendAtLeast(isPbus ? 220UL : 380UL);
+            continue;
+        }
+
+        // 2. GMLAN USDT reply on 0x7E8..0x7EF or 0x640..0x65F
+        if (cid == respId) {
+            const uint8_t pci = f[0] & 0xF0U;
+            if (pci == 0x00U) {
+                const uint8_t sfl = f[0] & 0x0FU;
+                if (sfl == 0U || sfl > 7U || (sfl + 1U) > dlc) continue;
+                if (sfl >= 3U && f[1] == 0x7FU && f[2] == 0xA9U) {
+                    outHeard = true;
+                    if (f[3] == 0x78U) {
+                        extendAtLeast(1500UL);
+                        continue;
+                    }
+                    outNrc = f[3];
+                    break;
+                }
+                if (f[1] == 0xE9U) {
+                    outHeard = true;
+                    const uint8_t startPos = (sfl >= 2U && f[2] == 0x81U) ? 3U : 2U;
+                    for (uint8_t pos = startPos; (pos + 3U) <= sfl; pos += 4U) {
+                        const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(f[pos]) << 8) | f[pos + 1U]);
+                        pushTuple(raw, f[pos + 2U], f[pos + 3U]);
+                    }
+                    extendAtLeast(180UL);
+                }
+            } else if (pci == 0x10U && dlc >= 8U && f[2] == 0xE9U) {
+                outHeard = true;
+                usdtExp = static_cast<uint16_t>(((static_cast<uint16_t>(f[0] & 0x0FU)) << 8) | f[1]);
+                if (usdtExp <= sizeof(usdtBuf) && usdtExp >= 6U) {
+                    memcpy(usdtBuf, &f[2], 6U);
+                    usdtLen = 6U;
+                    usdtSeq = 1U;
+                    usdtCollecting = true;
+                    const uint8_t fc[8] = { 0x30U, 0x00U, static_cast<uint8_t>(isPbus ? 0x02U : 0x05U), 0U, 0U, 0U, 0U, 0U };
+                    (void)g_dongle.canSendFrame(sBus, reqId, fc, 8U);
+                    extendAtLeast(600UL);
+                }
+            } else if (pci == 0x20U && usdtCollecting) {
+                if ((f[0] & 0x0FU) != usdtSeq) {
+                    usdtCollecting = false;
+                    continue;
+                }
+                usdtSeq = static_cast<uint8_t>((usdtSeq + 1U) & 0x0FU);
+                const uint16_t need = static_cast<uint16_t>(usdtExp - usdtLen);
+                const uint8_t  avail = static_cast<uint8_t>(dlc - 1U);
+                const uint8_t   take  = (need < avail) ? static_cast<uint8_t>(need) : avail;
+                memcpy(&usdtBuf[usdtLen], &f[1], take);
+                usdtLen = static_cast<uint16_t>(usdtLen + take);
+                extendAtLeast(250UL);
+                if (usdtLen >= usdtExp) {
+                    usdtCollecting = false;
+                    const uint16_t startPos = (usdtLen >= 2U && usdtBuf[1] == 0x81U) ? 2U : 1U;
+                    for (uint16_t pos = startPos; (pos + 4U) <= usdtLen; pos += 4U) {
+                        const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(usdtBuf[pos]) << 8) | usdtBuf[pos + 1U]);
+                        pushTuple(raw, usdtBuf[pos + 2U], usdtBuf[pos + 3U]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return outHeard;
+}
+
 void taskQuickDtcWorker(void* param) {
     (void)param;
     const IcmDiagCmdPayload job = s_qdtcJob;
@@ -533,6 +672,10 @@ void taskQuickDtcWorker(void* param) {
             (void)gdBlkxHostHello(true);
         }
 
+        if (!g_dongle.isBleLinkActive()) {
+            if ((job.bus_mask & 0x01U) != 0U) (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+            if ((job.bus_mask & 0x02U) != 0U) (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, true);
+        }
         if ((job.bus_mask & 0x02U) != 0U) {
             (void)g_dongle.pulseHvwu(100U);
             vTaskDelay(pdMS_TO_TICKS(60));
@@ -581,25 +724,51 @@ void taskQuickDtcWorker(void* param) {
                 uint16_t rxLen    = 0U;
                 uint8_t  nrc      = 0U;
                 bool     ecuHeard = false;
-                const uint8_t reqA9[3] = { 0xA9U, 0x81U, stMask };
-                if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, reqA9, 3U,
-                                        rxBuf, sizeof(rxBuf), rxLen, 180U, &nrc) && rxLen >= 1U) {
-                    ecuHeard = true;
-                    if (rxBuf[0] == 0xE9U) {
-                        for (uint16_t pos = 1U; (pos + 4U) <= rxLen; pos += 4U) {
-                            const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[pos]) << 8) | rxBuf[pos + 1U]);
-                            if (raw == 0x0000U) continue;
+                bool     runFallback18 = false;
+                if (!g_dongle.isBleLinkActive()) {
+                    QdtcRawTuple found[32]{};
+                    size_t foundCnt = 0U;
+                    if (qdtcReadGmlanA9Usb(gdBus, ecu.reqId, ecu.respId, stMask, found, 32U, foundCnt, ecuHeard, nrc)) {
+                        for (size_t k = 0U; k < foundCnt; ++k) {
                             IcmDiagDtcPayload d{};
                             d.bus_id = ecu.busId;
                             strncpy(d.ecu_tag, ecu.tag, sizeof(d.ecu_tag) - 1U);
                             d.ecu_tag[sizeof(d.ecu_tag) - 1U] = '\0';
                             d.req_id       = ecu.reqId;
-                            d.dtc_raw      = raw;
-                            d.failure_type = rxBuf[pos + 2U];
-                            d.status       = rxBuf[pos + 3U];
+                            d.dtc_raw      = found[k].raw;
+                            d.failure_type = found[k].ft;
+                            d.status       = found[k].st;
                             dtcStoreAdd(d);
                         }
-                    } else if (nrc == 0x11U) {
+                        if (nrc == 0x11U) runFallback18 = true;
+                    }
+                } else {
+                    const uint8_t reqA9[3] = { 0xA9U, 0x81U, stMask };
+                    if (qdtcTransceiveIsotp(useBlkxBle, gdBus, ecu.reqId, ecu.respId, reqA9, 3U,
+                                            rxBuf, sizeof(rxBuf), rxLen, 320U, &nrc) && rxLen >= 1U) {
+                        ecuHeard = true;
+                        if (rxBuf[0] == 0xE9U) {
+                            const uint16_t startPos = (rxLen >= 2U && rxBuf[1] == 0x81U) ? 2U : 1U;
+                            for (uint16_t pos = startPos; (pos + 4U) <= rxLen; pos += 4U) {
+                                const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[pos]) << 8) | rxBuf[pos + 1U]);
+                                if (raw == 0x0000U) continue;
+                                IcmDiagDtcPayload d{};
+                                d.bus_id = ecu.busId;
+                                strncpy(d.ecu_tag, ecu.tag, sizeof(d.ecu_tag) - 1U);
+                                d.ecu_tag[sizeof(d.ecu_tag) - 1U] = '\0';
+                                d.req_id       = ecu.reqId;
+                                d.dtc_raw      = raw;
+                                d.failure_type = rxBuf[pos + 2U];
+                                d.status       = rxBuf[pos + 3U];
+                                dtcStoreAdd(d);
+                            }
+                        } else if (nrc == 0x11U) {
+                            runFallback18 = true;
+                        }
+                    }
+                }
+                if (runFallback18) {
+                    if (true) {
                         // KWP2000 $18 / UDS $19 fallback via single C6-local ISO-TP round-trip
                         const uint8_t req18[4] = { 0x18U, 0x00U, 0xFFU, 0x00U };
                         rxLen = 0U;

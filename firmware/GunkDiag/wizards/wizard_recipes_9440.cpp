@@ -608,7 +608,7 @@ bool wizardExec9440LiveMonitor(WizardRecipeId id, uint8_t optIdx, WizardSessionV
         strcpy(ioView.links[0].label, "1. Battery Supply");
         snprintf(ioView.links[0].value, sizeof(ioView.links[0].value),
                  (ls.vbatMv > 0U) ? "%.2f V" : "USB BENCH", static_cast<double>(vb));
-        ioView.links[0].ok    = (ls.vbatMv >= 11500U) || ioView.benchSimOverride;
+        ioView.links[0].ok    = (ls.vbatMv >= 11400U) || ioView.benchSimOverride;
         ioView.links[0].fault = (ls.vbatMv > 3000U && ls.vbatMv < 10800U);
 
         strcpy(ioView.links[1].label, "2. ISM 0x060 Key Pos");

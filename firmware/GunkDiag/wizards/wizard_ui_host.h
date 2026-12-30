@@ -115,7 +115,7 @@ inline void wizardUiHostDrawScreen(const UsbSdUiDrawArgs& args, const VehicleSta
         gp[1] = { "Engine 0 RPM", "", v.gateRpmOk };
         snprintf(gp[1].val, sizeof(gp[1].val), v.gateRpmOk ? "PASS (0)" : "%u RPM!", static_cast<unsigned>(st.rpm));
 
-        gp[2] = { "VBAT >=11.8V", "", v.gateVbatOk };
+        gp[2] = { "VBAT >=11.4V", "", v.gateVbatOk };
         if (st.batteryMv > 1000U) {
             snprintf(gp[2].val, sizeof(gp[2].val), "%s %.1fV", v.gateVbatOk ? "PASS" : "LOW", static_cast<double>(st.batteryMv) * 0.001);
         } else {

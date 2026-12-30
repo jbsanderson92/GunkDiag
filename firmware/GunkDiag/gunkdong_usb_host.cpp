@@ -805,14 +805,11 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
   const uint8_t* pay = raw + sizeof(GunkCobsHdr);
   const uint16_t payLen = hdr.payload_len;
 
-  if (isBleLinkActive() && hdr.cmd != GD_RSP_HEARTBEAT_STATUS) {
-    pulseTrafficFlash(GD_ACT_BLE);
-  }
+  /* TX-only activity indicators */
 
   // BLKX asynchronous events (chunks / job seed / job done / stream ACK) go to the block client.
   if (hdr.cmd >= GD_EVT_BLKX_CHUNK && hdr.cmd <= GD_EVT_BLKX_STRM_ACK &&
       gdBlkxHostOnFrame(hdr.cmd, hdr.seq, pay, payLen)) {
-    pulseTrafficFlash(GD_ACT_PBUS);
     return;
   }
 
@@ -820,7 +817,6 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     GunkRawCanFrame f = {};
     memcpy(&f, pay, sizeof(f));
     const uint8_t actBit = (f.bus == GD_BUS_PBUS_500K) ? GD_ACT_PBUS : GD_ACT_IBUS;
-    pulseTrafficFlash(actBit);
     noteBusActivity(actBit, 1200U);
     healBusErrorsOnLiveRx(actBit);
     recordSnifferAndSnoop(f);
@@ -856,7 +852,6 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     const uint16_t pduBytes = ph.pdu_len;
     if (pduBytes <= GD_ISOTP_MAX_LEN && (sizeof(ph) + pduBytes) <= payLen && s_isotpRxBuf) {
       const uint8_t actBit = (ph.bus == GD_BUS_PBUS_500K) ? GD_ACT_PBUS : GD_ACT_IBUS;
-      pulseTrafficFlash(actBit);
       noteBusActivity(actBit, 1200U);
       healBusErrorsOnLiveRx(actBit);
       memcpy(s_isotpRxBuf, pay + sizeof(ph), pduBytes);
@@ -874,7 +869,6 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     memcpy(&kh, pay, sizeof(kh));
     const uint16_t dlen = kh.data_len;
     if ((sizeof(kh) + dlen) <= payLen) {
-      pulseTrafficFlash((kh.obd_pin == 8U) ? GD_ACT_K2 : GD_ACT_K1);
       const uint8_t* kb = pay + sizeof(kh);
       const uint32_t now = millis();
       portENTER_CRITICAL(&s_stateMux);
@@ -1501,14 +1495,14 @@ bool GunkDongUsbHost::checkFlashVoltagePreFlight(char* errOut, size_t errCap) co
     if (errOut && errCap) snprintf(errOut, errCap, "STOP ENGINE (RPM=%u > 0)", st.liveRpm);
     return false;
   }
-  if (st.vbatMv >= 11800U) {
+  if (st.vbatMv >= 11400U) {
     return true;
   }
   if (benchOverride_ && !st.ecmTrafficSeen) {
     return true;
   }
   if (errOut && errCap) {
-    snprintf(errOut, errCap, "VBAT %.2fV < 11.80V GUARD (CHARGE OR BENCH OVR)", st.vbatMv / 1000.0f);
+    snprintf(errOut, errCap, "VBAT %.2fV < 11.40V GUARD (CHARGE OR BENCH OVR)", st.vbatMv / 1000.0f);
   }
   return false;
 }
@@ -1868,6 +1862,7 @@ bool GunkDongUsbHost::initKlineSession(uint8_t obdPin, GunkKlineInitMode mode, u
 
 bool GunkDongUsbHost::sendKlineData(uint8_t obdPin, const uint8_t* data, uint16_t len, uint16_t rxWindowMs) {
   if (!data || len == 0 || len > 260U) return false;
+  pulseTrafficFlash((obdPin == 8U) ? GD_ACT_K2 : GD_ACT_K1);
   noteBusActivity((obdPin == 8U) ? GD_ACT_K2 : GD_ACT_K1, static_cast<uint32_t>(rxWindowMs) + 700U);
   uint8_t buf[sizeof(GunkKlineDataHdr) + 260U] = {};
   GunkKlineDataHdr kh = {};

@@ -729,8 +729,8 @@ bool ensureCim512BackupAndKeyGateHandheld(char outVin[18]) {
         return false;
     }
     const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen;
-    if (!explicitBench && (ls.vbatMv < 12000U)) {
-        toastMsg("CIM REQUIRES VBAT >= 12.0V + MAINTAINER");
+    if (!explicitBench && (ls.vbatMv < 11400U)) {
+        toastMsg("CIM REQUIRES VBAT >= 11.4V + MAINTAINER");
         return false;
     }
     if (!s_v25.tenderConfirmed) {
@@ -997,8 +997,8 @@ bool flashOnePassModuleByIndex(int modIdx) {
         return false;
     }
     const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen;
-    if (!explicitBench && ls.vbatMv < 12000U) {
-        toastMsg("CONNECT 12V MAINTAINER (VBAT >= 12.0V)");
+    if (!explicitBench && ls.vbatMv < 11400U) {
+        toastMsg("CONNECT 12V MAINTAINER (VBAT >= 11.4V)");
         return false;
     }
 

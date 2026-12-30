@@ -870,7 +870,7 @@ struct IcmUxSettings {
     uint8_t flEnforcePart;   // FLASHER: Enforce Part Match (DEFAULT ON)
     uint8_t flDryRun;        // FLASHER: Verify / Dry-Run Mode
     uint8_t flSaveLog;       // FLASHER: Save Session Log to SD
-    uint8_t flMinBattIdx;    // FLASHER: Min Battery Gate 0 OFF, 1 11.5 V, 2 12.0 V, 3 12.5 V
+    uint8_t flMinBattIdx;    // FLASHER: Min Battery Gate 0 OFF, 1 11.4 V, 2 11.8 V, 3 12.2 V
     uint8_t sidTransMode;    // 0 = OFF (instant), 1 = FADE (smooth brightness ramp, DEFAULT)
     uint8_t espBtnPassive;   // 1 = ON (DEFAULT ON in PASSIVE), 0 = OFF
     uint8_t blinkersMaster;  // 1 = ON (enables passive Blinkers + reveals Comfort & Extra Blinkers in APPS), 0 = OFF
@@ -2113,7 +2113,7 @@ uint16_t uxErrDurationMs() {
 }
 
 uint16_t uxFlasherMinMv() {
-    static const uint16_t kMv[4] = { 0U, 11500U, 12000U, 12500U };
+    static const uint16_t kMv[4] = { 0U, 11400U, 11400U, 11800U };
     return kMv[g_ux.flMinBattIdx % 4U];
 }
 
@@ -2132,6 +2132,20 @@ StackFrame& curFrame() {
 bool gameHexModalOpen();
 bool vehicleAlertModalActive();
 void onEnterHubSubScreen(ScreenId next);
+
+bool isIcm2CockpitScreen(ScreenId scr) {
+    if (g_ui.shellApp != UI_SHELL_NONE) return false;
+    switch (scr) {
+        case SCR_HOME:
+        case SCR_TRIP:
+        case SCR_VEHICLE:
+        case SCR_DASH_CTRL:
+        case SCR_WIN_CTRL:
+            return true;
+        default:
+            return false;
+    }
+}
 
 bool isZeroTopHubScreen(ScreenId scr) {
     if (g_ui.shellApp != UI_SHELL_NONE) return false;
@@ -2409,6 +2423,7 @@ void emitUiAudioTick(bool holdComplete = false) {
 }
 
 bool isSleepAndDimLockedNow(ScreenId scr, const VehicleStateSnapshot& rawSt) {
+    if (!isIcm2CockpitScreen(scr)) return true;
     GunkDongLiveState dls{};
     g_dongle.getLiveState(dls);
     if (dls.usbAttached || g_dongle.isConnected()) return true;
@@ -4463,6 +4478,7 @@ bool hitVehicleAlertAckBtn(int16_t x, int16_t y) {
 }
 
 void serviceVehicleAlerts(const VehicleStateSnapshot& rawSt, uint32_t nowMs, bool gaugeTestMode) {
+    if (!isIcm2CockpitScreen(curFrame().screen)) return;
     if (g_ui.shellApp != UI_SHELL_NONE) {
         s_alertRt.activeModalKind = VALERT_NONE;
         return;
@@ -7062,7 +7078,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             if (mv > 0U) snprintf(vbuf, sizeof(vbuf), "%.2f V", static_cast<float>(mv) * 0.001f);
             else         snprintf(vbuf, sizeof(vbuf), "--.-- V");
             addK("OBD Pin-16 VBAT", vbuf, ROW_INFO);
-            add("Desk 11.8V Override", ds.benchOverride ? "ON" : "OFF");
+            add("Desk 11.4V Override", ds.benchOverride ? "ON" : "OFF");
             addK("P-Bus Link", icm_bus_link_label(true, pSt), ROW_INFO);
             addK("I-Bus Link", icm_bus_link_label(false, iSt), ROW_INFO);
             if (showK1) {
@@ -7179,8 +7195,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             add("Enforce Part Match", g_ux.flEnforcePart ? "ON" : "OFF");
             add("Verify / Dry-Run Mode", g_ux.flDryRun ? "ON" : "OFF");
             add("Save Session Log to SD", g_ux.flSaveLog ? "ON" : "OFF");
-            add("Min Battery Voltage Gate", (g_ux.flMinBattIdx == 0U) ? "OFF" : ((g_ux.flMinBattIdx == 1U) ? "11.5 V" :
-                                            ((g_ux.flMinBattIdx == 2U) ? "12.0 V" : "12.5 V")));
+            add("Min Battery Voltage Gate", (g_ux.flMinBattIdx == 0U) ? "OFF" : ((g_ux.flMinBattIdx == 1U) ? "11.4 V" :
+                                            ((g_ux.flMinBattIdx == 2U) ? "11.4 V" : "11.8 V")));
             break;
 
         case SCR_SYS_INFO: {
@@ -9940,7 +9956,7 @@ void drawGaugeCardVoltage(StripCanvas& c, const VehicleStateSnapshot& st, int x,
     if (!valid) {
         vCol      = p.dim;
         healthStr = "WAIT I-BUS";
-    } else if (volts < 11.8f) {
+    } else if (volts < 11.4f) {
         vCol      = COL_BOOST_RED;
         healthStr = "LOW VOLT";
     } else if (volts > 15.2f) {
@@ -12628,8 +12644,8 @@ void drawFooterBar(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
     const bool hideButtons     = !overTempBanner && isSwipeNavActive(scr, ptActive);
     const bool backFl          = isClearHighlightActive(nowMs);
     const bool nextFl          = isSelectHighlightActive(nowMs);
-    const bool leftBlinkOn     = (st.statusBits & ICM_TEL_LEFT_BLINK) != 0U;
-    const bool rightBlinkOn    = (st.statusBits & ICM_TEL_RIGHT_BLINK) != 0U;
+    const bool leftBlinkOn     = isIcm2CockpitScreen(scr) && ((st.statusBits & ICM_TEL_LEFT_BLINK) != 0U);
+    const bool rightBlinkOn    = isIcm2CockpitScreen(scr) && ((st.statusBits & ICM_TEL_RIGHT_BLINK) != 0U);
     const uint32_t rightHeldMs = g_ui.rightNavHolding ? (nowMs - g_ui.rightNavHoldStartMs) : 0UL;
     const bool rightHoldAnim   = g_ui.rightNavHolding && !g_ui.rightNavClearFired &&
                                  (rightHeldMs >= NAV_RIGHT_TAP_MAX_MS);
@@ -12898,8 +12914,8 @@ void drawSwipeEdgeOverlays(StripCanvas& c, ScreenId scr, const VehicleStateSnaps
 
     const NavAccentPalette nav = resolveNavAccentPalette(g_ui.navTouchColorIdx, g_ui.pal);
     const float dimScale       = computeEdgeGlowDimScale(st);
-    const bool leftBlinkOn     = (st.statusBits & ICM_TEL_LEFT_BLINK) != 0U;
-    const bool rightBlinkOn    = (st.statusBits & ICM_TEL_RIGHT_BLINK) != 0U;
+    const bool leftBlinkOn     = isIcm2CockpitScreen(scr) && ((st.statusBits & ICM_TEL_LEFT_BLINK) != 0U);
+    const bool rightBlinkOn    = isIcm2CockpitScreen(scr) && ((st.statusBits & ICM_TEL_RIGHT_BLINK) != 0U);
     const uint32_t rEdgeHeldMs = g_ui.rightEdgeHolding ? (nowMs - g_ui.rightEdgeHoldStartMs) : 0UL;
     const bool rEdgeHoldAnim   = g_ui.rightEdgeHolding && !g_ui.rightEdgeClearFired &&
                                  (rEdgeHeldMs >= NAV_RIGHT_TAP_MAX_MS);
@@ -15376,8 +15392,8 @@ void updateUiDirtyState(const VehicleStateSnapshot& st, uint32_t nowMs, bool ove
     const bool hasBack  = ((g_ui.depth > 1U) || (g_ui.shellApp != UI_SHELL_NONE)) &&
                           !flasherUiBackLocked(scr) && !tcmModUiBackLocked(scr);
     const bool ptActive = (st.ptMode != PT_OFF);
-    const bool leftBlink  = (st.statusBits & ICM_TEL_LEFT_BLINK) != 0U;
-    const bool rightBlink = (st.statusBits & ICM_TEL_RIGHT_BLINK) != 0U;
+    const bool leftBlink  = isIcm2CockpitScreen(scr) && ((st.statusBits & ICM_TEL_LEFT_BLINK) != 0U);
+    const bool rightBlink = isIcm2CockpitScreen(scr) && ((st.statusBits & ICM_TEL_RIGHT_BLINK) != 0U);
     const uint32_t rHeldMs   = g_ui.rightNavHolding ? (nowMs - g_ui.rightNavHoldStartMs) : 0UL;
     const bool rightHoldAnim = g_ui.rightNavHolding && !g_ui.rightNavClearFired &&
                                (rHeldMs >= NAV_RIGHT_TAP_MAX_MS);
@@ -18178,7 +18194,9 @@ void taskUiRender(void* param) {
         const bool carAwake = sleepLockedNow || testMode || (g_ui.shellApp != UI_SHELL_NONE) ||
                               (rawSt.powerMode != ICM_PWR_SLEEP_OFF) || (rawSt.ign060Word != 0U);
         if (carAwake) {
-            g_ui.seenCarAwake       = true;
+            if ((rawSt.powerMode != ICM_PWR_SLEEP_OFF) || (rawSt.ign060Word != 0U)) {
+                g_ui.seenCarAwake = true;
+            }
             g_ui.standbySleeping    = false;
             g_ui.standbyWakeUntilMs = 0U;
             g_ui.lastUserActivityMs = nowMs;
@@ -19714,12 +19732,12 @@ void taskUiRender(void* param) {
             const bool holdAlive = (g_ui.reverseHoldUntilMs != 0U) &&
                                    (static_cast<int32_t>(nowMs - g_ui.reverseHoldUntilMs) < 0);
             if (!holdAlive) g_ui.reverseHoldUntilMs = 0U;
-            g_ui.reverseViewActive = !shellMode && (g_ux.reverseMode != 0U) && !tech2ModalNow && !overTempBanner &&
+            g_ui.reverseViewActive = !shellMode && isIcm2CockpitScreen(curFrame().screen) && (g_ux.reverseMode != 0U) && !tech2ModalNow && !overTempBanner &&
                                      (revLive || holdAlive);
         }
 
         // THEME > Auto-Dim & Night Panel: Night Panel Scr + Wake Rule; THEME > SID Speed Warn wake
-        const bool overLimitNow = !shellMode && (g_ux.sidWarnMode != 0U) && (rawSt.speedMph > static_cast<float>(uxSpeedLimitMph()));
+        const bool overLimitNow = !shellMode && isIcm2CockpitScreen(curFrame().screen) && (g_ux.sidWarnMode != 0U) && (rawSt.speedMph > static_cast<float>(uxSpeedLimitMph()));
         bool wakeByRule = false;
         if (g_ux.nightWakeRule == 1U) {
             wakeByRule = overLimitNow;

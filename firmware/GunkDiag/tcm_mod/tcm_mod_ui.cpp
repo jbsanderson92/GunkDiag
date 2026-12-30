@@ -1005,8 +1005,8 @@ void tcmModUiTap(int16_t x, int16_t y, uint32_t nowMs, const VehicleStateSnapsho
                 showToast("STEP 2/5: TURN ENGINE OFF (0 RPM, PARK)", 2400UL);
                 return;
             }
-            if (!es.benchHarnessOverride && st.batteryMv > 0U && st.batteryMv < 11800U) {
-                showToast("STEP 2/5: BATTERY < 11.8V (CONNECT CHARGER)", 2500UL);
+            if (!es.benchHarnessOverride && st.batteryMv > 0U && st.batteryMv < 11400U) {
+                showToast("STEP 2/5: BATTERY < 11.4V (CONNECT CHARGER)", 2500UL);
                 return;
             }
             if (!es.identValid || strcmp(es.liveOsPn, "--") == 0) {
@@ -1719,7 +1719,7 @@ void tmuiDrawEcuTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorkspac
             snprintf(vbatStr, sizeof(vbatStr), "%u.%02uV",
                      static_cast<unsigned>(st.batteryMv / 1000U),
                      static_cast<unsigned>((st.batteryMv % 1000U) / 10U));
-            if (st.batteryMv < 12200U) vCol = COL_RED;
+            if (st.batteryMv < 11400U) vCol = COL_RED;
         }
 
         c.setTextDatum(ML_DATUM);
@@ -1746,7 +1746,7 @@ void tmuiDrawEcuTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorkspac
 
         const bool preflightOk = (st.c1LinkOk || es.benchHarnessOverride) &&
                                  (st.rpm == 0U && st.speedKph10 == 0U) &&
-                                 (es.benchHarnessOverride || st.batteryMv == 0U || st.batteryMv >= 11800U);
+                                 (es.benchHarnessOverride || st.batteryMv == 0U || st.batteryMv >= 11400U);
         const bool osReady     = ws && ws->calLoaded && es.identValid &&
                                  (strcmp(es.liveOsPn, ws->calInfo.osPn) == 0);
 
@@ -1772,7 +1772,7 @@ void tmuiDrawEcuTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorkspac
             snprintf(idLine, sizeof(idLine), "STEP 1/5: Select Cal in FILES or Backup TCM");
         } else if (!preflightOk || !osReady) {
             snprintf(idLine, sizeof(idLine), "STEP 2/5: %s",
-                     !es.identValid ? "Tap [BACKUP LIVE TCM] to ID" : (osReady ? "Check 11.8V / 0 RPM" : "OS PN Mismatch!"));
+                     !es.identValid ? "Tap [BACKUP LIVE TCM] to ID" : (osReady ? "Check 11.4V / 0 RPM" : "OS PN Mismatch!"));
         } else {
             snprintf(idLine, sizeof(idLine), "STEP 3/5 READY \xC2\xB7 OS %s \xC2\xB7 DTC:%u",
                      es.liveOsPn, static_cast<unsigned>(es.dtcCount));

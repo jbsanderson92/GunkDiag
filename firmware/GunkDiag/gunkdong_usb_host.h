@@ -200,7 +200,7 @@ public:
   void setBurst646RxHook(Burst646RxHook fn, void* ctx = nullptr);
   void getBurst646Hook(Burst646RxHook& fn, void*& ctx) const;
 
-  // Pre-flight 11.8V flash voltage guard (+ bench override permitted ONLY when !ecmTrafficSeen && RPM==0)
+  // Pre-flight 11.4V flash voltage guard (+ bench override permitted ONLY when !ecmTrafficSeen && RPM==0)
   bool isBenchOverrideEnabled() const { return benchOverride_; }
   bool setBenchOverride(bool enable, char* errOut = nullptr, size_t errCap = 0);
   bool checkFlashVoltagePreFlight(char* errOut, size_t errCap) const;
