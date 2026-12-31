@@ -347,6 +347,10 @@ bool unlockModule27Handheld(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t 
     char vErr[64] = {};
     (void)secVaultEnsureLoaded(vErr, sizeof(vErr));
     uint16_t algo = secVaultLookupChannelAlgo(txId, rxId, 0x01U);
+    if (bus == GD_BUS_PBUS_500K && fallbackAlgo != 0U && (txId == 0x245U || algo >= 0xFF00U)) {
+        // Disambiguate P-Bus 03_CIM (0x245 -> 0x0365/0x0345) & ESP (0x243) from I-Bus ACC/DDM (0xFF00/0xFF01)
+        algo = fallbackAlgo;
+    }
     if (algo == 0U) algo = fallbackAlgo;
 
     uint8_t rx[64]{};
@@ -355,8 +359,22 @@ bool unlockModule27Handheld(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t 
     (void)g_dongle.transceiveHwIsotp(bus, txId, rxId, req10, 2U, rx, sizeof(rx), rxLen, 700U);
 
     const uint8_t reqSeed[2] = {0x27U, 0x01U};
-    if (!g_dongle.transceiveHwIsotp(bus, txId, rxId, reqSeed, 2U, rx, sizeof(rx), rxLen, 900U) ||
-        rxLen < 4U || rx[0] != 0x67U) {
+    bool gotSeed = false;
+    for (uint8_t r37 = 0U; r37 < 5U; ++r37) {
+        rxLen = 0U;
+        if (g_dongle.transceiveHwIsotp(bus, txId, rxId, reqSeed, 2U, rx, sizeof(rx), rxLen, 900U) &&
+            rxLen >= 4U && rx[0] == 0x67U) {
+            gotSeed = true;
+            break;
+        }
+        // Wait out GMLAN 10-second power-on / bootblock NRC 0x37 (requiredTimeDelayNotExpired) or 0x21 (busyRepeat)
+        if (rxLen >= 3U && rx[0] == 0x7FU && rx[1] == 0x27U && (rx[2] == 0x37U || rx[2] == 0x21U)) {
+            vTaskDelay(pdMS_TO_TICKS(2600));
+            continue;
+        }
+        break;
+    }
+    if (!gotSeed) {
         return false;
     }
     const uint16_t seed = (static_cast<uint16_t>(rx[2]) << 8) | rx[3];
@@ -516,11 +534,9 @@ bool streamIbusGbfModule(uint16_t txId, uint16_t chunkBytes, bool postAeF0,
     }
 
     if (!unlockModule27Handheld(GD_BUS_IBUS_SWCAN, txId, rxId, 0xFF00U)) {
-        if (!unlockModule27Handheld(GD_BUS_IBUS_SWCAN, txId, rxId, 0x03FCU)) {
-            const uint8_t f20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
-            (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f20, 8U, false);
-            return false;
-        }
+        const uint8_t f20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
+        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f20, 8U, false);
+        return false;
     }
 
     auto streamOne = [&](const std::vector<uint8_t>& gbf, const char* tag) -> bool {
@@ -722,6 +738,7 @@ bool loadCimLoaderAndStockAppFromSd(std::vector<uint8_t>& outLoader867,
 }
 
 bool ensureCim512BackupAndKeyGateHandheld(char outVin[18]) {
+    if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return false; }
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     if (!g_dongle.isUsbConnected()) {
@@ -729,8 +746,8 @@ bool ensureCim512BackupAndKeyGateHandheld(char outVin[18]) {
         return false;
     }
     const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen;
-    if (!explicitBench && (ls.vbatMv < 11400U)) {
-        toastMsg("CIM REQUIRES VBAT >= 11.4V + MAINTAINER");
+    if (!explicitBench && (ls.vbatMv < 10700U)) {
+        toastMsg("CIM REQUIRES VBAT >= 10.7V + MAINTAINER");
         return false;
     }
     if (!s_v25.tenderConfirmed) {
@@ -982,6 +999,7 @@ bool flashOnePassCimHandheld() {
 }
 
 bool flashOnePassModuleByIndex(int modIdx) {
+    if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return false; }
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     if (!g_dongle.isUsbConnected()) {
@@ -997,8 +1015,8 @@ bool flashOnePassModuleByIndex(int modIdx) {
         return false;
     }
     const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen;
-    if (!explicitBench && ls.vbatMv < 11400U) {
-        toastMsg("CONNECT 12V MAINTAINER (VBAT >= 11.4V)");
+    if (!explicitBench && ls.vbatMv < 10700U) {
+        toastMsg("CONNECT 12V MAINTAINER (VBAT >= 10.7V)");
         return false;
     }
 
@@ -1141,8 +1159,8 @@ void runAsyncJob(void (*fn)(int), int arg) {
 }
 
 void jobCheckCarModules(int) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     setStatusMsg("PROBING CIM / REC / UEC / ACC...");
@@ -1193,8 +1211,8 @@ void jobFlashModuleOrAll(int arg) {
 
 // Read-only passive wheel button listener: populates staged picker in RAM ONLY — ZERO writes to CIM!
 void jobDetectWheelButtonReadOnly(int forDown) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     setStatusMsg(forDown ? "PRESS WHEEL BTN FOR DOWNSHIFT (-)..."
@@ -1247,8 +1265,8 @@ void getSubModBusAndTx(int subMod, uint8_t& outBus, uint16_t& outTx, int& outGun
 }
 
 void jobReadExtraModSettings(int subMod) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     uint8_t bus = GD_BUS_PBUS_500K;
@@ -1403,8 +1421,8 @@ struct BcmStockBackupBlob {
 static constexpr const char* kBcmStockBakPath = "/GUNKYstuff/BACKUPS/BCM_DOORS_STOCK.bin";
 
 void jobRestoreStockBcmSettings(int) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     std::vector<uint8_t> raw;
@@ -1459,8 +1477,8 @@ void jobRestoreStockBcmSettings(int) {
 }
 
 void jobApplyConfirmedExtraModSettings(int subMod) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     uint8_t bus = GD_BUS_PBUS_500K;
@@ -1670,8 +1688,8 @@ void refreshIskVaultCache() {
 // Card 1 Worker: Read & Backup 512 B 93LC66A + Key Slot Viewer + Auto-Append known_isks.json
 void jobReadCim93Lc66Viewer(int) {
     ensure5IskDefaults();
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     setStatusMsg("Reading 93LC66A & Key Slots...");
@@ -1706,8 +1724,8 @@ void jobReadCim93Lc66Viewer(int) {
 // Card 2 Worker: [Read Key in Ignition] (Live 32-bit IDE + Lock State + known_isks.json Match -> Staged Only!)
 void jobReadKeyInIgnition(int) {
     ensure5IskDefaults();
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     setStatusMsg("Reading key in ISM 125 kHz coil...");
@@ -1846,8 +1864,8 @@ void jobReadKeyInIgnition(int) {
 // Card 2 Worker: Write staged 4 x 10B (32-bit IDE + 48-bit ISK) Slots #2..#5 via $3B F8 + $3B F9 ONLY after modal confirm!
 void jobApplyConfirmed5IskSlots(int) {
     ensure5IskDefaults();
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     setStatusMsg("Writing Gunk 5-ISK Slots #2..#5...");
@@ -1906,8 +1924,8 @@ void jobApplyConfirmed5IskSlots(int) {
 
 // Card 4 Worker: [Clear Old Stored SCL Fault Codes] ($14 / $A4 on 03_CIM 0x245)
 void jobClearOldSclFaults(int) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     GunkDongLiveState ls{};
@@ -1936,8 +1954,8 @@ void jobClearOldSclFaults(int) {
 }
 
 void jobSdmAirbagReadOrClear(int doClear) {
-    if (!g_dongle.isConnected()) {
-        toastMsg("CONNECT GUNKDONG FIRST");
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
         return;
     }
     GunkDongLiveState ls{};
@@ -2145,7 +2163,7 @@ int gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows) {
         strcpy(linkVal, "PLUG USB-C");
     }
 
-    pushRow(outRows, n, maxRows, "Wired USB-C & >=12.0V Gate", linkVal, false, true, false, false, true,
+    pushRow(outRows, n, maxRows, "Wired USB-C & >=10.7V Gate", linkVal, false, true, false, false, true,
             usbOk ? kColGreenSwatch : kColAmberSwatch);
     pushRow(outRows, n, maxRows, "12V Maintainer & Auto-Backup", s_v25.tenderConfirmed ? "ARMED" : "TAP ARM", true);
     pushRow(outRows, n, maxRows, "Check Car & Module Status", s_v25.busy ? "BUSY" : "SCAN", true);

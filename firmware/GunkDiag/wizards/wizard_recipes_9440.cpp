@@ -169,6 +169,10 @@ bool unlock27ViaSecVault(SaabDiag::SaabDiagVM& vm, const GmlanTargetSpec& t,
                          const WizardWorkerOps& ops, uint8_t& outNrc) {
     outNrc = 0U;
     uint16_t algo = secVaultLookupChannelAlgo(t.reqId, t.respId, 0x01U);
+    // Disambiguate P-Bus 0x245/0x243 (CIM/ESP) from I-Bus ACC/DDM (0xFF00/0xFF01)
+    if (t.bus == SaabDiag::BusType::PBUS_500K && t.defAlgo != 0U && (t.reqId == 0x245U || algo >= 0xFF00U)) {
+        algo = t.defAlgo;
+    }
     if (algo == 0U) algo = t.defAlgo;
 
     bool retried37 = false;
@@ -349,6 +353,116 @@ bool dumpCimLive512Plain(SaabDiag::SaabDiagVM& vm, uint8_t outPlain512[512], Cim
     return Cim93Lc66::assembleFromLive23(gotHdr ? hdr27 : nullptr, gotHdr ? 27U : 0U, shadow275, outPlain512, outRep);
 }
 
+struct GmlanA9DtcTuple {
+    uint16_t raw;
+    uint8_t  ft;
+    uint8_t  st;
+};
+
+static bool gdReadGmlanA9BothUudtUsdt(uint8_t gdBus, uint16_t reqId, uint16_t respId, uint8_t stMask,
+                                      GmlanA9DtcTuple* outList, size_t maxOut, size_t& outCnt) {
+    outCnt = 0U;
+    bool heard = false;
+    const bool isPbus = (gdBus == GD_BUS_PBUS_500K);
+    const SaabDiag::BusType sBus = isPbus ? SaabDiag::BusType::PBUS_500K : SaabDiag::BusType::IBUS_33K3;
+    uint16_t uudtId = 0U;
+    if (reqId >= 0x7E0U && reqId <= 0x7E7U)      uudtId = static_cast<uint16_t>(reqId - 0x1F8U);
+    else if (reqId >= 0x240U && reqId <= 0x25FU) uudtId = static_cast<uint16_t>(reqId + 0x300U);
+
+    (void)g_dongle.configureHwIsotp(gdBus, reqId, respId, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.configureCanBus(gdBus, isPbus ? 500000UL : 33333UL, true, false, true);
+    g_dongle.canFlushRx(sBus);
+
+    const uint8_t sf[8] = { 0x03U, 0xA9U, 0x81U, stMask, 0U, 0U, 0U, 0U };
+    if (!g_dongle.canSendFrame(sBus, reqId, sf, 8U)) return false;
+
+    const uint32_t t0          = millis();
+    const uint32_t maxDeadline = t0 + 2400UL;
+    uint32_t       deadline    = t0 + (isPbus ? 240UL : 420UL);
+
+    auto extendAtLeast = [&](uint32_t addMs) {
+        const uint32_t now = millis();
+        uint32_t cand = now + addMs;
+        if (static_cast<int32_t>(cand - maxDeadline) > 0) cand = maxDeadline;
+        if (static_cast<int32_t>(cand - deadline) > 0)    deadline = cand;
+    };
+    auto pushTuple = [&](uint16_t raw, uint8_t ft, uint8_t st) {
+        if (raw == 0x0000U || outCnt >= maxOut) return;
+        for (size_t k = 0U; k < outCnt; ++k) {
+            if (outList[k].raw == raw && outList[k].ft == ft) { outList[k].st = st; return; }
+        }
+        outList[outCnt++] = { raw, ft, st };
+    };
+
+    uint8_t  usdtBuf[260]{};
+    uint16_t usdtExp = 0U, usdtLen = 0U;
+    uint8_t  usdtSeq = 1U;
+    bool     usdtMulti = false;
+
+    while (static_cast<int32_t>(deadline - millis()) > 0) {
+        uint16_t cid = 0U;
+        uint8_t  f[8]{};
+        uint8_t  dlc = 0U;
+        const uint32_t rem = static_cast<uint32_t>(deadline - millis());
+        if (!g_dongle.canReceiveFrame(sBus, cid, f, dlc, (rem > 16U) ? 16U : rem) || dlc == 0U) continue;
+
+        if (uudtId != 0U && cid == uudtId && dlc >= 3U && f[0] == 0x81U) {
+            heard = true;
+            const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(f[1]) << 8U) | f[2]);
+            if (raw == 0x0000U) break;
+            if (dlc >= 5U) pushTuple(raw, f[3], f[4]);
+            extendAtLeast(isPbus ? 220UL : 380UL);
+            continue;
+        }
+        if (cid == respId) {
+            const uint8_t pci = f[0] & 0xF0U;
+            if (pci == 0x00U) {
+                const uint8_t sfl = f[0] & 0x0FU;
+                if (sfl == 0U || sfl > 7U || (sfl + 1U) > dlc) continue;
+                if (sfl >= 3U && f[1] == 0x7FU && f[2] == 0xA9U) {
+                    heard = true;
+                    if (f[3] == 0x78U) { extendAtLeast(1400UL); continue; }
+                    break;
+                }
+                if (f[1] == 0xE9U) {
+                    heard = true;
+                    const uint8_t p0 = (sfl >= 2U && f[2] == 0x81U) ? 3U : 2U;
+                    for (uint8_t p = p0; (p + 3U) <= sfl; p = static_cast<uint8_t>(p + 4U)) {
+                        pushTuple(static_cast<uint16_t>((static_cast<uint16_t>(f[p]) << 8U) | f[p + 1U]), f[p + 2U], f[p + 3U]);
+                    }
+                    extendAtLeast(180UL);
+                }
+            } else if (pci == 0x10U && dlc >= 8U && f[2] == 0xE9U) {
+                heard = true;
+                usdtExp = static_cast<uint16_t>(((static_cast<uint16_t>(f[0] & 0x0FU)) << 8U) | f[1]);
+                if (usdtExp >= 6U && usdtExp <= sizeof(usdtBuf)) {
+                    memcpy(usdtBuf, &f[2], 6U);
+                    usdtLen = 6U; usdtSeq = 1U; usdtMulti = true;
+                    const uint8_t fc[8] = { 0x30U, 0x00U, static_cast<uint8_t>(isPbus ? 0x02U : 0x05U), 0, 0, 0, 0, 0 };
+                    (void)g_dongle.canSendFrame(sBus, reqId, fc, 8U);
+                    extendAtLeast(600UL);
+                }
+            } else if (pci == 0x20U && usdtMulti && (f[0] & 0x0FU) == usdtSeq) {
+                usdtSeq = static_cast<uint8_t>((usdtSeq + 1U) & 0x0FU);
+                const uint16_t need = static_cast<uint16_t>(usdtExp - usdtLen);
+                const uint8_t  take = (need < (dlc - 1U)) ? static_cast<uint8_t>(need) : static_cast<uint8_t>(dlc - 1U);
+                memcpy(&usdtBuf[usdtLen], &f[1], take);
+                usdtLen = static_cast<uint16_t>(usdtLen + take);
+                extendAtLeast(250UL);
+                if (usdtLen >= usdtExp) {
+                    const uint16_t p0 = (usdtLen >= 2U && usdtBuf[1] == 0x81U) ? 2U : 1U;
+                    for (uint16_t p = p0; (p + 4U) <= usdtLen; p = static_cast<uint16_t>(p + 4U)) {
+                        pushTuple(static_cast<uint16_t>((static_cast<uint16_t>(usdtBuf[p]) << 8U) | usdtBuf[p + 1U]),
+                                  usdtBuf[p + 2U], usdtBuf[p + 3U]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return heard;
+}
+
 bool sweep9440Dtcs(WizardSessionView& ioView, const WizardWorkerOps& ops) {
     ioView.ecusHeard    = 0U;
     ioView.dtcTotal     = 0U;
@@ -372,7 +486,6 @@ bool sweep9440Dtcs(WizardSessionView& ioView, const WizardWorkerOps& ops) {
     (void)g_dongle.pulseHvwu(120U);
     vTaskDelay(pdMS_TO_TICKS(60));
 
-    uint8_t rxBuf[256]{};
     const size_t nEcus = sizeof(k9440SweepEcus) / sizeof(k9440SweepEcus[0]);
     for (size_t i = 0U; i < nEcus && !ops.isAborted(); ++i) {
         const GmlanTargetSpec& ecu = k9440SweepEcus[i];
@@ -381,17 +494,16 @@ bool sweep9440Dtcs(WizardSessionView& ioView, const WizardWorkerOps& ops) {
         ops.setBanner(prog);
 
         const uint8_t gdBus = (ecu.bus == SaabDiag::BusType::PBUS_500K) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
-        uint16_t rxLen = 0U;
-        const uint8_t reqA9[3] = { 0xA9U, 0x81U, 0x1AU };
-        if (g_dongle.transceiveHwIsotp(gdBus, ecu.reqId, ecu.respId, reqA9, 3U,
-                                       rxBuf, sizeof(rxBuf), rxLen, 180U) && rxLen >= 1U) {
+        GmlanA9DtcTuple found[24]{};
+        size_t foundCnt = 0U;
+        if (gdReadGmlanA9BothUudtUsdt(gdBus, ecu.reqId, ecu.respId, 0x1AU, found, 24U, foundCnt)) {
             ioView.ecusHeard++;
-            if (rxBuf[0] == 0xE9U) {
-                for (uint16_t pos = 1U; (pos + 4U) <= rxLen && ioView.dtcTotal < WIZ_MAX_SCAN_DTCS; pos += 4U) {
-                    const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[pos]) << 8U) | rxBuf[pos + 1U]);
+            {
+                for (size_t k = 0U; k < foundCnt && ioView.dtcTotal < WIZ_MAX_SCAN_DTCS; ++k) {
+                    const uint16_t raw = found[k].raw;
                     if (raw == 0x0000U) continue;
-                    const uint8_t ft = rxBuf[pos + 2U];
-                    const uint8_t st = rxBuf[pos + 3U];
+                    const uint8_t ft = found[k].ft;
+                    const uint8_t st = found[k].st;
 
                     WizardDtcCard& card = ioView.dtcs[ioView.dtcTotal++];
                     memset(&card, 0, sizeof(card));
@@ -452,14 +564,12 @@ uint8_t clearTransientU21xxAndTargetDtcs(const GmlanTargetSpec& primary) {
     for (size_t i = 0U; i < nEcus; ++i) {
         const GmlanTargetSpec& ecu = k9440SweepEcus[i];
         const uint8_t gdBus = (ecu.bus == SaabDiag::BusType::PBUS_500K) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
-        const uint8_t reqA9[3] = { 0xA9U, 0x81U, 0x1AU };
-        rxLen = 0U;
-        if (g_dongle.transceiveHwIsotp(gdBus, ecu.reqId, ecu.respId, reqA9, 3U, rxBuf, sizeof(rxBuf), rxLen, 140U) &&
-            rxLen >= 5U && rxBuf[0] == 0xE9U) {
+        GmlanA9DtcTuple found[24]{};
+        size_t foundCnt = 0U;
+        if (gdReadGmlanA9BothUudtUsdt(gdBus, ecu.reqId, ecu.respId, 0x1AU, found, 24U, foundCnt) && foundCnt > 0U) {
             bool hasU21 = false;
-            for (uint16_t pos = 1U; (pos + 4U) <= rxLen; pos += 4U) {
-                const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[pos]) << 8U) | rxBuf[pos + 1U]);
-                if ((raw & 0xFF00U) == 0xE100U) { // SAE U21xx = 0xE1xx
+            for (size_t k = 0U; k < foundCnt; ++k) {
+                if ((found[k].raw & 0xFF00U) == 0xE100U) { // SAE U21xx = 0xE1xx
                     hasU21 = true;
                     break;
                 }
@@ -608,7 +718,7 @@ bool wizardExec9440LiveMonitor(WizardRecipeId id, uint8_t optIdx, WizardSessionV
         strcpy(ioView.links[0].label, "1. Battery Supply");
         snprintf(ioView.links[0].value, sizeof(ioView.links[0].value),
                  (ls.vbatMv > 0U) ? "%.2f V" : "USB BENCH", static_cast<double>(vb));
-        ioView.links[0].ok    = (ls.vbatMv >= 11400U) || ioView.benchSimOverride;
+        ioView.links[0].ok    = (ls.vbatMv >= 10700U) || ioView.benchSimOverride;
         ioView.links[0].fault = (ls.vbatMv > 3000U && ls.vbatMv < 10800U);
 
         strcpy(ioView.links[1].label, "2. ISM 0x060 Key Pos");

@@ -95,7 +95,7 @@ const char* errorLogDecodeNrc7F(uint8_t nrc) {
         case 0x81U: return "RPM Too High";
         case 0x83U: return "Engine Is Running";
         case 0x92U: return "Voltage Too High";
-        case 0x93U: return "Voltage Too Low (<11.4V)";
+        case 0x93U: return "Voltage Too Low (<10.7V)";
         default:    return "ECU Negative Response";
     }
 }

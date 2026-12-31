@@ -6,6 +6,8 @@
 #include "tech2_mode.h"
 #include "sd_compat.h"
 #include "sec_nvs_provision.h"
+#include "sec_vault.h"
+#include "gunkdong_usb_host.h"
 #include "gunk_boot_crc_guard.h"
 #include "flasher/flasher_pkg.h"
 #include "flasher/flasher_transport.h"
@@ -558,6 +560,40 @@ void handleGdSyncCommand(const char* args) {
         const bool secOk = secNvsHasStoredVault();
         Serial.printf("GDSYNC_OK PONG SD=%u SEC=%u BAUD=%lu\n",
                       sdOk ? 1U : 0U, secOk ? 1U : 0U, static_cast<unsigned long>(s_gdSyncActiveBaud));
+        return;
+    }
+
+    if (strncasecmp(args, "SEC_TEST", 8) == 0) {
+        unsigned int txOrAlgo = 0x0365U;
+        unsigned int seed     = 0x1234U;
+        unsigned int fbAlgo   = 0U;
+        unsigned int busId    = 1U; // 0 = P-Bus 500k, 1 = I-Bus 33.3k
+        (void)sscanf(args + 8, "%x %x %x %u", &txOrAlgo, &seed, &fbAlgo, &busId);
+        char vMsg[64] = "";
+        const bool nvsOk = secVaultVerifyNvsCache(vMsg, sizeof(vMsg));
+        const uint16_t rxId = (txOrAlgo >= 0x7E0U) ? static_cast<uint16_t>(txOrAlgo + 8U) : static_cast<uint16_t>(txOrAlgo + 0x400U);
+        const uint16_t mapped = (txOrAlgo >= 0x240U && txOrAlgo <= 0x7EFU)
+                                    ? secVaultLookupChannelAlgo(static_cast<uint16_t>(txOrAlgo), rxId, 0x01U)
+                                    : 0U;
+        uint16_t useAlgo = (mapped != 0U) ? mapped : static_cast<uint16_t>((fbAlgo != 0U) ? fbAlgo : txOrAlgo);
+        if (busId == 0U && fbAlgo != 0U && (txOrAlgo == 0x245U || useAlgo >= 0xFF00U)) {
+            useAlgo = static_cast<uint16_t>(fbAlgo);
+        }
+        uint16_t outKey = 0U;
+        char kErr[64] = "";
+        const bool keyOk = secVaultCalcSeedKey(static_cast<uint16_t>(seed & 0xFFFFU),
+                                               useAlgo, outKey, kErr, sizeof(kErr));
+        GunkDongLiveState dls{};
+        g_dongle.getLiveState(dls);
+        const unsigned otgOk = (dls.usbAttached && dls.protoReady) ? 1U : 0U;
+        const unsigned bleOk = (dls.bleConnected && dls.protoReady) ? 1U : 0U;
+        const unsigned carOk = g_dongle.isCarConnectedNow() ? 1U : 0U;
+        Serial.printf("GDSYNC_OK SEC_TEST NVS=%u KEY_OK=%u BUS=%u MAPPED=%04X ALGO=%04X SEED=%04X KEY=%04X OTG=%u BLE=%u VBAT=%u CAR=%u INFO=%s\n",
+                      nvsOk ? 1U : 0U, keyOk ? 1U : 0U, busId,
+                      static_cast<unsigned>(mapped), static_cast<unsigned>(useAlgo),
+                      seed & 0xFFFFU, static_cast<unsigned>(outKey),
+                      otgOk, bleOk, static_cast<unsigned>(dls.vbatMv), carOk,
+                      keyOk ? (vMsg[0] ? vMsg : "VERIFIED") : (kErr[0] ? kErr : "REJECTED"));
         return;
     }
 

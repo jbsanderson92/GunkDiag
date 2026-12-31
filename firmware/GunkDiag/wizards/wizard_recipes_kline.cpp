@@ -415,13 +415,13 @@ bool wizardExecKlineLiveMonitor(WizardRecipeId id, uint8_t optIdx, WizardSession
         strcpy(ioView.links[0].label, "1. Battery Supply");
         snprintf(ioView.links[0].value, sizeof(ioView.links[0].value),
                  (ls.vbatMv > 0U) ? "%.2f V" : "USB BENCH", static_cast<double>(vb));
-        ioView.links[0].ok    = (ls.vbatMv >= 11400U) || ioView.benchSimOverride;
+        ioView.links[0].ok    = (ls.vbatMv >= 10700U) || ioView.benchSimOverride;
         ioView.links[0].fault = false;
 
         strcpy(ioView.links[1].label, "2. Term +15 Ignition");
         snprintf(ioView.links[1].value, sizeof(ioView.links[1].value),
-                 (ls.klineActive || ls.vbatMv >= 11400U) ? "IGN ON" : "WAIT +15");
-        ioView.links[1].ok    = ls.klineActive || (ls.vbatMv >= 11400U) || ioView.benchSimOverride;
+                 (ls.klineActive || ls.vbatMv >= 10700U) ? "IGN ON" : "WAIT +15");
+        ioView.links[1].ok    = ls.klineActive || (ls.vbatMv >= 10700U) || ioView.benchSimOverride;
         ioView.links[1].fault = false;
 
         strcpy(ioView.links[2].label, "3. TWICE Transponder");

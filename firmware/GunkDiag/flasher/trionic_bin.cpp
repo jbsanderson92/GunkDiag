@@ -491,6 +491,118 @@ bool trionicInspectSdFile(const char* fullSdPath, size_t fileSize, TrionicBinMet
     return ok;
 }
 
+namespace {
+struct GmlanA9DtcTuple {
+    uint16_t raw;
+    uint8_t  ft;
+    uint8_t  st;
+};
+
+static bool gdReadGmlanA9BothUudtUsdt(uint8_t gdBus, uint16_t reqId, uint16_t respId, uint8_t stMask,
+                                      GmlanA9DtcTuple* outList, size_t maxOut, size_t& outCnt) {
+    outCnt = 0U;
+    bool heard = false;
+    const bool isPbus = (gdBus == GD_BUS_PBUS_500K);
+    const SaabDiag::BusType sBus = isPbus ? SaabDiag::BusType::PBUS_500K : SaabDiag::BusType::IBUS_33K3;
+    uint16_t uudtId = 0U;
+    if (reqId >= 0x7E0U && reqId <= 0x7E7U)      uudtId = static_cast<uint16_t>(reqId - 0x1F8U);
+    else if (reqId >= 0x240U && reqId <= 0x25FU) uudtId = static_cast<uint16_t>(reqId + 0x300U);
+
+    (void)g_dongle.configureHwIsotp(gdBus, reqId, respId, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.configureCanBus(gdBus, isPbus ? 500000UL : 33333UL, true, false, true);
+    g_dongle.canFlushRx(sBus);
+
+    const uint8_t sf[8] = { 0x03U, 0xA9U, 0x81U, stMask, 0U, 0U, 0U, 0U };
+    if (!g_dongle.canSendFrame(sBus, reqId, sf, 8U)) return false;
+
+    const uint32_t t0          = millis();
+    const uint32_t maxDeadline = t0 + 2400UL;
+    uint32_t       deadline    = t0 + (isPbus ? 240UL : 420UL);
+
+    auto extendAtLeast = [&](uint32_t addMs) {
+        const uint32_t now = millis();
+        uint32_t cand = now + addMs;
+        if (static_cast<int32_t>(cand - maxDeadline) > 0) cand = maxDeadline;
+        if (static_cast<int32_t>(cand - deadline) > 0)    deadline = cand;
+    };
+    auto pushTuple = [&](uint16_t raw, uint8_t ft, uint8_t st) {
+        if (raw == 0x0000U || outCnt >= maxOut) return;
+        for (size_t k = 0U; k < outCnt; ++k) {
+            if (outList[k].raw == raw && outList[k].ft == ft) { outList[k].st = st; return; }
+        }
+        outList[outCnt++] = { raw, ft, st };
+    };
+
+    uint8_t  usdtBuf[260]{};
+    uint16_t usdtExp = 0U, usdtLen = 0U;
+    uint8_t  usdtSeq = 1U;
+    bool     usdtMulti = false;
+
+    while (static_cast<int32_t>(deadline - millis()) > 0) {
+        uint16_t cid = 0U;
+        uint8_t  f[8]{};
+        uint8_t  dlc = 0U;
+        const uint32_t rem = static_cast<uint32_t>(deadline - millis());
+        if (!g_dongle.canReceiveFrame(sBus, cid, f, dlc, (rem > 16U) ? 16U : rem) || dlc == 0U) continue;
+
+        if (uudtId != 0U && cid == uudtId && dlc >= 3U && f[0] == 0x81U) {
+            heard = true;
+            const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(f[1]) << 8U) | f[2]);
+            if (raw == 0x0000U) break;
+            if (dlc >= 5U) pushTuple(raw, f[3], f[4]);
+            extendAtLeast(isPbus ? 220UL : 380UL);
+            continue;
+        }
+        if (cid == respId) {
+            const uint8_t pci = f[0] & 0xF0U;
+            if (pci == 0x00U) {
+                const uint8_t sfl = f[0] & 0x0FU;
+                if (sfl == 0U || sfl > 7U || (sfl + 1U) > dlc) continue;
+                if (sfl >= 3U && f[1] == 0x7FU && f[2] == 0xA9U) {
+                    heard = true;
+                    if (f[3] == 0x78U) { extendAtLeast(1400UL); continue; }
+                    break;
+                }
+                if (f[1] == 0xE9U) {
+                    heard = true;
+                    const uint8_t p0 = (sfl >= 2U && f[2] == 0x81U) ? 3U : 2U;
+                    for (uint8_t p = p0; (p + 3U) <= sfl; p = static_cast<uint8_t>(p + 4U)) {
+                        pushTuple(static_cast<uint16_t>((static_cast<uint16_t>(f[p]) << 8U) | f[p + 1U]), f[p + 2U], f[p + 3U]);
+                    }
+                    extendAtLeast(180UL);
+                }
+            } else if (pci == 0x10U && dlc >= 8U && f[2] == 0xE9U) {
+                heard = true;
+                usdtExp = static_cast<uint16_t>(((static_cast<uint16_t>(f[0] & 0x0FU)) << 8U) | f[1]);
+                if (usdtExp >= 6U && usdtExp <= sizeof(usdtBuf)) {
+                    memcpy(usdtBuf, &f[2], 6U);
+                    usdtLen = 6U; usdtSeq = 1U; usdtMulti = true;
+                    const uint8_t fc[8] = { 0x30U, 0x00U, static_cast<uint8_t>(isPbus ? 0x02U : 0x05U), 0, 0, 0, 0, 0 };
+                    (void)g_dongle.canSendFrame(sBus, reqId, fc, 8U);
+                    extendAtLeast(600UL);
+                }
+            } else if (pci == 0x20U && usdtMulti && (f[0] & 0x0FU) == usdtSeq) {
+                usdtSeq = static_cast<uint8_t>((usdtSeq + 1U) & 0x0FU);
+                const uint16_t need = static_cast<uint16_t>(usdtExp - usdtLen);
+                const uint8_t  take = (need < (dlc - 1U)) ? static_cast<uint8_t>(need) : static_cast<uint8_t>(dlc - 1U);
+                memcpy(&usdtBuf[usdtLen], &f[1], take);
+                usdtLen = static_cast<uint16_t>(usdtLen + take);
+                extendAtLeast(250UL);
+                if (usdtLen >= usdtExp) {
+                    const uint16_t p0 = (usdtLen >= 2U && usdtBuf[1] == 0x81U) ? 2U : 1U;
+                    for (uint16_t p = p0; (p + 4U) <= usdtLen; p = static_cast<uint16_t>(p + 4U)) {
+                        pushTuple(static_cast<uint16_t>((static_cast<uint16_t>(usdtBuf[p]) << 8U) | usdtBuf[p + 1U]),
+                                  usdtBuf[p + 2U], usdtBuf[p + 3U]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return heard;
+}
+}
+
 void trionicSweepTransientU21xxDtcs() {
     // Clear transient U2100..U2149 CAN bus-silence DTCs across reachable P-Bus & I-Bus modules
     const GunkDongSnapshot ds = g_dongle.snapshot();
@@ -510,23 +622,19 @@ void trionicSweepTransientU21xxDtcs() {
         { GD_BUS_IBUS_SWCAN, 0x24FU, 0x64FU }, // UEC
     };
 
-    uint8_t rx[128];
+    uint8_t rx[64];
     for (const auto& n : kNodes) {
-        uint16_t rxLen = 0U;
-        const uint8_t readReq[3] = { 0xA9U, 0x81U, 0x1AU };
-        if (!g_dongle.transceiveHwIsotp(n.bus, n.txId, n.rxId, readReq, 3U, rx, sizeof(rx), rxLen, 120U, false)) {
+        GmlanA9DtcTuple found[24]{};
+        size_t foundCnt = 0U;
+        if (!gdReadGmlanA9BothUudtUsdt(n.bus, n.txId, n.rxId, 0x1AU, found, 24U, foundCnt)) {
             continue;
         }
         bool hasNonU21 = false;
         bool hasU21    = false;
-        if (rxLen >= 5U && rx[0] == 0xE9U) {
-            for (uint16_t pos = 1U; (pos + 4U) <= rxLen; pos += 4U) {
-                const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rx[pos]) << 8) | rx[pos + 1U]);
-                if (raw == 0U) continue;
-                // GMLAN U21xx = 0xE100..0xE199 (top 2 bits 11 = 'U', next 2 bits 10 = '2', next 4 bits 0001 = '1')
-                if ((raw & 0xFF00U) == 0xE100U) hasU21 = true;
-                else hasNonU21 = true;
-            }
+        for (size_t k = 0U; k < foundCnt; ++k) {
+            if (found[k].raw == 0U) continue;
+            if ((found[k].raw & 0xFF00U) == 0xE100U) hasU21 = true;
+            else hasNonU21 = true;
         }
         // Clear only if module exclusively latched transient U21xx comm codes during $28 bus silence!
         if (hasU21 && !hasNonU21) {

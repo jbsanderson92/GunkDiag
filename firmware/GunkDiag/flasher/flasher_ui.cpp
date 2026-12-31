@@ -6,7 +6,7 @@
 // Trionic 7 512KB .bin, SPS .gbf, and AW55-50SN TCM packages) into a clean
 // 5-step guided flow:
 //   STEP 1/5 : Select Action & File
-//   STEP 2/5 : Live Pre-Flight Check [Dongle Link, Ignition ON, 0 RPM, VBAT >= 11.4V]
+//   STEP 2/5 : Live Pre-Flight Check [Dongle Link, Ignition ON, 0 RPM, VBAT >= 10.7V]
 //   STEP 3/5 : Safety Checkpoint & Backup (2s Hold-to-Flash / 1-Tap Read Backup)
 //   STEP 4/5 : Live Stage Progress [Auth -> Erase -> Write % & ETA -> Verify]
 //   STEP 5/5 : Transient DTC Clear & Key-Cycle Summary
@@ -16,8 +16,8 @@
 constexpr uint32_t kFuiArmWindowMs      = 8000UL;
 constexpr uint32_t kFuiHoldToStartMs    = 2000UL;   // press & hold 2.0 s in Step 3/5 to start erase/write
 constexpr uint32_t kFuiAbortArmMs       = 2500UL;   // second [<] within 2.5 s aborts an unlocked stage
-constexpr uint16_t kFuiMinReadSupplyMv  = 11400U;   // 11.5 V minimum for read/verify
-constexpr uint16_t kFuiMinWriteSupplyMv = 11400U;   // 11.8 V minimum pre-flight gate for erase/write
+constexpr uint16_t kFuiMinReadSupplyMv  = 10700U;   // 11.5 V minimum for read/verify
+constexpr uint16_t kFuiMinWriteSupplyMv = 10700U;   // 11.8 V minimum pre-flight gate for erase/write
 constexpr uint16_t kFuiGoodSupplyMv     = 12200U;   // 12.2 V+ strong charger/supply threshold
 constexpr int      kFuiStatusLines      = 4;
 constexpr int      kFuiLineChars        = 72;
@@ -888,7 +888,7 @@ void fuiDrawStep2Preflight(StripCanvas& c, const FlashManifest* m, const Vehicle
         snprintf(g[2].status, sizeof(g[2].status), "STOP! MOVING");
     }
 
-    g[3] = { 244, 102, 228, 53, "4. BATTERY >= 11.4V", "", ev.vbatOk, false };
+    g[3] = { 244, 102, 228, 53, "4. BATTERY >= 10.7V", "", ev.vbatOk, false };
     if (st.batteryMv > 0U) {
         snprintf(g[3].status, sizeof(g[3].status), "%s \xC2\xB7 %.2f V",
                  ev.vbatOk ? "PASS" : "LOW!", static_cast<double>(st.batteryMv) / 1000.0);

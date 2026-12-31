@@ -1,3 +1,4 @@
+#include <esp_system.h>
 #include "gunkdong_usb_host.h"
 #include "gunkdong_ble_client.h"
 #include "gunkdong_blkx_host.h"
@@ -40,6 +41,41 @@ volatile bool            s_devGoneFlag   = false;
 volatile bool            s_ctrlDone      = false;
 volatile bool            s_outBusy       = false;
 volatile bool            s_needBusInit   = false;
+// Persist 0.0V Desk Override across intentional ESP_RST_SW soft-reboots (Flasher / TCM / Gunk68K / Bench)
+// while resetting to OFF on cold power-on or hardware pin reset.
+static constexpr uint32_t kRtcBenchOvrMagic = 0x4744424FUL; // 'GDBO'
+RTC_NOINIT_ATTR uint32_t  s_rtcBenchOvrMagic;
+RTC_NOINIT_ATTR uint8_t   s_rtcBenchOvrFlag;
+bool                      s_rtcBenchRestored = false;
+
+inline bool gdResolveRtcBenchOverride(volatile bool* memberPtr) {
+  if (!s_rtcBenchRestored) {
+    s_rtcBenchRestored = true;
+    if (esp_reset_reason() == ESP_RST_SW && s_rtcBenchOvrMagic == kRtcBenchOvrMagic) {
+      *memberPtr = (s_rtcBenchOvrFlag != 0U);
+    } else {
+      s_rtcBenchOvrMagic = kRtcBenchOvrMagic;
+      s_rtcBenchOvrFlag  = 0U;
+      *memberPtr         = false;
+    }
+  }
+  return *memberPtr;
+}
+
+inline void gdStoreRtcBenchOverride(volatile bool* memberPtr, bool enable) {
+  s_rtcBenchRestored = true;
+  *memberPtr         = enable;
+  s_rtcBenchOvrMagic = kRtcBenchOvrMagic;
+  s_rtcBenchOvrFlag  = enable ? 1U : 0U;
+}
+
+volatile uint8_t         s_uiWantedPolicy  = 0U;   // 0=QuietMain, 1=PassiveStats, 2=ActiveSubmenu
+volatile bool            s_uiExclusiveAct  = false;
+volatile bool            s_uiPolicyManaged = false; // false in Tech2 / Standalone; true when icm2_ui runs
+uint8_t                  s_appliedPolicy   = 0xFFU;
+bool                     s_appliedCarConn  = false;
+bool                     s_exclArmed       = false;
+bool                     s_busListenOnly[2] = {true, true};
 volatile uint32_t        s_connectMs     = 0;
 
 SemaphoreHandle_t        s_txMutex       = nullptr;
@@ -646,8 +682,7 @@ void GunkDongUsbHost::usbClientTaskLoop() {
     }
 
     // On BLE (linkKind == 2U), fetch static GD_CMD_HELLO_INFO once on connect; 500 ms heartbeat owns telemetry.
-    const bool periodicHello = (linkKind != 2U) && ((now - lastHelloPollMs) >= 2500UL);
-    const bool needHello     = s_needBusInit || !wasReady || lastHelloPollMs == 0 || periodicHello;
+    const bool needHello     = s_needBusInit || !wasReady || lastHelloPollMs == 0;
     const bool needHb        = needHello || lastHbPollMs == 0 || (now - lastHbPollMs) >= 500UL;
     if (needHello || needHb) {
       bool linkOk = true;
@@ -676,12 +711,8 @@ void GunkDongUsbHost::usbClientTaskLoop() {
           lastCacheSyncTryMs = 0U;
         }
         if (s_needBusInit) {
-          s_needBusInit = false;
-          esp_rom_printf("[GD-LINK] HELLO_INFO OK -> enabling passive P-Bus 500k + I-Bus 33.3k\n");
-          const bool rawStream = (linkKind != 2U); // Never flood raw CAN over BLE or trip PASSTHROUGH lock
-          (void)configureCanBus(0, 500000UL, true, false, rawStream);
-          (void)setSwcanMode(3, false, 0, 0, 0);
-          (void)configureCanBus(1, 33333UL, true, false, rawStream);
+          s_needBusInit   = false;
+          s_appliedPolicy = 0xFFU;
           if (linkKind == 1U) {
             GdBleConfig bcfg = {};
             if (getDongleBleConfig(bcfg)) {
@@ -710,6 +741,55 @@ void GunkDongUsbHost::usbClientTaskLoop() {
                 }
               }
             }
+          }
+        }
+        // Enforce VBAT >= 8.0V car-presence gate + silent Main Menu + Submenu / Tech2 / Tool arming
+        const bool carNow = isCarConnectedNow();
+        if (s_uiPolicyManaged && !s_uiExclusiveAct) {
+          const bool leavingTool = s_exclArmed;
+          s_exclArmed = false;
+          const uint8_t pol = carNow ? s_uiWantedPolicy : 0U;
+          if (leavingTool || carNow != s_appliedCarConn || pol != s_appliedPolicy) {
+            const bool enteringQuiet = leavingTool || (pol == 0U && s_appliedPolicy != 0U);
+            s_appliedCarConn = carNow;
+            s_appliedPolicy  = pol;
+            // Release leftover app hwIsotp/$3E keepalives & diagLock whenever backing out to menus
+            if (enteringQuiet) {
+              (void)configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+              (void)configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+              (void)setDiagLock(false, false);
+            }
+            if (!carNow) {
+              (void)configureCanBus(0, 500000UL, false, true, false);
+              (void)configureCanBus(1, 33333UL, false, true, false);
+              (void)setSwcanMode(0, false, 0, 0, 0);
+            } else {
+              const bool listenOnly = (pol < 2U);
+              const bool rawStream  = (linkKind != 2U) && (pol >= 1U);
+              (void)configureCanBus(0, 500000UL, true, listenOnly, rawStream);
+              (void)setSwcanMode(3, false, 0, 0, 0);
+              (void)configureCanBus(1, 33333UL, true, listenOnly, rawStream);
+            }
+          }
+        } else {
+          // Tech 2 (Gunk68K), Standalone Flasher/TCM/SaabDiag, or active diagnostic/flasher tool screen:
+          // Keep transceivers asleep if unplugged (!carNow); arm active TX/RX + rawStream ONCE when carNow!
+          s_appliedPolicy = 0xFFU;
+          if (!carNow) {
+            if (s_exclArmed || s_appliedCarConn) {
+              s_exclArmed      = false;
+              s_appliedCarConn = false;
+              (void)configureCanBus(0, 500000UL, false, true, false);
+              (void)configureCanBus(1, 33333UL, false, true, false);
+              (void)setSwcanMode(0, false, 0, 0, 0);
+            }
+          } else if (!s_exclArmed) {
+            s_exclArmed      = true;
+            s_appliedCarConn = true;
+            const bool rawStream = (linkKind != 2U);
+            (void)configureCanBus(0, 500000UL, true, false, rawStream);
+            (void)setSwcanMode(3, false, 0, 0, 0);
+            (void)configureCanBus(1, 33333UL, true, false, rawStream);
           }
         }
         // BLKX C6-local ISO-TP handshake (immediate on BLE Quick DTC connect when GD_CAP_BLKX is advertised)
@@ -745,6 +825,9 @@ void GunkDongUsbHost::usbClientTaskLoop() {
 }
 
 void GunkDongUsbHost::clearBleLiveState() {
+  s_appliedPolicy = 0xFFU;
+  s_appliedCarConn = false;
+  s_exclArmed = false;
   if (s_devHdl != nullptr && !s_devGoneFlag) return;
   portENTER_CRITICAL(&s_stateMux);
   const bool keepOverride = benchOverride_;
@@ -758,6 +841,9 @@ void GunkDongUsbHost::clearBleLiveState() {
 }
 
 void GunkDongUsbHost::onUsbDisconnect() {
+  s_appliedPolicy = 0xFFU;
+  s_appliedCarConn = false;
+  s_exclArmed = false;
   portENTER_CRITICAL(&s_stateMux);
   const bool keepOverride = benchOverride_;
   memset(&s_live, 0, sizeof(s_live));
@@ -810,6 +896,7 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
   // BLKX asynchronous events (chunks / job seed / job done / stream ACK) go to the block client.
   if (hdr.cmd >= GD_EVT_BLKX_CHUNK && hdr.cmd <= GD_EVT_BLKX_STRM_ACK &&
       gdBlkxHostOnFrame(hdr.cmd, hdr.seq, pay, payLen)) {
+    pulseRxTrafficFlash(GD_ACT_PBUS);
     return;
   }
 
@@ -817,6 +904,7 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     GunkRawCanFrame f = {};
     memcpy(&f, pay, sizeof(f));
     const uint8_t actBit = (f.bus == GD_BUS_PBUS_500K) ? GD_ACT_PBUS : GD_ACT_IBUS;
+    pulseRxTrafficFlash(actBit);
     noteBusActivity(actBit, 1200U);
     healBusErrorsOnLiveRx(actBit);
     recordSnifferAndSnoop(f);
@@ -852,6 +940,7 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     const uint16_t pduBytes = ph.pdu_len;
     if (pduBytes <= GD_ISOTP_MAX_LEN && (sizeof(ph) + pduBytes) <= payLen && s_isotpRxBuf) {
       const uint8_t actBit = (ph.bus == GD_BUS_PBUS_500K) ? GD_ACT_PBUS : GD_ACT_IBUS;
+      pulseRxTrafficFlash(actBit);
       noteBusActivity(actBit, 1200U);
       healBusErrorsOnLiveRx(actBit);
       memcpy(s_isotpRxBuf, pay + sizeof(ph), pduBytes);
@@ -869,6 +958,7 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     memcpy(&kh, pay, sizeof(kh));
     const uint16_t dlen = kh.data_len;
     if ((sizeof(kh) + dlen) <= payLen) {
+      pulseRxTrafficFlash((kh.obd_pin == 8U) ? GD_ACT_K2 : GD_ACT_K1);
       const uint8_t* kb = pay + sizeof(kh);
       const uint32_t now = millis();
       portENTER_CRITICAL(&s_stateMux);
@@ -1179,7 +1269,8 @@ bool GunkDongUsbHost::sendCmdWaitRsp(uint8_t cmd, const void* reqPayload, uint16
   if (isBleLinkActive() && timeoutMs < 1000UL) timeoutMs = 1000UL;
   if (xSemaphoreTake(s_cmdMutex, pdMS_TO_TICKS(2500)) != pdTRUE) return false;
 
-  const uint8_t seq = ++s_seqCounter;
+  uint8_t seq = ++s_seqCounter;
+  if (seq == 0U) seq = ++s_seqCounter;
   (void)xSemaphoreTake(s_rspSem, 0);
   s_waitMatched = false;
   s_waitLen     = 0;
@@ -1477,11 +1568,31 @@ bool GunkDongUsbHost::setBenchOverride(bool enable, char* errOut, size_t errCap)
     }
     return false;
   }
-  benchOverride_ = enable;
+  gdStoreRtcBenchOverride(const_cast<volatile bool*>(&benchOverride_), enable);
+  s_appliedPolicy = 0xFFU; // force re-eval
+  s_exclArmed     = false;
   if (errOut && errCap) {
     snprintf(errOut, errCap, enable ? "BENCH OVERRIDE ARMED (DESK ONLY)" : "BENCH OVERRIDE OFF");
   }
   return true;
+}
+
+bool GunkDongUsbHost::isCarConnectedNow() const {
+  if (gdResolveRtcBenchOverride(const_cast<volatile bool*>(&benchOverride_))) return true;
+  GunkDongLiveState ls = {};
+  getLiveState(ls);
+  if (!((ls.usbAttached || ls.bleConnected) && ls.protoReady)) return false;
+  const bool hasAdc = (ls.capFlags & GD_CAP_VBAT_ADC_POP) != 0U;
+  if (hasAdc) {
+    return ls.vbatMv >= 8000U;
+  }
+  return (ls.vbatMv >= 8000U) || ls.pbusOnline || ls.ibusOnline || (ls.vehProfile != VEH_DISCONNECTED);
+}
+
+void GunkDongUsbHost::setUiBusPolicy(uint8_t mode, bool exclusiveSessionActive) {
+  s_uiWantedPolicy  = mode;
+  s_uiExclusiveAct  = exclusiveSessionActive;
+  s_uiPolicyManaged = true;
 }
 
 bool GunkDongUsbHost::checkFlashVoltagePreFlight(char* errOut, size_t errCap) const {
@@ -1495,14 +1606,14 @@ bool GunkDongUsbHost::checkFlashVoltagePreFlight(char* errOut, size_t errCap) co
     if (errOut && errCap) snprintf(errOut, errCap, "STOP ENGINE (RPM=%u > 0)", st.liveRpm);
     return false;
   }
-  if (st.vbatMv >= 11400U) {
+  if (st.vbatMv >= 10700U) {
     return true;
   }
-  if (benchOverride_ && !st.ecmTrafficSeen) {
+  if (gdResolveRtcBenchOverride(const_cast<volatile bool*>(&benchOverride_)) && !st.ecmTrafficSeen) {
     return true;
   }
   if (errOut && errCap) {
-    snprintf(errOut, errCap, "VBAT %.2fV < 11.40V GUARD (CHARGE OR BENCH OVR)", st.vbatMv / 1000.0f);
+    snprintf(errOut, errCap, "VBAT %.2fV < 10.70V GUARD (CHARGE OR BENCH OVR)", st.vbatMv / 1000.0f);
   }
   return false;
 }
@@ -1680,9 +1791,10 @@ bool GunkDongUsbHost::cableBenchStream(const GdCableStreamReq& req, const uint8_
 
 bool GunkDongUsbHost::configureCanBus(uint8_t bus, uint32_t bitrate, bool enable,
                                       bool listenOnly, bool streamRaw) {
+  if (bus < 2U) s_busListenOnly[bus] = (!enable || listenOnly);
   GunkBusCfgReq req = {};
   req.bus         = bus;
-  req.enable      = enable ? 1U : 0U;
+  req.enable = static_cast<uint8_t>((enable ? 1U : 0U) | (gdResolveRtcBenchOverride(const_cast<volatile bool*>(&benchOverride_)) ? 0x80U : 0U));
   req.listen_only = listenOnly ? 1U : 0U;
   req.stream_raw  = streamRaw ? 1U : 0U;
   req.bitrate     = bitrate;
@@ -1704,13 +1816,22 @@ bool GunkDongUsbHost::setSwcanMode(uint8_t mode, bool runHvwuPulse,
   req.settle_ms      = settleMs;
   req.wake_can_id    = wakeCanId;
 
-  if (runHvwuPulse) pulseTrafficFlash(GD_ACT_IBUS);
+  if (runHvwuPulse) {
+    if (!isCarConnectedNow()) return false;
+    if (s_busListenOnly[1]) (void)configureCanBus(1U, 33333UL, true, false, !isBleLinkActive());
+    pulseTrafficFlash(GD_ACT_IBUS);
+  }
   GunkStatusRsp sr = {};
   uint16_t got = 0;
   return sendCmdWaitRsp(GD_CMD_SWCAN_MODE, &req, sizeof(req), GD_RSP_STATUS, &sr, sizeof(sr), got, 650);
 }
 
 bool GunkDongUsbHost::sendRawCan(uint8_t bus, uint32_t canId, const uint8_t* data, uint8_t dlc, bool ext29) {
+  if (!isCarConnectedNow()) return false;
+  if (bus < 2U && s_busListenOnly[bus]) {
+    if (bus == 1U) (void)setSwcanMode(3U, false, 0, 0, 0);
+    (void)configureCanBus(bus, (bus == 0U) ? 500000UL : 33333UL, true, false, !isBleLinkActive());
+  }
   GunkRawCanFrame f = {};
   f.bus    = bus;
   f.flags  = ext29 ? 0x01U : 0x00U;
@@ -1731,7 +1852,7 @@ bool GunkDongUsbHost::configureHwIsotp(uint8_t bus, uint32_t txId, uint32_t rxId
                                        bool tpEnable, uint16_t tpIntervalMs) {
   GunkIsotpCfgReq req = {};
   req.bus            = bus;
-  req.enable         = enable ? 1U : 0U;
+  req.enable = static_cast<uint8_t>((enable ? 1U : 0U) | (gdResolveRtcBenchOverride(const_cast<volatile bool*>(&benchOverride_)) ? 0x80U : 0U));
   req.is_ext         = 0;
   req.pad_enable     = padEnable ? 1U : 0U;
   req.pad_byte       = padByte;
@@ -1759,6 +1880,11 @@ bool GunkDongUsbHost::transceiveHwIsotp(uint8_t bus, uint32_t txId, uint32_t rxI
   outRxLen = 0;
   if (outLastNrc) *outLastNrc = 0;
   if (!txPdu || txLen == 0 || txLen > GD_ISOTP_MAX_LEN || !s_isotpSem) return false;
+  if (!isCarConnectedNow()) return false;
+  if (bus < 2U && s_busListenOnly[bus]) {
+    if (bus == 1U) (void)setSwcanMode(3U, false, 0, 0, 0);
+    (void)configureCanBus(bus, (bus == 0U) ? 500000UL : 33333UL, true, false, !isBleLinkActive());
+  }
   const uint8_t actBit = (bus == 0U) ? GD_ACT_PBUS : GD_ACT_IBUS;
   pulseTrafficFlash(actBit);
   noteBusActivity(actBit, 1200U);
@@ -1952,12 +2078,38 @@ bool GunkDongUsbHost::toggleSdLogging(char* statusOut, size_t statusCap) {
   return true;
 }
 
+
+static volatile uint32_t s_rxFlashOnUntilMs[5] = {0, 0, 0, 0, 0};
+
+void GunkDongUsbHost::pulseRxTrafficFlash(uint8_t actMask) {
+  const uint32_t until = millis() + 65UL;
+  const uint32_t nz    = (until != 0U) ? until : 1U;
+  for (uint8_t bit = 0U; bit < 5U; ++bit) {
+    if ((actMask & (1U << bit)) != 0U) {
+      s_rxFlashOnUntilMs[bit] = nz;
+    }
+  }
+}
+
+uint8_t GunkDongUsbHost::getRxTrafficFlashMask(uint32_t nowMs) const {
+  uint8_t mask = 0U;
+  for (uint8_t bit = 0U; bit < 5U; ++bit) {
+    const uint32_t u = s_rxFlashOnUntilMs[bit];
+    if (u != 0U && static_cast<int32_t>(nowMs - u) < 0) {
+      mask |= static_cast<uint8_t>(1U << bit);
+    }
+  }
+  return mask;
+}
+
 bool GunkDongUsbHost::canConfigure(SaabDiag::BusType bus, uint32_t baudRate) {
   if (bus == SaabDiag::BusType::PBUS_500K) {
+    (void)configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
     return configureCanBus(0, baudRate ? baudRate : 500000UL, true, false, true);
   }
   if (bus == SaabDiag::BusType::IBUS_33K3) {
     const uint8_t swMode = (baudRate >= 80000UL) ? 1U : 3U;
+    (void)configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
     (void)setSwcanMode(swMode, false, 0, 0, 0);
     return configureCanBus(1, baudRate ? baudRate : 33333UL, true, false, true);
   }

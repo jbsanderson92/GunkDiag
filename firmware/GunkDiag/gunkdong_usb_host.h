@@ -164,10 +164,14 @@ public:
   // Trigger ~60 ms ON / 60 ms cooldown strobe strictly on actual packet TX/RX traffic (P/I/K/B).
   void    pulseTrafficFlash(uint8_t actMask);
   uint8_t getTrafficFlashMask(uint32_t nowMs) const;
+  void    pulseRxTrafficFlash(uint8_t actMask);
+  uint8_t getRxTrafficFlashMask(uint32_t nowMs) const;
 
   // True when GunkDong is connected (USB-C, or married BLE with NO ELM327 phone lock)
   void clearBleLiveState();
   bool    isDongleWritableNow() const;
+  bool    isCarConnectedNow() const;
+  void    setUiBusPolicy(uint8_t mode, bool exclusiveSessionActive);
   // Offline Dongle Settings NVS cache ("gd_dcache") + auto-sync on married reconnect
   uint8_t getCachedDirtyMask() const;
   bool    loadCachedLedConfig(GdLedConfig& outCfg);
@@ -200,7 +204,7 @@ public:
   void setBurst646RxHook(Burst646RxHook fn, void* ctx = nullptr);
   void getBurst646Hook(Burst646RxHook& fn, void*& ctx) const;
 
-  // Pre-flight 11.4V flash voltage guard (+ bench override permitted ONLY when !ecmTrafficSeen && RPM==0)
+  // Pre-flight 10.7V flash voltage guard (+ bench override permitted ONLY when !ecmTrafficSeen && RPM==0)
   bool isBenchOverrideEnabled() const { return benchOverride_; }
   bool setBenchOverride(bool enable, char* errOut = nullptr, size_t errCap = 0);
   bool checkFlashVoltagePreFlight(char* errOut, size_t errCap) const;

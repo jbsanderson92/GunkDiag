@@ -429,7 +429,7 @@ bool powerlossExecuteRestoreBackup(char* statusOut, size_t statusCap) {
         rxLen >= 4U && rx[0] == 0x67U) {
       const uint16_t seed = static_cast<uint16_t>((static_cast<uint16_t>(rx[2]) << 8) | rx[3]);
       if (seed != 0U) {
-        uint16_t algo = (s_bootCtx.testerCanId == 0x245U || s_bootCtx.testerCanId == 0x241U) ? 0x0365U : 0xFF00U;
+        uint16_t algo = ((s_bootCtx.testerCanId == 0x245U && s_bootCtx.bus == 0U) || s_bootCtx.testerCanId == 0x241U) ? 0x0365U : 0xFF00U;
         uint16_t key = 0U;
         char verr[48] = "";
         if (secVaultCalcSeedKey(seed, algo, key, verr, sizeof(verr))) {

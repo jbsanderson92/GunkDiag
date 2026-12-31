@@ -663,7 +663,7 @@ void taskQuickDtcWorker(void* param) {
         opRes = 2U;   // 0xFFF0 ELM327 phone owns the dongle's CAN routing (read-only for us)
     } else if (!ls.pbusActive && !ls.ibusActive && ls.vehProfile == VEH_DISCONNECTED) {
         opRes = 3U;   // Desk / ignition-off with no vehicle on OBD bus: do NOT latch a hardware I-Bus fault!
-        icm2UiPostNonFaultToast("NO VEHICLE ON OBD BUS");
+        icm2UiPostNonFaultToast("NOT CONNECTED TO CAR");
     } else if (doClear && g_core0Snap.rpm != 0U) {
         opRes = 1U;
     } else {
@@ -1205,6 +1205,308 @@ void onLocalPacket(const IcmPacketHeader& hdr, const uint8_t* payload, void* ctx
     }
 }
 
+
+// =============================================================================
+// Handheld On-Demand 9-3 Car Controls (Windows $AE, SID/Service Reset, Trunk,
+// & Physical-0x245-$28 + 0x060/0x120 Push-to-Start Crank; 0x00 TX in Flash-Safe)
+// =============================================================================
+struct GdDashBtnEvt {
+    uint8_t  kind;     // 1 = DashBtn, 2 = Custom310
+    uint8_t  a;
+    uint8_t  b;
+    uint8_t  c;
+    uint8_t  d;
+    uint16_t pulseMs;
+};
+
+QueueHandle_t s_gdCarCtrlQ = nullptr;
+
+// Passively mirrored bus state for non-destructive read-modify-write
+uint8_t  s_mir310[8]        = { 0x00U, 0x00U, 0x00U, 0x42U, 0x40U, 0x00U, 0x00U, 0x00U };
+uint8_t  s_mir060[3]        = { 0x80U, 0xC6U, 0x00U };
+bool     s_hl370On          = false;
+uint8_t  s_instBrt          = 220U;
+bool     s_nightPanel       = false;
+
+// Momentary I-Bus CLEAR / Service Reset timers
+bool     s_clrPulseActive   = false;
+uint32_t s_clrReleaseAtMs   = 0U;
+uint32_t s_clrNextTxMs      = 0U;
+bool     s_svcResetActive   = false;
+uint32_t s_svcResetEndMs    = 0U;
+uint32_t s_svcNextTxMs      = 0U;
+
+// Momentary Window $AE hold state (DDM 0x243 / PDM 0x248)
+bool     s_winActive        = false;
+uint8_t  s_winDoorNode      = 0U;
+uint8_t  s_winDir           = 0U;
+uint32_t s_winExpireMs      = 0U;
+uint32_t s_winLastTxMs      = 0U;
+uint32_t s_winLast3eMs      = 0U;
+
+// Momentary Trunk $AE release state
+bool     s_trunkActive      = false;
+uint32_t s_trunkRelAtMs     = 0U;
+
+// Momentary P-Bus Crank state (0x245 $28 mute -> 0x060 START + 0x120 0x03 -> 0x120 0x00 + 0x245 $20)
+bool     s_crankActive      = false;
+uint32_t s_crankStartMs     = 0U;
+uint32_t s_crankExpireMs    = 0U;
+uint32_t s_crankLastTxMs    = 0U;
+uint32_t s_crankLast3eMs    = 0U;
+uint32_t s_crankCooldownEnd = 0U;
+
+uint16_t gdDoorCanId(uint8_t doorNode) {
+    switch (doorNode) {
+        case ICM_WIN_DDM:  return 0x243U;
+        case ICM_WIN_PDM:  return 0x248U;
+        case ICM_WIN_RLDM: return 0x24AU;
+        case ICM_WIN_RRDM: return 0x24BU;
+        default:           return 0x243U;
+    }
+}
+
+void gdSendWindowAeFrame(uint8_t doorNode, uint8_t dir) {
+    uint8_t tx[8] = {0};
+    if (dir == ICM_WIN_STOP) {
+        tx[0] = 0x02U; tx[1] = 0xAEU; tx[2] = 0x00U;
+    } else if (doorNode == ICM_WIN_DDM) {
+        tx[0] = 0x06U; tx[1] = 0xAEU; tx[2] = 0x01U;
+        tx[3] = (dir == ICM_WIN_UP) ? 0x20U : 0x80U;
+        tx[5] = 0xE0U;
+    } else if (doorNode == ICM_WIN_PDM) {
+        tx[0] = 0x06U; tx[1] = 0xAEU; tx[2] = 0x01U;
+        tx[4] = (dir == ICM_WIN_UP) ? 0x20U : 0x80U;
+        tx[6] = 0xE0U;
+    } else {
+        const uint8_t m = (dir == ICM_WIN_UP) ? 0x01U : 0x02U;
+        tx[0] = 0x06U; tx[1] = 0xAEU; tx[2] = 0x01U; tx[3] = m; tx[5] = m;
+    }
+    (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, gdDoorCanId(doorNode), tx, 8U, false);
+}
+
+void gdStopCrankNow(uint32_t nowMs, bool setCooldown) {
+    if (!s_crankActive) return;
+    s_crankActive = false;
+    const uint8_t f120Off[1] = { 0x00U };
+    const uint8_t f20Cim[8]  = { 0x01U, 0x20U, 0U, 0U, 0U, 0U, 0U, 0U };
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x120UL, f120Off, 1U, false);
+    vTaskDelay(pdMS_TO_TICKS(8));
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x120UL, f120Off, 1U, false);
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x060UL, s_mir060, 3U, false);
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, f20Cim, 8U, false);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, f20Cim, 8U, false);
+    if (setCooldown) {
+        s_crankCooldownEnd = (nowMs + 1800UL) | 1UL;
+    }
+    g_core0Snap.crankStatus = setCooldown ? ICM_CRANK_ST_COOLDOWN : 0U;
+}
+
+void gdStopWindowNow() {
+    if (!s_winActive) return;
+    const uint8_t dn = s_winDoorNode;
+    s_winActive = false;
+    s_winDir    = ICM_WIN_STOP;
+    gdSendWindowAeFrame(dn, ICM_WIN_STOP);
+    vTaskDelay(pdMS_TO_TICKS(15));
+    gdSendWindowAeFrame(dn, ICM_WIN_STOP);
+}
+
+void gdEmit310Once() {
+    uint8_t f[8];
+    memcpy(f, s_mir310, 8U);
+    f[1] &= static_cast<uint8_t>(~0x01U); // Never assert ESP bit b1[0] from handheld
+    if (s_svcResetActive) f[0] |= 0x01U;
+    else                  f[0] &= static_cast<uint8_t>(~0x01U);
+    if (s_clrPulseActive) f[5] |= 0x80U;
+    else                  f[5] &= static_cast<uint8_t>(~0x80U);
+    (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x310UL, f, 8U, false);
+}
+
+void gdEmit460Once() {
+    uint8_t f460[5] = {0};
+    f460[0] = s_nightPanel ? 0x40U : 0x00U;
+    f460[1] = s_hl370On ? s_instBrt : 0x00U;
+    f460[2] = s_hl370On ? (s_nightPanel ? static_cast<uint8_t>(s_instBrt / 2U) : s_instBrt) : 0x00U;
+    f460[3] = 0x03U;
+    f460[4] = s_nightPanel ? static_cast<uint8_t>(s_instBrt / 2U) : s_instBrt;
+    (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x460UL, f460, 5U, false);
+}
+
+void gdSnoopMirrorsFromDongle() {
+    GunkSnifferLine lines[16]{};
+    const size_t nI = g_dongle.copySnifferLines(lines, 16U, GD_BUS_IBUS_SWCAN);
+    for (size_t i = 0U; i < nI; ++i) {
+        if (lines[i].id == 0x310UL && lines[i].dlc >= 7U) {
+            memcpy(s_mir310, lines[i].data, (lines[i].dlc > 8U) ? 8U : lines[i].dlc);
+            s_mir310[1] &= static_cast<uint8_t>(~0x01U);
+        } else if (lines[i].id == 0x370UL && lines[i].dlc >= 2U) {
+            s_hl370On = (lines[i].data[1] & 0x80U) != 0U;
+        } else if (lines[i].id == 0x170UL && lines[i].dlc >= 3U && lines[i].data[2] == 0xFFU) {
+            if (s_svcResetActive) {
+                s_svcResetActive = false;
+                g_core0Snap.statusBits |= ICM_TEL_SERVICE_ACK;
+                gdEmit310Once();
+            }
+        }
+    }
+    const size_t nP = g_dongle.copySnifferLines(lines, 16U, GD_BUS_PBUS_500K);
+    for (size_t i = 0U; i < nP; ++i) {
+        if (lines[i].id == 0x060UL && lines[i].dlc >= 3U && !s_crankActive) {
+            memcpy(s_mir060, lines[i].data, 3U);
+        }
+    }
+}
+
+void gdServiceHandheldCarControls(uint32_t nowMs) {
+    const bool exclusiveBusy = isFlashSafeActive() || flasherBusSessionActive() ||
+                               saabDiagBusSessionActive() || s_qdtcWorkerActive ||
+                               (getUsbPassthroughMode() != PT_OFF);
+    if (exclusiveBusy || !g_dongle.isCarConnectedNow()) {
+        if (s_crankActive) gdStopCrankNow(nowMs, false);
+        if (s_winActive)   gdStopWindowNow();
+        s_clrPulseActive = false;
+        s_svcResetActive = false;
+        s_trunkActive    = false;
+        if (s_gdCarCtrlQ) xQueueReset(s_gdCarCtrlQ);
+        return;
+    }
+
+    gdSnoopMirrorsFromDongle();
+
+    // Drain queued Dash Button / Custom 0x310 events
+    if (s_gdCarCtrlQ) {
+        GdDashBtnEvt ev{};
+        while (xQueueReceive(s_gdCarCtrlQ, &ev, 0) == pdTRUE) {
+            if (ev.kind == 1U) {
+                if (ev.a == ICM_BTN_ESP_OFF) continue;
+                if (ev.a == ICM_BTN_CLEAR) {
+                    if (ev.b == ICM_BTN_ACT_RELEASE && !s_clrPulseActive) continue;
+                    s_clrPulseActive = true;
+                    const uint32_t dur = (ev.pulseMs >= 120U && ev.pulseMs <= 2000U) ? ev.pulseMs : 280UL;
+                    s_clrReleaseAtMs = (nowMs + dur) | 1UL;
+                    s_clrNextTxMs    = (nowMs + 110UL) | 1UL;
+                    gdEmit310Once();
+                } else if (ev.a == ICM_BTN_SERVICE_RESET) {
+                    s_svcResetActive = (ev.b != ICM_BTN_ACT_RELEASE);
+                    s_svcResetEndMs  = (nowMs + 1500UL) | 1UL;
+                    s_svcNextTxMs    = (nowMs + 180UL) | 1UL;
+                    gdEmit310Once();
+                } else if (ev.a == ICM_BTN_NIGHT_PANEL) {
+                    if (ev.b == ICM_BTN_ACT_TOGGLE) s_nightPanel = !s_nightPanel;
+                    else                            s_nightPanel = (ev.b == ICM_BTN_ACT_PRESS);
+                    if (ev.c >= 16U) s_instBrt = ev.c;
+                    gdEmit460Once();
+                } else if (ev.a == ICM_BTN_BRT_UP || ev.a == ICM_BTN_BRT_DOWN) {
+                    if (ev.b != ICM_BTN_ACT_RELEASE) {
+                        if (ev.c >= 16U) s_instBrt = ev.c;
+                        gdEmit460Once();
+                    }
+                } else if (ev.a == ICM_BTN_SELECT) {
+                    if (ev.b != ICM_BTN_ACT_RELEASE) {
+                        const uint8_t f740[6] = { 0x01U, 0U, 0U, 0U, 0U, 0U };
+                        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x740UL, f740, 6U, false);
+                    }
+                } else if (ev.a == ICM_BTN_CUSTOM_MENU) {
+                    if (ev.b != ICM_BTN_ACT_RELEASE) {
+                        const uint8_t f740[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
+                        gdEmit310Once();
+                        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x740UL, f740, 6U, false);
+                    }
+                }
+            } else if (ev.kind == 2U) {
+                s_mir310[0] = static_cast<uint8_t>((s_mir310[0] & ~0x30U) | (ev.a & 0x30U));
+                s_mir310[1] = static_cast<uint8_t>((s_mir310[1] & ~0x21U) | (ev.d ? 0x20U : 0x00U));
+                s_mir310[6] = static_cast<uint8_t>((s_mir310[6] & 0x0FU)   | (ev.b & 0xF0U));
+                gdEmit310Once();
+            }
+        }
+    }
+
+    // Service CLEAR pulse release
+    if (s_clrPulseActive) {
+        if (static_cast<int32_t>(nowMs - s_clrReleaseAtMs) >= 0) {
+            s_clrPulseActive = false;
+            gdEmit310Once();
+        } else if (static_cast<int32_t>(nowMs - s_clrNextTxMs) >= 0) {
+            s_clrNextTxMs = (nowMs + 120UL) | 1UL;
+            gdEmit310Once();
+        }
+    }
+
+    // Service Oil Service Reset pulse
+    if (s_svcResetActive) {
+        if (static_cast<int32_t>(nowMs - s_svcResetEndMs) >= 0) {
+            s_svcResetActive = false;
+            gdEmit310Once();
+        } else if (static_cast<int32_t>(nowMs - s_svcNextTxMs) >= 0) {
+            s_svcNextTxMs = (nowMs + 180UL) | 1UL;
+            gdEmit310Once();
+        }
+    }
+
+    // Service Trunk $AE release
+    if (s_trunkActive && static_cast<int32_t>(nowMs - s_trunkRelAtMs) >= 0) {
+        s_trunkActive = false;
+        const uint8_t relAe[8] = { 0x02U, 0xAEU, 0x00U, 0U, 0U, 0U, 0U, 0U };
+        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x249UL, relAe, 8U, false);
+        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x242UL, relAe, 8U, false);
+    }
+
+    // Service Window $AE hold + deadman stop
+    if (s_winActive) {
+        if (static_cast<int32_t>(nowMs - s_winExpireMs) >= 0) {
+            gdStopWindowNow();
+        } else {
+            if ((nowMs - s_winLast3eMs) >= 1400UL) {
+                s_winLast3eMs = nowMs;
+                const uint8_t tp[8] = { 0x01U, 0x3EU, 0U, 0U, 0U, 0U, 0U, 0U };
+                (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, gdDoorCanId(s_winDoorNode), tp, 8U, false);
+            }
+            if ((nowMs - s_winLastTxMs) >= 170UL) {
+                s_winLastTxMs = nowMs;
+                gdSendWindowAeFrame(s_winDoorNode, s_winDir);
+            }
+        }
+    }
+
+    // Service P-Bus Push-to-Start Crank (25 ms cadence, instant RPM >= 400 / deadman / 5s cutoff)
+    if (s_crankCooldownEnd != 0U && static_cast<int32_t>(nowMs - s_crankCooldownEnd) >= 0) {
+        s_crankCooldownEnd = 0U;
+        if (!s_crankActive) g_core0Snap.crankStatus = 0U;
+    }
+    if (s_crankActive) {
+        GunkDongLiveState ls{};
+        g_dongle.getLiveState(ls);
+        const uint16_t effRpm = (ls.liveRpm > g_core0Snap.rpm) ? ls.liveRpm : g_core0Snap.rpm;
+        const uint16_t effSpd = (ls.liveSpeedKph10 > g_core0Snap.speedKph10) ? ls.liveSpeedKph10 : g_core0Snap.speedKph10;
+        if (effRpm >= 400U || effSpd > 0U ||
+            static_cast<int32_t>(nowMs - s_crankExpireMs) >= 0 ||
+            (nowMs - s_crankStartMs) >= 5000UL) {
+            gdStopCrankNow(nowMs, true);
+        } else {
+            if ((nowMs - s_crankLast3eMs) >= 1300UL) {
+                s_crankLast3eMs = nowMs;
+                const uint8_t f3e[8] = { 0x01U, 0x3EU, 0U, 0U, 0U, 0U, 0U, 0U };
+                (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, f3e, 8U, false);
+            }
+            if ((nowMs - s_crankLastTxMs) >= 25UL) {
+                s_crankLastTxMs = nowMs;
+                uint8_t f060[3] = {
+                    static_cast<uint8_t>(s_mir060[0] | 0xA0U),
+                    static_cast<uint8_t>((s_mir060[1] & static_cast<uint8_t>(~0x0EU)) | 0xE0U | 0x08U),
+                    s_mir060[2]
+                };
+                const uint8_t f120[1] = { 0x03U }; // Bit0 Primary Crank | Bit1 Secondary Interlock
+                (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x060UL, f060, 3U, false);
+                (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x120UL, f120, 1U, false);
+            }
+        }
+    }
+}
+
+
 void drainUiCommands() {
     UiOutboundCmd cmd{};
     while (g_uiCmdQueue && xQueueReceive(g_uiCmdQueue, &cmd, 0) == pdTRUE) {
@@ -1299,20 +1601,100 @@ void drainUiCommands() {
 
             case UI_CMD_BUS_MODE: {
                 g_uiBusMode = cmd.data.busMode;
-                if (getUsbPassthroughMode() != PT_OFF || s_qdtcWorkerActive ||
+                if (isFlashSafeActive() || getUsbPassthroughMode() != PT_OFF || s_qdtcWorkerActive ||
                     flasherBusSessionActive() || saabDiagBusSessionActive()) {
                     g_uiBusMode.mode_flags &= static_cast<uint8_t>(~ICM_UIBUS_POLL_T8_CARD7);
                 }
                 g_uiBusMode.seq++;
-                if (!isFlashSafeActive()) {
-                    g_router.send(ICM_NODE_BROADCAST, ICM_MSG_UI_BUS_MODE, ICM_FLAG_HIGH_PRIO,
-                                  &g_uiBusMode, sizeof(g_uiBusMode));
+                g_router.send(ICM_NODE_BROADCAST, ICM_MSG_UI_BUS_MODE, ICM_FLAG_HIGH_PRIO,
+                              &g_uiBusMode, sizeof(g_uiBusMode));
+                break;
+            }
+
+            case UI_CMD_WINDOW_CTRL: {
+                if (cmd.data.winCtrl.dir == ICM_WIN_STOP) {
+                    gdStopWindowNow();
+                    break;
+                }
+                if (isFlashSafeActive() || flasherBusSessionActive() || saabDiagBusSessionActive() ||
+                    s_qdtcWorkerActive || getUsbPassthroughMode() != PT_OFF || !g_dongle.isCarConnectedNow()) {
+                    break;
+                }
+                const uint32_t nowW = millis();
+                const uint32_t ttl  = (cmd.data.winCtrl.hold_ttl_ms >= 150U) ? cmd.data.winCtrl.hold_ttl_ms : 420UL;
+                const bool starting = (!s_winActive || s_winDoorNode != cmd.data.winCtrl.door_node || s_winDir != cmd.data.winCtrl.dir);
+                s_winActive   = true;
+                s_winDoorNode = cmd.data.winCtrl.door_node;
+                s_winDir      = cmd.data.winCtrl.dir;
+                s_winExpireMs = (nowW + ttl + 120UL) | 1UL;
+                if (starting) {
+                    s_winLastTxMs = nowW;
+                    s_winLast3eMs = nowW;
+                    gdSendWindowAeFrame(s_winDoorNode, s_winDir);
+                }
+                break;
+            }
+
+            case UI_CMD_TRUNK_RELEASE: {
+                if (isFlashSafeActive() || flasherBusSessionActive() || saabDiagBusSessionActive() ||
+                    s_qdtcWorkerActive || getUsbPassthroughMode() != PT_OFF || !g_dongle.isCarConnectedNow()) {
+                    break;
+                }
+                GunkDongLiveState ls{};
+                g_dongle.getLiveState(ls);
+                if (g_core0Snap.speedKph10 > 80U || ls.liveSpeedKph10 > 80U) break;
+                const uint8_t recTrunk[8] = { 0x06U, 0xAEU, 0x01U, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U };
+                const uint8_t bcmTrunk[8] = { 0x04U, 0xAEU, 0x02U, 0x20U, 0x20U, 0x00U, 0x00U, 0x00U };
+                (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x249UL, recTrunk, 8U, false);
+                (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x242UL, bcmTrunk, 8U, false);
+                s_trunkActive  = true;
+                s_trunkRelAtMs = (millis() + 320UL) | 1UL;
+                break;
+            }
+
+            case UI_CMD_CRANK: {
+                const uint32_t nowC = millis();
+                if (cmd.data.crankCmd.action == ICM_CRANK_STOP) {
+                    gdStopCrankNow(nowC, true);
+                    break;
+                }
+                if (isFlashSafeActive() || flasherBusSessionActive() || saabDiagBusSessionActive() ||
+                    s_qdtcWorkerActive || getUsbPassthroughMode() != PT_OFF || !g_dongle.isCarConnectedNow()) {
+                    gdStopCrankNow(nowC, false);
+                    break;
+                }
+                if (s_crankCooldownEnd != 0U && static_cast<int32_t>(nowC - s_crankCooldownEnd) < 0) {
+                    break;
+                }
+                GunkDongLiveState ls{};
+                g_dongle.getLiveState(ls);
+                const uint16_t effRpm = (ls.liveRpm > g_core0Snap.rpm) ? ls.liveRpm : g_core0Snap.rpm;
+                const uint16_t effSpd = (ls.liveSpeedKph10 > g_core0Snap.speedKph10) ? ls.liveSpeedKph10 : g_core0Snap.speedKph10;
+                if (effRpm >= 400U || effSpd > 0U) {
+                    gdStopCrankNow(nowC, true);
+                    break;
+                }
+                const uint32_t ttl = (cmd.data.crankCmd.hold_ttl_ms >= 200U) ? cmd.data.crankCmd.hold_ttl_ms : 450UL;
+                s_crankExpireMs = (nowC + ttl + 120UL) | 1UL;
+                if (!s_crankActive) {
+                    gdSnoopMirrorsFromDongle();
+                    // Enter $10 02 session & $28 mute on physical 0x245 (CIM) ONLY — no $27 required, +15 stays ON
+                    const uint8_t f10Cim[8] = { 0x02U, 0x10U, 0x02U, 0U, 0U, 0U, 0U, 0U };
+                    const uint8_t f28Cim[8] = { 0x01U, 0x28U, 0U, 0U, 0U, 0U, 0U, 0U };
+                    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, f10Cim, 8U, false);
+                    vTaskDelay(pdMS_TO_TICKS(12));
+                    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, f28Cim, 8U, false);
+                    vTaskDelay(pdMS_TO_TICKS(15));
+                    s_crankActive   = true;
+                    s_crankStartMs  = nowC;
+                    s_crankLast3eMs = nowC;
+                    s_crankLastTxMs = nowC - 25UL;
+                    g_core0Snap.crankStatus = ICM_CRANK_ST_ACTIVE;
                 }
                 break;
             }
 
             default:
-                // All fixed-car ICM2 / SID-HPD / crank / window / ACC commands are disabled on GunkDiag
                 break;
         }
     }
@@ -1332,6 +1714,7 @@ void taskUartRxTx(void* param) {
         g_router.poll(onLocalPacket, nullptr);
         drainUiCommands();
         const uint32_t nowMs = millis();
+        gdServiceHandheldCarControls(nowMs);
 
         flasherServiceUart(g_router);
         saabDiagServiceUart(g_router);
@@ -1739,4 +2122,18 @@ void loop() {
     // Note: backupStoreEnsureSpiffs() is mounted lazily on demand by backup_store.cpp so 4.45 s of
     // 3.3 MB SPIFFS flash page scanning never stalls esp_hosted SDIO BLE CONNECT_IND or 2M PHY switch.
     vTaskDelay(pdMS_TO_TICKS(250));
+}
+
+void gdEnqueueHandheldDashBtn(uint8_t btnId, uint8_t act, uint16_t pulseMs, uint8_t brt) {
+    if (!s_gdCarCtrlQ) s_gdCarCtrlQ = xQueueCreate(12, sizeof(GdDashBtnEvt));
+    if (!s_gdCarCtrlQ) return;
+    GdDashBtnEvt ev{ 1U, btnId, act, brt, 0U, pulseMs };
+    (void)xQueueSend(s_gdCarCtrlQ, &ev, 0);
+}
+
+void gdEnqueueHandheldCustom310(uint8_t unitCfg, uint8_t lockMask, uint8_t acMode, uint8_t tempUnitF) {
+    if (!s_gdCarCtrlQ) s_gdCarCtrlQ = xQueueCreate(12, sizeof(GdDashBtnEvt));
+    if (!s_gdCarCtrlQ) return;
+    GdDashBtnEvt ev{ 2U, unitCfg, lockMask, acMode, tempUnitF, 0U };
+    (void)xQueueSend(s_gdCarCtrlQ, &ev, 0);
 }

@@ -5,7 +5,7 @@
  *
  * Pure OBD-II diagnostic client: zero ICM2 / Virtual O-Bus head-unit spoofing.
  * Enforces parked vehicle (speed == 0), engine stopped (RPM == 0), and
- * GunkDong 11.40 V pre-flight battery voltage guard before flasher sessions.
+ * GunkDong 10.70 V pre-flight battery voltage guard before flasher sessions.
  */
 #pragma once
 #ifndef GUNKDIAG_DIAG_LAUNCH_GUARD_H_
