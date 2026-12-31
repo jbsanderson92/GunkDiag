@@ -6332,7 +6332,6 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
         case SCR_GUNK_MODULES_V25:
         case SCR_EXTRA_FACTORY_V25:
         case SCR_EXTRA_FACTORY_MOD: {
-            if (gunkV245IsWorkerBusy()) { showToast("FLASH / WRITE ACTIVE - PLEASE WAIT", 1400UL); break; }
             GunkV245MenuRowOut gr[32]{};
             const int gn = (scr == SCR_GUNK_MODULES_V25)  ? gunkV245BuildModulesRows(gr, 32)
                          : (scr == SCR_EXTRA_FACTORY_V25) ? gunkV245BuildExtraHubRows(gr, 32)
@@ -7664,7 +7663,7 @@ void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
         showToast("NOT CONNECTED TO CAR");
         return;
     }
-    const bool sdBusy = flasherEngine().isRunning() || flasherBusSessionActive() || saabDiagBusSessionActive();
+    const bool sdBusy = flasherEngine().isRunning() || flasherBusSessionActive() || saabDiagBusSessionActive() || gunkV245IsWorkerBusy();
     const char* blockReason = nullptr;
     switch (act) {
         case UI_ACT_LAUNCH_SAAB_DIAG:
@@ -8214,7 +8213,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
 
         case SCR_GUNK_MODULES_V25:
-            if (gunkV245IsWorkerBusy()) { showToast("FLASH / WRITE ACTIVE - PLEASE WAIT", 1400UL); break; }
+            if (gunkV245IsWorkerBusy()) { showToast("OPERATION IN PROGRESS - PLEASE WAIT", 1200UL); break; }
             gunkV245ActivateModulesRow(idx);
             break;
 
@@ -10745,6 +10744,235 @@ bool hitSubHeaderSettings(ScreenId scr, const VehicleStateSnapshot& st, int16_t 
     return x >= (HDR_SET_X - 4) && x <= (HDR_SET_X + HDR_SET_W + 2) && y >= subY && y <= (subY + subH + 6);
 }
 
+// [GUNK_HUD_V3] Top-Right Auto-Hiding Battery+4-Bars, Bluetooth+4-Bars & Two-Color TX/RX P/I/K
+extern "C" __attribute__((weak)) uint32_t gdHalGetPackedBatteryStatus() { return 0U; }
+extern "C" __attribute__((weak)) void     gdHalStorePackedBatteryStatus(uint32_t) {}
+extern "C" __attribute__((weak)) bool     gdHalPollBatteryStatusIfDue(uint32_t) { return false; }
+
+static uint32_t s_uiLastLgfxAxpPollMs = 0U;
+static uint16_t s_uiPrevPikMask       = 0U;
+static uint8_t  s_uiPrevBatVis        = 0xFFU;
+
+static void uiServiceHudTelemetryAndDirty(uint32_t nowMs) {
+#if defined(ARDUINO_ARCH_ESP32)
+    if (!gdHalPollBatteryStatusIfDue(nowMs)) {
+        // Fallback only when HAL tore down temporary boot I2C so LovyanGFX owns I2C_NUM_0
+        if (nowMs >= 3500UL && static_cast<uint32_t>(nowMs - s_uiLastLgfxAxpPollMs) >= 2500UL) {
+            s_uiLastLgfxAxpPollMs = nowMs;
+            auto r0 = lgfx::i2c::readRegister8(0, 0x34, 0x00, 400000);
+            auto r1 = lgfx::i2c::readRegister8(0, 0x34, 0x01, 400000);
+            auto rH = lgfx::i2c::readRegister8(0, 0x34, 0x34, 400000);
+            auto rL = lgfx::i2c::readRegister8(0, 0x34, 0x35, 400000);
+            auto rS = lgfx::i2c::readRegister8(0, 0x34, 0xA4, 400000);
+            if (r0.has_value() && r1.has_value() && rH.has_value() && rL.has_value()) {
+                const uint8_t st0 = r0.value();
+                const uint8_t st1 = r1.value();
+                const uint8_t vbH = rH.value();
+                const uint8_t vbL = rL.value();
+                const uint8_t soc = rS.has_value() ? rS.value() : 0xFFU;
+                const bool batBit = (st0 & 0x08U) != 0U;
+                const uint16_t vbatMv = static_cast<uint16_t>(((static_cast<uint16_t>(vbH & 0x3FU) << 8U) | vbL));
+                if (!batBit || vbatMv < 2500U || vbatMv > 4450U) {
+                    gdHalStorePackedBatteryStatus(0U);
+                } else {
+                    const uint8_t chgPhase = static_cast<uint8_t>(st1 & 0x07U);
+                    const bool charging = (chgPhase >= 1U && chgPhase <= 3U) || ((st1 & 0x60U) == 0x20U);
+                    const uint16_t effMv = (charging && vbatMv > 90U) ? static_cast<uint16_t>(vbatMv - 90U) : vbatMv;
+                    uint8_t pct = 0U;
+                    if (effMv >= 4120U)      pct = 100U;
+                    else if (effMv >= 3980U) pct = static_cast<uint8_t>(75U + ((effMv - 3980U) * 25UL) / 140UL);
+                    else if (effMv >= 3810U) pct = static_cast<uint8_t>(50U + ((effMv - 3810U) * 25UL) / 170UL);
+                    else if (effMv >= 3650U) pct = static_cast<uint8_t>(25U + ((effMv - 3650U) * 25UL) / 160UL);
+                    else if (effMv >= 3300U) pct = static_cast<uint8_t>(((effMv - 3300U) * 25UL) / 350UL);
+                    else                     pct = 1U;
+                    if (soc <= 100U) {
+                        const int diff = static_cast<int>(soc) - static_cast<int>(pct);
+                        if (diff >= -25 && diff <= 25) pct = soc;
+                    }
+                    const uint32_t bars = (pct >= 75U) ? 4UL : (pct >= 50U) ? 3UL : (pct >= 22U) ? 2UL : 1UL;
+                    gdHalStorePackedBatteryStatus(0x01UL | (charging ? 0x02UL : 0UL) | (bars << 2U) |
+                                                  (static_cast<uint32_t>(pct) << 8U) | (static_cast<uint32_t>(vbatMv) << 16U));
+                }
+            }
+        }
+    }
+#endif
+    const uint16_t curPik = static_cast<uint16_t>((static_cast<uint16_t>(g_dongle.getTrafficFlashMask(nowMs)) << 8U) |
+                                                  g_dongle.getRxTrafficFlashMask(nowMs));
+    const uint8_t curBat  = static_cast<uint8_t>(gdHalGetPackedBatteryStatus() & 0x1FUL);
+    if (curPik != s_uiPrevPikMask || curBat != s_uiPrevBatVis) {
+        s_uiPrevPikMask = curPik;
+        s_uiPrevBatVis  = curBat;
+        markDirtyYRange(0, 48);
+    }
+}
+
+static int drawTopRightBatteryPillIfInstalled(StripCanvas& c, int rightX, int pillY) {
+    const uint32_t packed = gdHalGetPackedBatteryStatus();
+    if ((packed & 0x01UL) == 0UL) {
+        return rightX; // Completely invisible when no battery is connected
+    }
+    const bool charging = (packed & 0x02UL) != 0UL;
+    int litBars = static_cast<int>((packed >> 2U) & 0x07UL);
+    if (litBars < 1) litBars = 1;
+    if (litBars > 4) litBars = 4;
+    const uint16_t vbatMv = static_cast<uint16_t>((packed >> 16U) & 0xFFFFUL);
+    const bool critLow = (!charging && vbatMv > 0U && vbatMv < 3450U);
+
+    const int bw = 40;
+    const int bh = 21;
+    const int bx = rightX - bw;
+
+    const uint32_t bgCol   = charging ? 0x07202BUL : (critLow ? 0x2A080CUL : ((litBars == 1) ? 0x241806UL : 0x071F14UL));
+    const uint32_t bdCol   = charging ? COL_CYAN   : (critLow ? COL_RED    : ((litBars == 1) ? COL_AMBER  : COL_EMERALD));
+    const uint32_t iconCol = charging ? COL_CYAN   : bdCol;
+
+    c.fillRoundRect(bx, pillY, bw, bh, 4, bgCol);
+    c.drawRoundRect(bx, pillY, bw, bh, 4, bdCol);
+
+    // Mini vertical battery outline (9x13) + positive cap (5x2)
+    const int batX = bx + 5;
+    const int batY = pillY + 5;
+    c.fillRoundRect(batX + 2, batY - 2, 5, 2, 0, iconCol);
+    c.drawRoundRect(batX, batY, 9, 13, 2, iconCol);
+
+    if (charging) {
+        static constexpr uint8_t kBoltRows[9] = {
+            0b0001100U, 0b0011000U, 0b0111000U, 0b1111110U, 0b0011111U,
+            0b0001110U, 0b0001100U, 0b0011000U, 0b0100000U
+        };
+        for (int r = 0; r < 9; ++r) {
+            const uint8_t bits = kBoltRows[r];
+            int col = 0;
+            while (col < 7) {
+                if (((bits >> (6 - col)) & 1U) == 0U) { ++col; continue; }
+                int endCol = col + 1;
+                while (endCol < 7 && (((bits >> (6 - endCol)) & 1U) != 0U)) { ++endCol; }
+                c.fillRoundRect(batX + 1 + col, batY + 2 + r, endCol - col, 1, 0, COL_AMBER);
+                col = endCol;
+            }
+        }
+    } else {
+        const int fillH = (litBars * 9) / 4;
+        if (fillH > 0) {
+            c.fillRoundRect(batX + 2, batY + 11 - fillH, 5, fillH, 0, iconCol);
+        }
+    }
+
+    // 4 ascending remaining-life bars matching the Bluetooth signal-bar pill
+    static constexpr int kBarH[4] = { 4, 7, 10, 14 };
+    const int barBaseY = pillY + 17;
+    const uint32_t activeBarCol = critLow ? COL_RED : (charging ? COL_CYAN : ((litBars == 1) ? COL_AMBER : COL_EMERALD));
+    const uint32_t dimBarCol    = charging ? 0x1D3540UL : 0x1E2A26UL;
+    for (int bi = 0; bi < 4; ++bi) {
+        const int h = kBarH[bi];
+        const int x = bx + 19 + bi * 4;
+        const int y = barBaseY - h;
+        c.fillRoundRect(x, y, 3, h, 1, (bi < litBars) ? activeBarCol : dimBarCol);
+    }
+    return bx - 4;
+}
+
+static int drawTopRightTransportAndSignal(StripCanvas& c, int pillY, const GunkDongLiveState& lsTop) {
+    int curRight = ICM_LCD_WIDTH - 6;
+    if (lsTop.usbAttached) {
+        uiDrawIcmPillBadge(c, curRight - 42, pillY, 42, 21, "USB",
+                           0x0A2A16UL, COL_EMERALD, COL_EMERALD, &fonts::Font2, 4);
+        curRight -= 46;
+        return drawTopRightBatteryPillIfInstalled(c, curRight, pillY);
+    }
+    const bool btEn   = gunkdongBleClientHandheldBleEnabled();
+    const bool btConn = lsTop.bleConnected;
+    const bool btTry  = !btConn && gunkdongBleClientIsConnecting();
+    if (btConn || btTry || btEn) {
+        const int bw = 38;
+        const int bh = 21;
+        const int bx = curRight - bw;
+        const uint32_t bgCol   = btConn ? 0x07202BUL : (btTry ? 0x241806UL : 0x10161EUL);
+        const uint32_t bdCol   = btConn ? COL_CYAN   : (btTry ? COL_AMBER  : 0x334252UL);
+        const uint32_t runeCol = btConn ? COL_CYAN   : (btTry ? COL_AMBER  : 0x5C6E80UL);
+
+        c.fillRoundRect(bx, pillY, bw, bh, 4, bgCol);
+        c.drawRoundRect(bx, pillY, bw, bh, 4, bdCol);
+
+        static constexpr uint16_t kBtRows[15] = {
+            0b00000110000U, 0b00000111000U, 0b01000110100U, 0b00100110010U, 0b00010110100U,
+            0b00001111000U, 0b00000111000U, 0b00001110000U, 0b00000111000U, 0b00001111000U,
+            0b00010110100U, 0b00100110010U, 0b01000110100U, 0b00000111000U, 0b00000110000U
+        };
+        const int rx0 = bx + 4;
+        const int ry0 = pillY + 3;
+        for (int r = 0; r < 15; ++r) {
+            const uint16_t rowBits = kBtRows[r];
+            int col = 0;
+            while (col < 11) {
+                if (((rowBits >> (10 - col)) & 1U) == 0U) { ++col; continue; }
+                int endCol = col + 1;
+                while (endCol < 11 && (((rowBits >> (10 - endCol)) & 1U) != 0U)) { ++endCol; }
+                c.fillRoundRect(rx0 + col, ry0 + r, endCol - col, 1, 0, runeCol);
+                col = endCol;
+            }
+        }
+
+        int litBars = 0;
+        if (btConn) {
+            const int rssi = static_cast<int>(lsTop.bleRssi);
+            litBars = (rssi == 0 || rssi >= -62) ? 4 : (rssi >= -72) ? 3 : (rssi >= -82) ? 2 : 1;
+        }
+        static constexpr int kBarH[4] = { 4, 7, 10, 14 };
+        const int barBaseY = pillY + 17;
+        for (int bi = 0; bi < 4; ++bi) {
+            const int h = kBarH[bi];
+            const int x = bx + 18 + bi * 4;
+            const int y = barBaseY - h;
+            const uint32_t bCol = (bi < litBars)
+                                      ? ((litBars == 1) ? COL_AMBER : COL_EMERALD)
+                                      : (btConn ? 0x1D3540UL : 0x202A34UL);
+            c.fillRoundRect(x, y, 3, h, 1, bCol);
+        }
+        curRight = bx - 4;
+    }
+    return drawTopRightBatteryPillIfInstalled(c, curRight, pillY);
+}
+
+// Two-Color P / I / K Bus Activity Squares: Amber (#FF9F0A) = TX, Emerald (#30FF70) = RX, Split = TX+RX
+static int drawTopRightPikDualColor(StripCanvas& c, int rightX, int pillY) {
+    const uint32_t nowMs = millis();
+    const uint8_t txMask = g_dongle.getTrafficFlashMask(nowMs);
+    const uint8_t rxMask = g_dongle.getRxTrafficFlashMask(nowMs);
+    if ((txMask | rxMask) == 0U) return rightX;
+
+    static constexpr uint32_t kColTxAmber   = 0xFF9F0AUL;
+    static constexpr uint32_t kColRxEmerald = 0x30FF70UL;
+    struct TopBusItem { uint8_t bit; const char* lbl; };
+    static constexpr TopBusItem kItems[3] = {
+        { static_cast<uint8_t>(GD_ACT_K1 | GD_ACT_K2), "K" },
+        { GD_ACT_IBUS,                                  "I" },
+        { GD_ACT_PBUS,                                  "P" }
+    };
+    for (int ti = 0; ti < 3; ++ti) {
+        const bool hasTx = (txMask & kItems[ti].bit) != 0U;
+        const bool hasRx = (rxMask & kItems[ti].bit) != 0U;
+        if (!hasTx && !hasRx) continue;
+        rightX -= 19;
+        if (hasTx && hasRx) {
+            c.fillRoundRect(rightX, pillY + 1, 19, 19, 4, kColTxAmber);
+            c.fillRoundRect(rightX + 10, pillY + 2, 8, 17, 2, kColRxEmerald);
+            c.fillRoundRect(rightX + 10, pillY + 2, 4, 17, 0, kColRxEmerald);
+        } else if (hasTx) {
+            c.fillRoundRect(rightX, pillY + 1, 19, 19, 4, kColTxAmber);
+        } else {
+            c.fillRoundRect(rightX, pillY + 1, 19, 19, 4, kColRxEmerald);
+        }
+        c.drawRoundRect(rightX, pillY + 1, 19, 19, 4, COL_WHITE);
+        c.setTextDatum(MC_DATUM);
+        c.setTextColor(COL_BLACK);
+        c.drawString(kItems[ti].lbl, rightX + 9, pillY + 10, &fonts::Font2);
+        rightX -= 4;
+    }
+    return rightX;
+}
+
 void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st) {
     const UiThemePalette& p = g_ui.pal;
     const int subY = subHeaderTopY(scr, st);
@@ -10955,35 +11183,18 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
     } else if (cimAdjustUiIsWizardScreen(scr) || cimAdjustUiIsMenuScreen(scr)) {
         GunkDongLiveState lsTop{};
         g_dongle.getLiveState(lsTop);
-        int badgeRight = ICM_LCD_WIDTH - 8;
-        if (lsTop.usbAttached) {
-            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "USB",
-                               0x0A2A16UL, COL_EMERALD, COL_EMERALD, &fonts::Font2, 4);
-            badgeRight = ICM_LCD_WIDTH - 54;
-        } else if (lsTop.bleConnected) {
-            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "BLE",
-                               0x08242EUL, COL_CYAN, COL_CYAN, &fonts::Font2, 4);
-            badgeRight = ICM_LCD_WIDTH - 54;
-        }
+        int badgeRight = drawTopRightTransportAndSignal(c, pillY, lsTop);
         char cb[20] = "";
         uint32_t cbg = p.card, cbd = p.line, cfg = p.primary;
         if (cimAdjustUiHeaderBadge(scr, cb, sizeof(cb), cbg, cbd, cfg, p)) {
             uiDrawIcmPillBadge(c, badgeRight - 82, pillY, 82, 21, cb, cbg, cbd, cfg, &fonts::Font2, 4);
+            badgeRight -= 86;
         }
+        (void)drawTopRightPikDualColor(c, badgeRight, pillY);
     } else {
-        // Crisp Top-Bar USB vs BLE Transport Badge (auto-preempts BLE the instant USB-C OTG attaches!)
         GunkDongLiveState lsTop{};
         g_dongle.getLiveState(lsTop);
-        int rx = ICM_LCD_WIDTH - 6;
-        if (lsTop.usbAttached) {
-            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "USB",
-                               0x0A2A16UL, COL_EMERALD, COL_EMERALD, &fonts::Font2, 4);
-            rx = ICM_LCD_WIDTH - 52;
-        } else if (lsTop.bleConnected) {
-            uiDrawIcmPillBadge(c, ICM_LCD_WIDTH - 48, pillY, 42, 21, "BLE",
-                               0x08242EUL, COL_CYAN, COL_CYAN, &fonts::Font2, 4);
-            rx = ICM_LCD_WIDTH - 52;
-        }
+        int rx = drawTopRightTransportAndSignal(c, pillY, lsTop);
         if (scr == SCR_EXTRA_FACTORY_V25 || scr == SCR_EXTRA_FACTORY_MOD) {
             const bool unsaved = (scr == SCR_EXTRA_FACTORY_MOD)
                                      ? gunkV245HasUnsavedExtraChanges(gunkV245GetActiveExtraSubMod())
@@ -10994,28 +11205,7 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
                 rx -= 84;
             }
         }
-
-        // Top-Bar P / I / K / B Packet Activity Flashers (~60 ms ON / 60 ms cooldown on real TX/RX only!)
-        const uint8_t fMask = g_dongle.getTrafficFlashMask(millis());
-        if (fMask != 0U) {
-            struct TopFlashItem { uint8_t bit; const char* lbl; uint32_t col; };
-            static const TopFlashItem kTopItems[4] = {
-                { GD_ACT_BLE,                 "B", 0x00C8FFUL },
-                { static_cast<uint8_t>(GD_ACT_K1 | GD_ACT_K2), "K", 0xFF7A00UL },
-                { GD_ACT_IBUS,                "I", COL_CYAN   },
-                { GD_ACT_PBUS,                "P", COL_EMERALD}
-            };
-            for (int ti = 0; ti < 4; ++ti) {
-                if ((fMask & kTopItems[ti].bit) == 0U) continue;
-                rx -= 20;
-                c.fillRoundRect(rx, pillY + 1, 19, 19, 4, kTopItems[ti].col);
-                c.drawRoundRect(rx, pillY + 1, 19, 19, 4, COL_WHITE);
-                c.setTextDatum(MC_DATUM);
-                c.setTextColor(COL_BLACK);
-                c.drawString(kTopItems[ti].lbl, rx + 9, pillY + 10, &fonts::Font2);
-                rx -= 3;
-            }
-        }
+        (void)drawTopRightPikDualColor(c, rx, pillY);
     }
 }
 
@@ -12709,6 +12899,7 @@ FooterModemPills computeFooterModemPills(uint32_t nowMs) {
             mp.b = 2U; // Red when paired peer is disconnected
         }
     }
+    mp = FooterModemPills{}; // Consolidated P/I/K + BT bars in top-right header
     return mp;
 }
 
@@ -16370,6 +16561,7 @@ void syncUiBusMode(const VehicleStateSnapshot& st, uint32_t nowMs, bool overTemp
                               scr == SCR_FLASHER_DETAIL || scr == SCR_FLASHER_PROGRESS ||
                               scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25 ||
                               scr == SCR_EXTRA_FACTORY_MOD || scr == SCR_SDM_AIRBAG_V25 ||
+                              scr == SCR_CIM_KEY_VIEWER || scr == SCR_CIM_5ISK_PAIR || scr == SCR_CIM_SCL_STATUS ||
                               scr == SCR_LED_ENABLE || scr == SCR_SYS_CABLE_BENCH ||
                               scr == SCR_SPECIAL_LOGGING || scr == SCR_CAN_LOGGER_FILTER ||
                               scr == SCR_SPECIAL_PASSTHROUGH;

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 #include "board_hal.h"
+#include <atomic>
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -304,6 +305,67 @@ bool i2cReadReg16(i2c_master_dev_handle_t dev, uint16_t reg, uint8_t* dst, size_
 // -----------------------------------------------------------------------------
 // AXP2101 Batteryless 5V USB Initialization + OTG 5V VBUS Rail Enable
 // -----------------------------------------------------------------------------
+
+// [GUNK_AXP2101_BAT_TELEMETRY_V3] Atomic lock-free battery telemetry for top-right UI pill
+static std::atomic<uint32_t> s_gdAxpBatPacked{0U};
+
+static inline uint32_t gdPackAxp2101BatteryState(uint8_t st0, uint8_t st1, uint8_t vbH, uint8_t vbL, uint8_t socReg) {
+    const bool batBit = (st0 & 0x08U) != 0U;
+    const uint16_t vbatMv = static_cast<uint16_t>(((static_cast<uint16_t>(vbH & 0x3FU) << 8U) | vbL));
+    const bool present = batBit && (vbatMv >= 2500U) && (vbatMv <= 4450U);
+    if (!present) return 0U;
+    const uint8_t chgPhase = static_cast<uint8_t>(st1 & 0x07U);
+    const bool charging = (chgPhase >= 1U && chgPhase <= 3U) || ((st1 & 0x60U) == 0x20U);
+    const uint16_t effMv = (charging && vbatMv > 90U) ? static_cast<uint16_t>(vbatMv - 90U) : vbatMv;
+    uint8_t pct = 0U;
+    if (effMv >= 4120U)      pct = 100U;
+    else if (effMv >= 3980U) pct = static_cast<uint8_t>(75U + ((effMv - 3980U) * 25UL) / 140UL);
+    else if (effMv >= 3810U) pct = static_cast<uint8_t>(50U + ((effMv - 3810U) * 25UL) / 170UL);
+    else if (effMv >= 3650U) pct = static_cast<uint8_t>(25U + ((effMv - 3650U) * 25UL) / 160UL);
+    else if (effMv >= 3300U) pct = static_cast<uint8_t>(((effMv - 3300U) * 25UL) / 350UL);
+    else                     pct = 1U;
+    if (socReg <= 100U) {
+        const int diff = static_cast<int>(socReg) - static_cast<int>(pct);
+        if (diff >= -25 && diff <= 25) pct = socReg;
+    }
+    const uint32_t bars = (pct >= 75U) ? 4UL : (pct >= 50U) ? 3UL : (pct >= 22U) ? 2UL : 1UL;
+    return 0x01UL | (charging ? 0x02UL : 0UL) | (bars << 2U) |
+           (static_cast<uint32_t>(pct) << 8U) | (static_cast<uint32_t>(vbatMv) << 16U);
+}
+
+extern "C" uint32_t gdHalGetPackedBatteryStatus() {
+    return s_gdAxpBatPacked.load(std::memory_order_relaxed);
+}
+
+extern "C" void gdHalStorePackedBatteryStatus(uint32_t packed) {
+    s_gdAxpBatPacked.store(packed, std::memory_order_relaxed);
+}
+
+extern "C" bool gdHalPollBatteryStatusIfDue(uint32_t nowMs) {
+    static uint32_t s_lastPollMs = 0U;
+    if (nowMs < 2500UL || static_cast<uint32_t>(nowMs - s_lastPollMs) < 2500UL) return true;
+    s_lastPollMs = nowMs;
+    static i2c_master_dev_handle_t s_axpDev = nullptr;
+    if (s_axpDev == nullptr) {
+        i2c_master_bus_handle_t bus = nullptr;
+        if (i2c_master_get_bus_handle(I2C_NUM_0, &bus) != ESP_OK || bus == nullptr) return true;
+        i2c_device_config_t dc = {};
+        dc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        dc.device_address  = 0x34;
+        dc.scl_speed_hz    = 400000;
+        if (i2c_master_bus_add_device(bus, &dc, &s_axpDev) != ESP_OK) { s_axpDev = nullptr; return true; }
+    }
+    auto rd8 = [&](uint8_t r, uint8_t& v) -> bool {
+        return i2c_master_transmit_receive(s_axpDev, &r, 1U, &v, 1U, 40) == ESP_OK;
+    };
+    uint8_t st0 = 0U, st1 = 0U, vbH = 0U, vbL = 0U, soc = 0xFFU;
+    if (rd8(0x00U, st0) && rd8(0x01U, st1) && rd8(0x34U, vbH) && rd8(0x35U, vbL)) {
+        (void)rd8(0xA4U, soc);
+        gdHalStorePackedBatteryStatus(gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc));
+    }
+    return true;
+}
+
 bool initAxp2101BatterylessUsb() {
   if (!i2cAddDev(kAxp2101Addr, s_axpDev)) {
     return false;
@@ -358,6 +420,40 @@ bool initAxp2101BatterylessUsb() {
   for (uint8_t r = 0x48; r <= 0x4A; ++r) {
     (void)i2cWriteReg8(s_axpDev, r, 0xFF);
   }
+    // [GUNK_AXP2101_280MAH_PROFILE] Safe 280 mAh 3.7V LiPo + USB OTG hybrid power-path profile
+    {
+        auto gdAxpRd8 = [&](uint8_t reg, uint8_t& val) -> bool { return ([&]() -> bool { i2c_master_bus_handle_t _bus = nullptr; if (i2c_master_get_bus_handle(I2C_NUM_0, &_bus) != ESP_OK || !_bus) return false; i2c_device_config_t _dc = {}; _dc.dev_addr_length = I2C_ADDR_BIT_LEN_7; _dc.device_address = 0x34; _dc.scl_speed_hz = 400000; i2c_master_dev_handle_t _dv = nullptr; if (i2c_master_bus_add_device(_bus, &_dc, &_dv) != ESP_OK) return false; const bool _ok = (i2c_master_transmit_receive(_dv, &reg, 1U, &val, 1U, 50) == ESP_OK); (void)i2c_master_bus_rm_device(_dv); return _ok; })(); };
+        auto gdAxpWr8 = [&](uint8_t reg, uint8_t val) -> bool { return ([&]() -> bool { i2c_master_bus_handle_t _bus = nullptr; if (i2c_master_get_bus_handle(I2C_NUM_0, &_bus) != ESP_OK || !_bus) return false; i2c_device_config_t _dc = {}; _dc.dev_addr_length = I2C_ADDR_BIT_LEN_7; _dc.device_address = 0x34; _dc.scl_speed_hz = 400000; i2c_master_dev_handle_t _dv = nullptr; if (i2c_master_bus_add_device(_bus, &_dc, &_dv) != ESP_OK) return false; const uint8_t _b[2] = {reg, val}; const bool _ok = (i2c_master_transmit(_dv, _b, 2U, 50) == ESP_OK); (void)i2c_master_bus_rm_device(_dv); return _ok; })(); };
+        auto gdAxpUpd = [&](uint8_t reg, uint8_t clrMask, uint8_t setMask) -> bool {
+            uint8_t cur = 0U;
+            if (!gdAxpRd8(reg, cur)) return gdAxpWr8(reg, setMask);
+            const uint8_t nxt = static_cast<uint8_t>((cur & static_cast<uint8_t>(~clrMask)) | setMask);
+            return (nxt == cur) ? true : gdAxpWr8(reg, nxt);
+        };
+        uint8_t chipId = 0U;
+        if (gdAxpRd8(0x03U, chipId) && ((chipId & 0xCFU) == 0x4AU)) {
+            (void)gdAxpUpd(0x15U, 0x0FU, 0x06U); // VINDPM = 4.36 V
+            (void)gdAxpUpd(0x16U, 0x07U, 0x04U); // VBUS limit = 1500 mA
+            (void)gdAxpUpd(0x24U, 0x07U, 0x04U); // VSYS cutoff = 3.00 V
+            (void)gdAxpUpd(0x50U, 0x1FU, 0x10U); // Disable TS pin block (2-pin MX1.25)
+            (void)gdAxpUpd(0x30U, 0x02U, 0x0DU); // Enable VBAT/VBUS/VSYS ADCs
+            (void)gdAxpUpd(0x68U, 0x01U, 0x01U); // Enable battery detection
+            (void)gdAxpUpd(0x61U, 0x0FU, 0x01U); // Pre-charge = 25 mA
+            (void)gdAxpUpd(0x62U, 0x1FU, 0x06U); // Fast charge = 150 mA
+            (void)gdAxpUpd(0x63U, 0x1FU, 0x11U); // Termination = 25 mA + enabled
+            (void)gdAxpUpd(0x64U, 0x07U, 0x03U); // Target CV = 4.20 V
+            (void)gdAxpUpd(0x18U, 0x0FU, 0x0AU); // Enable LiPo charger + fuel gauge
+            uint8_t st0 = 0U, st1 = 0U, vbH = 0U, vbL = 0U, soc = 0xFFU;
+            (void)gdAxpRd8(0x00U, st0);
+            (void)gdAxpRd8(0x01U, st1);
+            (void)gdAxpRd8(0x34U, vbH);
+            (void)gdAxpRd8(0x35U, vbL);
+            (void)gdAxpRd8(0xA4U, soc);
+            const uint32_t pk = gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc);
+            gdHalStorePackedBatteryStatus(pk);
+            (void)gdAxpUpd(0x69U, 0x37U, ((pk & 1UL) != 0UL) ? 0x01U : 0x00U);
+        }
+    }
   return true;
 }
 

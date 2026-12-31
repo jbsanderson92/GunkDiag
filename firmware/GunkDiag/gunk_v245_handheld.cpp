@@ -339,8 +339,10 @@ void setStatusMsg(const char* msg) {
 }
 
 void toastMsg(const char* msg) {
+    if (msg && msg[0]) { strncpy(s_v25.status, msg, sizeof(s_v25.status) - 1U); s_v25.status[sizeof(s_v25.status) - 1U] = '\0'; }
     setStatusMsg(msg);
     icm2UiPostNonFaultToast(msg);
+    icm2UiMarkAllDirty();
 }
 
 bool unlockModule27Handheld(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t fallbackAlgo) {
@@ -547,7 +549,9 @@ bool readRawSdFile(const char* path, std::vector<uint8_t>& outBytes) {
 // Extract matching entry from /GUNKYstuff/FLASHER/<zipName> into PSRAM vector using ESP32 ROM miniz
 bool extractZipEntryFromSd(const char* zipPath, const char* matchSub, std::vector<uint8_t>& outBytes) {
     outBytes.clear();
-    File f = SD.open(zipPath, FILE_READ);
+    if (!(boardHalSdMounted() || boardHalReprobeSdNow())) return false;
+    if (!SD_MMC.exists(zipPath)) return false;
+    fs::File f = SD_MMC.open(zipPath, FILE_READ);
     if (!f) return false;
     const size_t fsz = f.size();
     if (fsz < 30U || fsz > 4UL * 1024UL * 1024UL) { f.close(); return false; }
@@ -1252,7 +1256,7 @@ void runAsyncJob(void (*fn)(int), int arg) {
             icm2UiMarkAllDirty();
             vTaskDelete(nullptr);
         },
-        "Task_GunkV245", 12288, ctx, 4, nullptr, 0);
+        "Task_GunkV245", 40960, ctx, 4, nullptr, 0);
 }
 
 void jobCheckCarModules(int) {
