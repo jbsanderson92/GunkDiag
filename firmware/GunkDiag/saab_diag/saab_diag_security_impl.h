@@ -2942,19 +2942,46 @@ void handleSecInCarReleaseInWorker(bool keepScl) {
 // =============================================================================
 // Phase 3: Option 3 — 4-Step In-PSRAM Guided Firmware Wizard (Zero SD Files)
 // =============================================================================
-static bool secIsCompatibleCim12842079Pn(uint32_t endPnNum, uint32_t swPnNum, uint32_t calPnNum, uint32_t basePnNum) {
-    if (endPnNum == 12842079UL || swPnNum == 12842079UL || calPnNum == 12842079UL || basePnNum == 12842079UL) {
-        return true;
+static bool secIsBlockedFor12842079FlashPn(uint32_t pn) {
+    if (pn == 0UL) return false;
+    static constexpr uint32_t kBlockedCimPns[] = {
+        // 2003-2005 early CIM HW PNs
+        12787851UL, 12787852UL, 12802313UL, 12802314UL, 12805568UL, 12805569UL,
+        // 2003-2005 early CIM SW PNs
+        12786575UL, 12800625UL, 12801147UL, 12800471UL, 12801016UL, 12800185UL,
+        12804200UL, 12805154UL, 12805099UL, 12805566UL,
+        // 2010+ newer CIM SW PN (block downgrading 12821667BA -> 12842079AA)
+        12821667UL
+    };
+    for (uint32_t b : kBlockedCimPns) {
+        if (pn == b) return true;
     }
-    if (calPnNum >= 12840000UL && calPnNum <= 12849999UL && calPnNum != 12842079UL) {
+    return false;
+}
+
+static uint32_t secFindBlocked12842079FlashPn(uint32_t endPnNum, uint32_t swPnNum, uint32_t calPnNum, uint32_t basePnNum) {
+    const uint32_t all[4] = { endPnNum, swPnNum, calPnNum, basePnNum };
+    for (uint32_t p : all) {
+        if (secIsBlockedFor12842079FlashPn(p)) return p;
+    }
+    return 0UL;
+}
+
+static bool secIsCompatibleCim12842079Pn(uint32_t endPnNum, uint32_t swPnNum, uint32_t calPnNum, uint32_t basePnNum) {
+    if (secFindBlocked12842079FlashPn(endPnNum, swPnNum, calPnNum, basePnNum) != 0UL) {
+        return false;
+    }
+    if ((calPnNum >= 12840000UL && calPnNum <= 12849999UL && calPnNum != 12842079UL) ||
+        (swPnNum >= 12840000UL && swPnNum <= 12849999UL && swPnNum != 12842079UL)) {
         return false;
     }
     static constexpr uint32_t kKnownNg93M16cCimHwPns[] = {
-        12761345UL, 12756474UL, 12769923UL, 12771229UL, 12772782UL,
-        12778246UL, 12780541UL, 12785505UL, 12802463UL, 12805012UL,
-        12847563UL, 12789509UL
+        12842079UL, 12803037UL, 12803038UL, 12760544UL, 12761344UL,
+        12771797UL, 12777264UL, 12761345UL, 12756474UL, 12769923UL,
+        12771229UL, 12772782UL, 12778246UL, 12780541UL, 12785505UL,
+        12802463UL, 12805012UL, 12847563UL, 12789509UL
     };
-    const uint32_t cands[3] = { endPnNum, swPnNum, basePnNum };
+    const uint32_t cands[4] = { endPnNum, swPnNum, calPnNum, basePnNum };
     for (uint32_t c : cands) {
         if (c == 0UL) continue;
         for (uint32_t k : kKnownNg93M16cCimHwPns) {
@@ -3067,7 +3094,8 @@ void handleCimFwWizStep1ConnectInWorker() {
     const uint32_t nC1 = secParsePnStemU32(pnC1);
     const uint32_t nC2 = secParsePnStemU32(pnC2);
     const uint32_t nCC = secParsePnStemU32(pnCC);
-    const bool compat = secIsCompatibleCim12842079Pn(nCB, nC1, nC2, nCC);
+    const uint32_t blockedPn = secFindBlocked12842079FlashPn(nCB, nC1, nC2, nCC);
+    const bool compat = (blockedPn == 0UL) && secIsCompatibleCim12842079Pn(nCB, nC1, nC2, nCC);
 
     GunkDongLiveState dls{};
     g_dongle.getLiveState(dls);
@@ -3090,11 +3118,22 @@ void handleCimFwWizStep1ConnectInWorker() {
         snprintf(w.detail, sizeof(w.detail), "SW/Cal: %s  |  Tap Step 2 to download 179,712 B to PSRAM",
                  w.swCalPn);
         setStatusLocked(false, "STEP 1 OK: CIM COMPATIBLE -> READY FOR STEP 2");
+    } else if (blockedPn == 12821667UL) {
+        w.stage = SD_CIM_FW_ERROR;
+        sdCopyStr(w.headline, sizeof(w.headline), "Blocked: 2010+ CIM 12821667BA Detected");
+        sdCopyStr(w.detail, sizeof(w.detail), "Aborted: will not downgrade 12821667BA to 12842079AA");
+        setStatusLocked(false, "BLOCKED: 2010+ CIM 12821667 DOWNGRADE");
+    } else if (blockedPn != 0UL) {
+        w.stage = SD_CIM_FW_ERROR;
+        snprintf(w.headline, sizeof(w.headline), "Blocked: 2003-2005 Early CIM (%lu)",
+                 static_cast<unsigned long>(blockedPn));
+        sdCopyStr(w.detail, sizeof(w.detail), "Aborted: 2003-2005 CIM incompatible with 12842079AA flash");
+        setStatusLocked(false, "BLOCKED: 2003-2005 EARLY CIM");
     } else {
         w.stage = SD_CIM_FW_ERROR;
         snprintf(w.headline, sizeof(w.headline), "Incompatible CIM Firmware (%s / %s)",
                  w.endModelPn, w.swCalPn);
-        sdCopyStr(w.detail, sizeof(w.detail), "Aborted safely: target is not 12842079AA M16C family");
+        sdCopyStr(w.detail, sizeof(w.detail), "Aborted safely: no confirmed 12842079-family HW/SW PN");
         setStatusLocked(false, "STEP 1 ABORTED: INCOMPATIBLE CIM PN");
     }
     xSemaphoreGive(g_stateMux);

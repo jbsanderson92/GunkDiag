@@ -413,16 +413,114 @@ bool readAsciiDid(uint8_t bus, uint16_t txId, uint8_t did, char* outBuf, size_t 
         outBuf[w] = '\0';
         return w >= 4U;
     }
-    if (payLen == 4U) {
+    if (payLen >= 4U) {
         const uint32_t pn = (static_cast<uint32_t>(rx[2]) << 24) |
                             (static_cast<uint32_t>(rx[3]) << 16) |
                             (static_cast<uint32_t>(rx[4]) << 8)  | rx[5];
         if (pn >= 1000000UL && pn <= 99999999UL) {
-            snprintf(outBuf, cap, "%lu", static_cast<unsigned long>(pn));
+            if (payLen >= 6U && rx[6] >= 'A' && rx[6] <= 'Z' && rx[7] >= 'A' && rx[7] <= 'Z') {
+                snprintf(outBuf, cap, "%lu%c%c", static_cast<unsigned long>(pn),
+                         static_cast<char>(rx[6]), static_cast<char>(rx[7]));
+            } else {
+                snprintf(outBuf, cap, "%lu", static_cast<unsigned long>(pn));
+            }
             return true;
         }
     }
     return false;
+}
+
+static uint32_t parseCimPnStemU32Handheld(const char* s) {
+    if (!s || !s[0]) return 0UL;
+    for (const char* p = s; *p; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            uint64_t v = 0ULL;
+            uint8_t d = 0U;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10ULL + static_cast<uint64_t>(*p - '0');
+                if (v > 0xFFFFFFFFULL) { d = 0U; break; }
+                d++;
+                p++;
+            }
+            if (d >= 6U) return static_cast<uint32_t>(v);
+            if (!*p) break;
+        }
+    }
+    return 0UL;
+}
+
+static bool secIsBlockedFor12842079FlashPn(uint32_t pn) {
+    if (pn == 0UL) return false;
+    static constexpr uint32_t kBlockedCimPns[] = {
+        // 2003-2005 early CIM HW PNs
+        12787851UL, 12787852UL, 12802313UL, 12802314UL, 12805568UL, 12805569UL,
+        // 2003-2005 early CIM SW PNs
+        12786575UL, 12800625UL, 12801147UL, 12800471UL, 12801016UL, 12800185UL,
+        12804200UL, 12805154UL, 12805099UL, 12805566UL,
+        // 2010+ newer CIM SW PN (block downgrading 12821667BA -> 12842079AA)
+        12821667UL
+    };
+    for (uint32_t b : kBlockedCimPns) {
+        if (pn == b) return true;
+    }
+    return false;
+}
+
+static bool secIsCompatibleCim12842079Pn(uint32_t endPnNum, uint32_t swPnNum, uint32_t calPnNum, uint32_t basePnNum) {
+    const uint32_t all[4] = { endPnNum, swPnNum, calPnNum, basePnNum };
+    for (uint32_t p : all) {
+        if (secIsBlockedFor12842079FlashPn(p)) return false;
+    }
+    if ((calPnNum >= 12840000UL && calPnNum <= 12849999UL && calPnNum != 12842079UL) ||
+        (swPnNum >= 12840000UL && swPnNum <= 12849999UL && swPnNum != 12842079UL)) {
+        return false;
+    }
+    static constexpr uint32_t kKnownNg93M16cCimHwPns[] = {
+        12842079UL, 12803037UL, 12803038UL, 12760544UL, 12761344UL,
+        12771797UL, 12777264UL, 12761345UL, 12756474UL, 12769923UL,
+        12771229UL, 12772782UL, 12778246UL, 12780541UL, 12785505UL,
+        12802463UL, 12805012UL, 12847563UL, 12789509UL
+    };
+    for (uint32_t c : all) {
+        if (c == 0UL) continue;
+        for (uint32_t k : kKnownNg93M16cCimHwPns) {
+            if (c == k) return true;
+        }
+    }
+    return false;
+}
+
+static bool verifyLiveCim12842079PnGateHandheld() {
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    char pnCB[20]{}, pnC1[20]{}, pnC2[20]{}, pnCC[20]{};
+    const bool okCB = readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xCBU, pnCB, sizeof(pnCB));
+    const bool okC1 = readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xC1U, pnC1, sizeof(pnC1));
+    const bool okC2 = readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xC2U, pnC2, sizeof(pnC2));
+    const bool okCC = readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xCCU, pnCC, sizeof(pnCC));
+    if (!okCB && !okC1 && !okC2 && !okCC) {
+        toastMsg("03_CIM NO $1A RESPONSE ON P-BUS 0x245");
+        return false;
+    }
+    const uint32_t nCB = parseCimPnStemU32Handheld(pnCB);
+    const uint32_t nC1 = parseCimPnStemU32Handheld(pnC1);
+    const uint32_t nC2 = parseCimPnStemU32Handheld(pnC2);
+    const uint32_t nCC = parseCimPnStemU32Handheld(pnCC);
+    const uint32_t all[4] = { nCB, nC1, nC2, nCC };
+    for (uint32_t p : all) {
+        if (secIsBlockedFor12842079FlashPn(p)) {
+            if (p == 12821667UL) {
+                toastMsg("BLOCKED: 2010+ CIM 12821667BA (NO DOWNGRADE)");
+            } else {
+                toastMsg("BLOCKED: 2003-2005 CIM INCOMPATIBLE W/ 12842079AA");
+            }
+            return false;
+        }
+    }
+    if (!secIsCompatibleCim12842079Pn(nCB, nC1, nC2, nCC)) {
+        toastMsg("ABORTED: UNCONFIRMED CIM PN FOR 12842079AA");
+        return false;
+    }
+    return true;
 }
 
 bool readRawSdFile(const char* path, std::vector<uint8_t>& outBytes) {
@@ -799,6 +897,9 @@ void sendFunctionalPbusSf(uint8_t sid, uint8_t sub = 0U, bool hasSub = false) {
 }
 
 bool flashOnePassCimHandheld() {
+    if (!verifyLiveCim12842079PnGateHandheld()) {
+        return false;
+    }
     char vinBuf[18]{};
     if (!ensureCim512BackupAndKeyGateHandheld(vinBuf)) {
         return false;
@@ -849,11 +950,7 @@ bool flashOnePassCimHandheld() {
         }
     }
 
-    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
-    char livePn[20]{};
-    if (!readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xCBU, livePn, sizeof(livePn)) &&
-        !readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xC1U, livePn, sizeof(livePn))) {
-        toastMsg("03_CIM NO RESPONSE ON P-BUS 0x245");
+    if (!verifyLiveCim12842079PnGateHandheld()) {
         return false;
     }
 

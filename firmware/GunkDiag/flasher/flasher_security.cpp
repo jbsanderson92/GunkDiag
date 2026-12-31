@@ -147,6 +147,17 @@ constexpr CimPnAlgoEntry kCimPnAlgoTable[] = {
     {12802463UL, 0x0365U},
     {12805099UL, 0x0365U},
     {12847563UL, 0x0365U},
+    {12803037UL, 0x0365U},
+    {12803038UL, 0x0365U},
+    {12821667UL, 0x0365U},
+    {12760544UL, 0x0365U},
+    {12771797UL, 0x0365U},
+    {12777264UL, 0x0365U},
+    {12805566UL, 0x0365U},
+    {12787851UL, 0x0365U},
+    {12787852UL, 0x0365U},
+    {12802313UL, 0x0365U},
+    {12802314UL, 0x0365U},
 };
 
 bool resolveSymbolicOrNumericSas(const char* raw, uint16_t& algoOut) {
