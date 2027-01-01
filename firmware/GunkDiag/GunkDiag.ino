@@ -53,6 +53,7 @@
 #include "setup_emu_access.h"
 #include "gunkdong_ble_client.h"
 #include "gunkdong_blkx_host.h"
+#include "flash_flight_recorder.h"
 #include "tcm_mod/tcm_mod_standalone.h"
 #include "audio_engine.h"
 
@@ -1930,6 +1931,9 @@ bool icmSpawnStaticUiRenderTask(const char* taskName) {
 }
 
 void setup() {
+    // Capture esp_reset_reason() + RTC_NOINIT flash flight breadcrumb BEFORE sanitizing RTC_NOINIT!
+    flashFlightCaptureBootReset();
+
     // VERY FIRST STEP: Disarm & zero RTC_NOINIT_ATTR + NVS boot handoff on any cold power-on,
     // brownout, panic, or watchdog reset (anything != ESP_RST_SW) before reading it!
     icmHandoffColdBootSanitize();
@@ -1956,6 +1960,7 @@ void setup() {
     initSharedState();
     errorLogInit();
     boardHalInit();
+    flashFlightProcessBootReport();
 
     const uint8_t standaloneTarget = icmHandoffConsumeStandaloneTarget();
     if (standaloneTarget != ICM_BOOT_NORMAL) {

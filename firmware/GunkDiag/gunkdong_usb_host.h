@@ -157,6 +157,7 @@ public:
            void* rspBuf, uint16_t rspCap, uint16_t& outRspLen, uint32_t timeoutMs) {
     return sendCmdWaitRsp(cmd, req, reqLen, expectedRspCmd, rspBuf, rspCap, outRspLen, timeoutMs);
   }
+  bool sendOneWay(uint8_t cmd, const void* req, uint16_t reqLen);
   void recordBusTimeout(uint8_t busBitMask);
   void clearBusErrorLatch(uint8_t busBitMask = 0x0FU);
   // Mark P / I / K1 / K2 (GD_ACT_*) as actively communicating for holdMs (bottom live pills).

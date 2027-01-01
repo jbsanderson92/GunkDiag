@@ -576,6 +576,7 @@ enum ScreenId : uint8_t {
     SCR_EXTRA_FACTORY_V25,    // APPS > Extra Factory Gunk (5 Per-Module Submenus)
     SCR_EXTRA_FACTORY_MOD,    // Extra Factory Gunk -> Staged Per-Module Submenu
     SCR_SDM_AIRBAG_V25,       // APPS > Airbag / SRS (SDM 0x250 Squib Ohms & Non-Crash Clear)
+    SCR_OFFLINE_GUNKSPS_V25,  // APPS > Offline GunkSPS (Auto-SAS + Stock/Gunk-Enhanced BLKX SPS)
     SCR_OPEN_SOURCE_CREDITS,  // GAMES / SYSTEM > Credits & Open-Source Licenses viewer
     SCR_APP_SD_LOGGER,        // APPS > USB & CAN TOOLS > SD Card Logger
     SCR_APP_USB_TOOLS,        // APPS > USB & CAN TOOLS > USB & SD Tools
@@ -2232,6 +2233,7 @@ bool isZeroTopHubScreen(ScreenId scr) {
         case SCR_EXTRA_FACTORY_V25:
         case SCR_EXTRA_FACTORY_MOD:
         case SCR_SDM_AIRBAG_V25:
+        case SCR_OFFLINE_GUNKSPS_V25:
         case SCR_OPEN_SOURCE_CREDITS:
             return true;
         default:
@@ -2325,6 +2327,7 @@ bool isCustomAppMatteListScreen(ScreenId scr) {
         case SCR_EXTRA_FACTORY_V25:
         case SCR_EXTRA_FACTORY_MOD:
         case SCR_SDM_AIRBAG_V25:
+        case SCR_OFFLINE_GUNKSPS_V25:
         case SCR_OPEN_SOURCE_CREDITS:
             return true;
         default:
@@ -2447,6 +2450,7 @@ bool isSleepAndDimLockedNow(ScreenId scr, const VehicleStateSnapshot& rawSt) {
     if (dls.usbAttached || g_dongle.isConnected()) return true;
     if (rawSt.dtcScanRunning || rawSt.dtcClearRunning) return true;
     if (flasherEngine().isRunning() || flasherUiKeepAwake() ||
+        ::gunkV245IsWorkerBusy() || ::gunkV245IsFlashWriteActive() ||
         tcmModUiKeepAwake(scr) || saabDiagUiKeepAwake(scr) || cimAdjustUiKeepAwake(scr) ||
         saabDiagCimIsWriteTransmitting() || ledEnableInProcIsWriteActive() || usbSdAppIsActive()) {
         return true;
@@ -3436,7 +3440,12 @@ void popScreen() {
         VehicleStateSnapshot popSnap{};
         readSnapshot(popSnap);
         if (isHandheldFlashOrUploadLocked(curFrame().screen, popSnap)) {
-            showToast("FLASH / WRITE ACTIVE - PLEASE WAIT", 1400UL);
+            if (::gunkV245IsFlashWriteActive() || flasherEngine().isRunning() ||
+                saabDiagCimIsWriteTransmitting() || ledEnableInProcIsWriteActive()) {
+                showToast("FLASH / WRITE ACTIVE - DO NOT UNPLUG", 1500UL);
+            } else {
+                showToast("OPERATION BUSY - PLEASE WAIT", 1300UL);
+            }
             return;
         }
     }
@@ -5494,6 +5503,7 @@ enum AppMenuRowId : uint8_t {
     APP_ROW_SD_CARD,
     APP_ROW_USB_CAN,
     APP_ROW_GUNK_MODULES_V25,
+    APP_ROW_OFFLINE_GUNKSPS_V25,
     APP_ROW_EXTRA_FACTORY_V25,
     APP_ROW_SDM_AIRBAG_V25,
 };
@@ -5507,6 +5517,7 @@ int buildAppsMenuRowIds(AppMenuRowId* outIds, int maxIds) {
         }
     };
     push(APP_ROW_GUNK_MODULES_V25);
+    push(APP_ROW_OFFLINE_GUNKSPS_V25);
     push(APP_ROW_EXTRA_FACTORY_V25);
     push(APP_ROW_SDM_AIRBAG_V25);
     push(APP_ROW_SERVICE_WIZARDS);
@@ -6243,8 +6254,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
         }
 
         case SCR_CAT_APPS: {
-            AppMenuRowId ids[20]{};
-            const int cnt = buildAppsMenuRowIds(ids, 20);
+            AppMenuRowId ids[24]{};
+            const int cnt = buildAppsMenuRowIds(ids, 24);
             const bool usbCanAct = (st.ptMode != PT_OFF || usbSdAppIsActive() || st.loggingMode != LOG_OFF);
             for (int i = 0; i < cnt; ++i) {
                 switch (ids[i]) {
@@ -6294,7 +6305,15 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("USB & CAN Tools", usbCanAct ? "ACTIVE" : "", true);
                         break;
                     case APP_ROW_GUNK_MODULES_V25:
-                        add("Gunk Modules", g_dongle.isUsbConnected() ? "USB-C OK" : "USB-C REQ", true);
+                        add("Gunk Modules",
+                            g_dongle.isUsbConnected() ? "USB-C OK"
+                                                      : (gdBlkxStageFlashReady() ? "BLE STAGED" : "USB-C REQ"),
+                            true);
+                        break;
+                    case APP_ROW_OFFLINE_GUNKSPS_V25:
+                        add("Offline GunkSPS",
+                            gdBlkxStageFlashReady() ? "BLKX READY" : "STOCK/ENH",
+                            true);
                         break;
                     case APP_ROW_EXTRA_FACTORY_V25:
                         add("Extra Factory Gunk", gunkV245HasUnsavedExtraChanges(-1) ? "UNSAVED*" : "5 MODULES", true);
@@ -6352,11 +6371,30 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
         }
 
         case SCR_SDM_AIRBAG_V25: {
-            GunkV245MenuRowOut rows[28]{};
-            const int n = gunkV245BuildSdmAirbagRows(rows, 28);
-            for (int i = 0; i < n; ++i) {
-                addK(rows[i].label, rows[i].value,
-                     rows[i].isAction ? ROW_ACTION : (rows[i].isInfoOnly ? ROW_INFO : ROW_NORMAL));
+            GunkV245MenuRowOut sdmRows[28]{};
+            const int sn = gunkV245BuildSdmAirbagRows(sdmRows, 28);
+            const bool busyLock = gunkV245IsWorkerBusy();
+            for (int i = 0; i < sn && n < maxRows; ++i) {
+                addK(sdmRows[i].label, sdmRows[i].value,
+                     busyLock ? ROW_INFO : (sdmRows[i].isAction ? ROW_ACTION : (sdmRows[i].isInfoOnly ? ROW_INFO : ROW_NORMAL)));
+            }
+            break;
+        }
+
+        case SCR_OFFLINE_GUNKSPS_V25: {
+            GunkV245MenuRowOut spsRows[28]{};
+            const int sn = gunkV245BuildOfflineSpsRows(spsRows, 28);
+            const bool busyLock = gunkV245IsWorkerBusy();
+            for (int i = 0; i < sn && n < maxRows; ++i) {
+                MenuRow& r = rows[n];
+                add(spsRows[i].label, spsRows[i].value, spsRows[i].hasSubmenu, false);
+                r.swatch = spsRows[i].swatchCol;
+                r.kind   = busyLock            ? ROW_INFO
+                         : spsRows[i].isAction   ? ROW_ACTION
+                         : spsRows[i].isStepper  ? ROW_STEPPER
+                         : spsRows[i].isSwatch   ? ROW_SWATCH
+                         : spsRows[i].isInfoOnly ? ROW_INFO
+                                                 : ROW_NORMAL;
             }
             break;
         }
@@ -8244,15 +8282,21 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             gunkV245ActivateSdmAirbagRow(idx);
             break;
 
+        case SCR_OFFLINE_GUNKSPS_V25:
+            if (gunkV245IsWorkerBusy()) { showToast("BUSY - PLEASE WAIT", 1400UL); break; }
+            gunkV245ActivateOfflineSpsRow(idx);
+            break;
+
         case SCR_CAT_APPS: {
-            AppMenuRowId ids[20]{};
-            const int cnt = buildAppsMenuRowIds(ids, 20);
+            AppMenuRowId ids[24]{};
+            const int cnt = buildAppsMenuRowIds(ids, 24);
             if (idx >= 0 && idx < cnt) {
                 const AppMenuRowId selApp = ids[idx];
                 const bool allowedOffline = (selApp == APP_ROW_SD_CARD ||
                                              selApp == APP_ROW_SECURITY_ACCESS ||
                                              selApp == APP_ROW_SAAB_WIS ||
-                                             selApp == APP_ROW_USB_CAN);
+                                             selApp == APP_ROW_USB_CAN ||
+                                             selApp == APP_ROW_OFFLINE_GUNKSPS_V25);
                 if (!allowedOffline && !g_dongle.isCarConnectedNow()) {
                     showToast("NOT CONNECTED TO CAR");
                     break;
@@ -8312,6 +8356,9 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                         break;
                     case APP_ROW_GUNK_MODULES_V25:
                         pushScreen(SCR_GUNK_MODULES_V25);
+                        break;
+                    case APP_ROW_OFFLINE_GUNKSPS_V25:
+                        pushScreen(SCR_OFFLINE_GUNKSPS_V25);
                         break;
                     case APP_ROW_EXTRA_FACTORY_V25:
                         pushScreen(SCR_EXTRA_FACTORY_V25);
@@ -9809,6 +9856,7 @@ const char* screenTitle(ScreenId scr) {
         case SCR_EXTRA_FACTORY_V25:   return "EXTRA FACTORY GUNK";
         case SCR_EXTRA_FACTORY_MOD:   return gunkV245ExtraSubScreenTitle();
         case SCR_SDM_AIRBAG_V25:      return "AIRBAG / SRS (0x250)";
+        case SCR_OFFLINE_GUNKSPS_V25: return "OFFLINE GUNKSPS";
         default:
             if (cimAdjustUiIsMenuScreen(scr) || cimAdjustUiIsWizardScreen(scr)) {
                 return cimAdjustUiScreenTitle(scr);
@@ -15559,7 +15607,7 @@ bool isLiveTelemetryMenu(ScreenId scr) {
            scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25 ||
            scr == SCR_EXTRA_FACTORY_MOD || scr == SCR_CIM_KEY_VIEWER ||
            scr == SCR_CIM_5ISK_PAIR || scr == SCR_CIM_SCL_STATUS ||
-           scr == SCR_SDM_AIRBAG_V25 || scr == SCR_OPEN_SOURCE_CREDITS;
+           scr == SCR_SDM_AIRBAG_V25 || scr == SCR_OFFLINE_GUNKSPS_V25 || scr == SCR_OPEN_SOURCE_CREDITS;
 }
 
 void navigateSmartToastSafely(ToastNavTarget target, const VehicleStateSnapshot& st) {
@@ -16550,7 +16598,8 @@ void syncUiBusMode(const VehicleStateSnapshot& st, uint32_t nowMs, bool overTemp
     const bool     gVis     = isHomeGaugesVisible();
     const uint8_t  card     = gVis ? resolveActiveHomeGaugeId() : 0xFFU;
     const bool     ptOrSafe = (st.ptMode != PT_OFF) || isFlashSafeActive() ||
-                              flasherBusSessionActive() || saabDiagBusSessionActive();
+                              flasherBusSessionActive() || saabDiagBusSessionActive() ||
+                              ::gunkV245IsWorkerBusy() || ::gunkV245IsFlashWriteActive();
     const bool     toolExcl = ptOrSafe || st.dtcScanRunning || st.dtcClearRunning ||
                               (g_ui.shellApp != UI_SHELL_NONE) || flasherEngine().isRunning() ||
                               tcmModUiIsScreen(scr) || saabDiagUiIsScreen(scr) ||
@@ -16561,6 +16610,7 @@ void syncUiBusMode(const VehicleStateSnapshot& st, uint32_t nowMs, bool overTemp
                               scr == SCR_FLASHER_DETAIL || scr == SCR_FLASHER_PROGRESS ||
                               scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25 ||
                               scr == SCR_EXTRA_FACTORY_MOD || scr == SCR_SDM_AIRBAG_V25 ||
+                              scr == SCR_OFFLINE_GUNKSPS_V25 ||
                               scr == SCR_CIM_KEY_VIEWER || scr == SCR_CIM_5ISK_PAIR || scr == SCR_CIM_SCL_STATUS ||
                               scr == SCR_LED_ENABLE || scr == SCR_SYS_CABLE_BENCH ||
                               scr == SCR_SPECIAL_LOGGING || scr == SCR_CAN_LOGGER_FILTER ||
@@ -17811,6 +17861,12 @@ void executePendingAction(uint8_t targetBl) {
             s3FwRunSdUpdate(g_ui.pal);
             break; // never returns
         case UI_ACT_LAUNCH_TECH2: {
+            // Ensure /tech2/gunk_tech2_work.bin working clone exists so user's master tech2.bin stays pristine
+            if (boardHalSdMounted()) {
+                Spi2Guard guard(true);
+                char wp[64]{};
+                (void)sasEnsureWorkingTech2CardNoLock(wp, sizeof(wp));
+            }
             // Silent launch: transition -> GRAM 0x0000 -> PWM 0, disconnect BLE immediately, flush SD, reboot
             icmSilentBlackoutForReboot();
             gunkdongBleClientDisconnectForReboot();

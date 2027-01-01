@@ -17,6 +17,7 @@
 extern bool sdEnsureMounted();
 #endif
 
+static constexpr const char* SAS_WORKING_CARD_PATH      = "/tech2/gunk_tech2_work.bin";
 static constexpr const char* SAS_SHARD_DIR              = "/SAS_SD";
 static constexpr const char* SAS_BACKUP_DIR             = "/SECURITY/BACKUPS";
 static constexpr const char* SAS_LEGACY_BACKUP_DIR      = "/SAS_SD/BACKUPS";
@@ -205,10 +206,132 @@ inline void sasSetSkipAutoSeed(bool skip) {
 }
 
 // Must be called while SPI2 mutex is already held (or in single-threaded setup)
+inline bool sasFindMasterTech2SourceNoLock(char* outPath, size_t cap) {
+    if (!outPath || cap == 0U) return false;
+    outPath[0] = '\0';
+    static const char* const kMasterCards[] = {
+        "/tech2/tech2.bin",
+        "/tech2/TECH2.BIN",
+        "/tech2/Saab 148.bin",
+        "/tech2/saab 148.bin",
+        "/tech2/saab.bin",
+        "/tech2/card.bin",
+        "/Saab 148.bin",
+        "/tech2.bin"
+    };
+    for (size_t i = 0; i < sizeof(kMasterCards) / sizeof(kMasterCards[0]); i++) {
+        if (SD.exists(kMasterCards[i])) {
+            File f = SD.open(kMasterCards[i], FILE_READ);
+            const size_t sz = f ? f.size() : 0U;
+            if (f) f.close();
+            if (sz >= (8UL * 1024UL * 1024UL)) {
+                strncpy(outPath, kMasterCards[i], cap - 1U);
+                outPath[cap - 1U] = '\0';
+                return true;
+            }
+        }
+    }
+    File dir = SD.open("/tech2");
+    if (dir && dir.isDirectory()) {
+        while (true) {
+            File ent = dir.openNextFile();
+            if (!ent) break;
+            const char* nm = ent.name();
+            const size_t sz = ent.size();
+            const bool isWork = nm && (strstr(nm, "gunk_tech2_work") != nullptr);
+            const bool isBin  = nm && !isWork && (strstr(nm, ".bin") || strstr(nm, ".BIN"));
+            if (!ent.isDirectory() && isBin && sz >= (8UL * 1024UL * 1024UL)) {
+                strncpy(outPath, ent.path(), cap - 1U);
+                outPath[cap - 1U] = '\0';
+                ent.close();
+                dir.close();
+                return true;
+            }
+            ent.close();
+        }
+        dir.close();
+    }
+    return false;
+}
+
+// Ensures /tech2/gunk_tech2_work.bin exists by cloning master /tech2/tech2.bin strictly READ-ONLY
+inline bool sasEnsureWorkingTech2CardNoLock(char* outWorkPath, size_t cap) {
+    if (outWorkPath && cap > 0U) outWorkPath[0] = '\0';
+    if (SD.exists(SAS_WORKING_CARD_PATH)) {
+        File wf = SD.open(SAS_WORKING_CARD_PATH, FILE_READ);
+        const size_t wsz = wf ? wf.size() : 0U;
+        if (wf) wf.close();
+        if (wsz >= (8UL * 1024UL * 1024UL)) {
+            if (outWorkPath && cap > 0U) {
+                strncpy(outWorkPath, SAS_WORKING_CARD_PATH, cap - 1U);
+                outWorkPath[cap - 1U] = '\0';
+            }
+            return true;
+        }
+    }
+
+    char srcPath[64] = "";
+    if (!sasFindMasterTech2SourceNoLock(srcPath, sizeof(srcPath))) {
+        return false;
+    }
+
+    File src = SD.open(srcPath, FILE_READ); // STRICT READ-ONLY ON MASTER IMAGE!
+    if (!src) return false;
+    const size_t totalSz = src.size();
+    if (totalSz < (8UL * 1024UL * 1024UL)) {
+        src.close();
+        return false;
+    }
+    if (!SD.exists("/tech2")) {
+        (void)SD.mkdir("/tech2");
+    }
+
+    const size_t chunkCap = 65536U;
+    uint8_t* buf = static_cast<uint8_t*>(malloc(chunkCap));
+    if (!buf) {
+        src.close();
+        return false;
+    }
+
+    File dst = SD.open(SAS_WORKING_CARD_PATH, FILE_WRITE);
+    if (!dst) {
+        free(buf);
+        src.close();
+        return false;
+    }
+
+    size_t copied = 0U;
+    bool copyOk = true;
+    while (copied < totalSz) {
+        const size_t want = ((totalSz - copied) > chunkCap) ? chunkCap : (totalSz - copied);
+        if (src.read(buf, want) != want || dst.write(buf, want) != want) {
+            copyOk = false;
+            break;
+        }
+        copied += want;
+    }
+    dst.flush();
+    dst.close();
+    src.close();
+    free(buf);
+
+    if (!copyOk) {
+        (void)SD.remove(SAS_WORKING_CARD_PATH);
+        return false;
+    }
+    if (outWorkPath && cap > 0U) {
+        strncpy(outWorkPath, SAS_WORKING_CARD_PATH, cap - 1U);
+        outWorkPath[cap - 1U] = '\0';
+    }
+    return true;
+}
+
 inline bool sasFindTech2CardPathNoLock(char* outPath, size_t cap) {
     if (!outPath || cap == 0U) return false;
     outPath[0] = '\0';
     static const char* const kKnownCards[] = {
+        "/tech2/gunk_tech2_work.bin",
+        "/GUNKYstuff/TECH2/gunk_tech2_work.bin",
         "/tech2/Saab 148.bin",
         "/tech2/saab 148.bin",
         "/tech2/tech2.bin",
@@ -765,7 +888,7 @@ inline bool sasRestoreSsaNoLock(const char* backupFileOrPath,
     char cardPath[64] = "";
     if (explicitCardPath && explicitCardPath[0]) {
         strncpy(cardPath, explicitCardPath, sizeof(cardPath) - 1U);
-    } else if (!sasFindTech2CardPathNoLock(cardPath, sizeof(cardPath))) {
+    } else if (!sasEnsureWorkingTech2CardNoLock(cardPath, sizeof(cardPath))) {
         outInfo = SasCardInfo{};
         if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO TECH2.BIN ON SD");
         return false;
@@ -849,7 +972,7 @@ inline bool sasRemoveAccessNoLock(SasCardInfo& outInfo, char* msgOut, size_t msg
     char cardPath[64] = "";
     if (explicitPath && explicitPath[0]) {
         strncpy(cardPath, explicitPath, sizeof(cardPath) - 1U);
-    } else if (!sasFindTech2CardPathNoLock(cardPath, sizeof(cardPath))) {
+    } else if (!sasEnsureWorkingTech2CardNoLock(cardPath, sizeof(cardPath))) {
         outInfo = SasCardInfo{};
         if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO TECH2 .BIN ON SD");
         return false;

@@ -128,6 +128,7 @@ uint16_t secVaultLookupChannelAlgo(uint16_t reqId, uint16_t respId, uint8_t reqL
 
 bool secVaultCalcSeedKey(uint16_t seed, uint16_t algoId, uint16_t& keyOut,
                          char* errOut = nullptr, size_t errCap = 0U);
+bool secVaultSelfTest0365(char* errOut = nullptr, size_t errCap = 0U);
 
 uint32_t secVaultDeviceSalt();
 bool     secVaultImportBufferToNvs(const uint8_t* rawBuf, size_t rawLen, char* msgOut = nullptr, size_t msgCap = 0U);

@@ -1,14 +1,15 @@
 /*
- * GunkDiag(TM) - BLKX Buffered Block-Transfer Host Client (ESP32-P4 side)
+ * GunkDiag(TM) - BLKX Buffered Block-Transfer & Stage-to-Flash Host Client (ESP32-P4 side)
  * Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * Host half of gunkdong_blkx_proto.h. Used when the GunkDong link is BLE so that:
+ * Host half of gunkdong_blkx_proto.h. Used over both wired USB-C and paired BLE so that:
  *   - every ISO-TP request runs C6-local (real-time FC / STmin / 0x78 on the dongle),
  *   - 0x646 bursts are captured at wire speed on the C6 and pulled as CRC16-checked chunks,
  *   - small CIM RAM-applet jobs are staged + CRC32-verified on the C6 before $27 / $A5,
- *   - large $36 transfers stream in a window with per-block CRC16 ACKs and survive BLE drops
- *     (C6 holds the ECU session with autonomous $3E every 2 s on OBD2 +12V).
+ *   - full ECU flash jobs (GDJ2 up to 2.0 MB) are staged into C6 blkx_stage NOR flash with
+ *     streaming IEEE CRC-32 + SHA-256 verification BEFORE any CAN session command, and run
+ *     autonomously on C6 OBD +12V power even if USB or BLE disconnects mid-flash.
  *
  * Threading: all blocking calls must run on a worker task (flasher engine / Saab diag worker),
  * never on the UI task. Event delivery (gdBlkxHostOnFrame) runs in the link RX context.
@@ -28,10 +29,15 @@ void     gdBlkxHostInvalidate();                   // link changed -> handshake 
 bool     gdBlkxHostHello(bool isBle);              // BLKX handshake (blocking RPC, worker/USB task)
 bool     gdBlkxHostIsVerified();                   // last handshake OK on the current link (non-blocking)
 uint8_t  gdBlkxHostFeatures();
+uint32_t gdBlkxHostStageMaxBytes();
 // BLE link active + BLKX verified + MTU >= 247 -> route CIM / flash traffic through BLKX.
 bool     gdBlkxBufferedBleActive();
 // Fills err with the first unmet buffered-BLE requirement (non-blocking). Returns readiness.
 bool     gdBlkxBufferedBleReady(char* err, size_t errCap);
+// Non-blocking UI/status check: true if current USB or BLE link has 4 MB C6 blkx_stage GDJ2 support.
+bool     gdBlkxStageFlashReady(char* err = nullptr, size_t errCap = 0);
+// Worker-task helper: performs lazy BLKX HELLO if needed (e.g. on wired USB-C) and checks GDJ2 stage readiness.
+bool     gdBlkxEnsureStageFlashReady(char* err = nullptr, size_t errCap = 0);
 
 // Link RX dispatch (called from GunkDongUsbHost::handleDecodedFrame). Returns true if consumed.
 bool     gdBlkxHostOnFrame(uint8_t cmd, uint8_t seq, const uint8_t* pay, uint16_t len);
@@ -73,7 +79,7 @@ bool gdBlkxIsotpRequest(const GdBlkxIsoParams& p, const uint8_t* req, uint16_t r
                         uint8_t* resp, uint16_t respCap, GdBlkxIsoResult& out,
                         GdBlkxBurstFn burstFn = nullptr, void* burstCtx = nullptr);
 
-// ---- Stage-then-execute jobs ------------------------------------------------------------------
+// ---- Stage-then-execute jobs (GDJ1 <= 4 KB SRAM, GDJ2 <= 2.0 MB NOR blkx_stage) --------------
 class GdjBuilder {
 public:
   GdjBuilder(uint8_t* buf, uint16_t cap) : buf_(buf), cap_(cap) {}
@@ -109,8 +115,48 @@ private:
   bool           ok_        = true;
 };
 
+class Gdj2Builder {
+public:
+  Gdj2Builder(uint8_t* buf, uint32_t cap) : buf_(buf), cap_(cap) {}
+  void header(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t funcId, uint16_t tpMs,
+              uint16_t abortSettleMs, uint8_t hdrFlags, uint16_t minVbatMv = 10700U,
+              uint8_t padByte = 0x00U);
+  void opIsotp(uint8_t ifFlags, uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs,
+               const uint8_t* pdu, uint16_t pduLen);
+  void opFuncSf(const uint8_t* data, uint8_t len);
+  void opDrain(uint16_t ms);
+  void opTp(bool on);
+  void opSec27(uint8_t level, uint16_t algo, uint8_t sfFlags);
+  void opA5Prog(uint16_t settleMs);
+  void opHvwu(uint16_t pulseMs, uint16_t settleMs);
+  void opUpload32(uint8_t sub, uint16_t chunk, uint32_t addr, uint32_t blobOff, uint32_t len,
+                  uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs);
+  void opUpload32NoAddr(uint8_t subLast, uint16_t chunk, uint32_t blobOff, uint32_t len,
+                        uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs);
+  void opVerifyA2(uint16_t p2Ms = 1200U, uint32_t p2StarMs = 5000UL);
+  void opCommitPoint();
+  void opRestore(uint16_t settleMs);
+  uint32_t addBlob32(const uint8_t* data, uint32_t len);
+  uint32_t finish32();
+  bool     ok() const { return ok_; }
+
+private:
+  void op(uint8_t code, const uint8_t* args, uint16_t len);
+  uint8_t*       buf_;
+  uint32_t       cap_;
+  uint32_t       scriptLen_  = 0U;
+  const uint8_t* blobs_[8]   = {};
+  uint32_t       blobLen_[8] = {};
+  uint8_t        blobCount_  = 0U;
+  uint32_t       blobTotal_  = 0U;
+  bool           ok_         = true;
+};
+
 using GdBlkxSeedKeyFn = bool (*)(uint16_t algo, uint8_t level, const uint8_t* seed, uint8_t seedLen,
                                  uint8_t* keyOut, uint8_t& keyLen, void* ctx);
+
+using GdBlkxStageProgressFn = void (*)(uint8_t state, uint8_t step, uint32_t doneBytes,
+                                       uint32_t totalBytes, bool linkAlive, const char* msg, void* ctx);
 
 struct GdBlkxJobResult {
   uint8_t  status       = GD_BLKX_ERR_LINK_LOST;
@@ -133,6 +179,15 @@ bool gdBlkxRunJob(uint8_t kind, const uint8_t* img, uint16_t imgLen,
                   GdBlkxSeedKeyFn seedKey, void* seedCtx, uint32_t timeoutMs,
                   GdBlkxJobResult& out, GdBlkxBurstFn burstFn, void* burstCtx,
                   char* err, size_t errCap);
+
+// 32-bit GDJ2 NOR blkx_stage runner (up to 2.0 MB, 8-chunk BLE sliding window, CRC-32 + SHA-256
+// verification BEFORE any CAN TX, $27 seed/key relay, and autonomous completion across link drops).
+bool gdBlkxRunStageJobV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
+                         bool benchOverride, uint16_t minVbatMv,
+                         GdBlkxSeedKeyFn seedKey, void* seedCtx, uint32_t timeoutMs,
+                         GdBlkxJobResult& out,
+                         GdBlkxStageProgressFn progFn, void* progCtx,
+                         char* err, size_t errCap);
 
 // ---- Windowed $36 stream with hold-alive resume ------------------------------------------------
 struct GdBlkxStreamParams {

@@ -83,6 +83,7 @@ SemaphoreHandle_t        s_cmdMutex      = nullptr;
 SemaphoreHandle_t        s_cacheMutex    = nullptr;
 SemaphoreHandle_t        s_rspSem        = nullptr;
 SemaphoreHandle_t        s_isotpSem      = nullptr;
+SemaphoreHandle_t        s_isotpDoneSem  = nullptr;
 SemaphoreHandle_t        s_outDoneSem    = nullptr;
 portMUX_TYPE             s_stateMux      = portMUX_INITIALIZER_UNLOCKED;
 
@@ -104,12 +105,20 @@ EXT_RAM_BSS_ATTR uint8_t s_waitBuf[1200];
 volatile uint16_t        s_waitLen       = 0;
 volatile bool            s_waitMatched   = false;
 
-// Asynchronous ISO-TP RX PDU collector (supports full 4,095 B blocks)
-uint8_t*                 s_isotpRxBuf    = nullptr;
-volatile uint16_t        s_isotpRxLen    = 0;
-volatile uint32_t        s_isotpRxId     = 0;
-volatile uint8_t         s_isotpRxBus    = 0;
-volatile bool            s_isotpRxReady  = false;
+// Asynchronous 4-slot ISO-TP RX PDU ring (supports full 4,095 B blocks & lossless 0x78 + 0x74 bursts)
+static constexpr uint8_t kIsotpHostRingCap = 4U;
+static constexpr size_t  kIsotpSlotStride  = GD_ISOTP_MAX_LEN + 16U;
+struct IsotpHostRxMeta {
+  uint16_t len;
+  uint32_t canId;
+  uint8_t  bus;
+};
+uint8_t*                 s_isotpRxBuf      = nullptr;
+IsotpHostRxMeta          s_isotpRingMeta[kIsotpHostRingCap]{};
+volatile uint8_t         s_isotpRingHead   = 0U;
+volatile uint8_t         s_isotpRingTail   = 0U;
+volatile uint8_t         s_isotpRingCount  = 0U;
+volatile uint8_t         s_isotpDoneStatus = GD_STATUS_OK;
 
 // Raw CAN queues for SaabDiagVM::canReceiveFrame
 QueueHandle_t            s_canRxQ[2]     = { nullptr, nullptr };
@@ -534,12 +543,17 @@ void usbEventPumpTaskEntry(void* arg) {
     (void)usb_host_client_handle_events(s_clientHdl, pdMS_TO_TICKS(15));
 
     if (s_devGoneFlag) {
-      if (s_outDoneSem) xSemaphoreGive(s_outDoneSem);
-      if (s_rspSem)     xSemaphoreGive(s_rspSem);
-      if (s_isotpSem)   xSemaphoreGive(s_isotpSem);
-      if (s_txMutex)    (void)xSemaphoreTake(s_txMutex, pdMS_TO_TICKS(600));
+      if (s_outDoneSem)   xSemaphoreGive(s_outDoneSem);
+      if (s_rspSem)       xSemaphoreGive(s_rspSem);
+      if (s_isotpDoneSem) xSemaphoreGive(s_isotpDoneSem);
+      if (s_isotpSem)     xSemaphoreGive(s_isotpSem);
+      const bool gotTx = (s_txMutex != nullptr) && (xSemaphoreTake(s_txMutex, pdMS_TO_TICKS(650)) == pdTRUE);
       closeActiveUsbDevice();
-      if (s_txMutex)    xSemaphoreGive(s_txMutex);
+      if (gotTx)          xSemaphoreGive(s_txMutex);
+      if (s_outDoneSem)   xSemaphoreGive(s_outDoneSem);
+      if (s_rspSem)       xSemaphoreGive(s_rspSem);
+      if (s_isotpDoneSem) xSemaphoreGive(s_isotpDoneSem);
+      if (s_isotpSem)     xSemaphoreGive(s_isotpSem);
     }
 
     if (s_devHdl == nullptr && s_pendingAddr != 0) {
@@ -583,9 +597,10 @@ bool GunkDongUsbHost::begin() {
   if (!s_txMutex)    s_txMutex    = xSemaphoreCreateMutex();
   if (!s_cmdMutex)   s_cmdMutex   = xSemaphoreCreateMutex();
   if (!s_cacheMutex) s_cacheMutex = xSemaphoreCreateMutex();
-  if (!s_rspSem)     s_rspSem     = xSemaphoreCreateBinary();
-  if (!s_isotpSem)   s_isotpSem   = xSemaphoreCreateBinary();
-  if (!s_outDoneSem) s_outDoneSem = xSemaphoreCreateBinary();
+  if (!s_rspSem)       s_rspSem       = xSemaphoreCreateBinary();
+  if (!s_isotpSem)     s_isotpSem     = xSemaphoreCreateCounting(8, 0);
+  if (!s_isotpDoneSem) s_isotpDoneSem = xSemaphoreCreateBinary();
+  if (!s_outDoneSem)   s_outDoneSem   = xSemaphoreCreateBinary();
   if (!s_canRxQ[0])  s_canRxQ[0]  = xQueueCreate(kCanRxQueueDepth, sizeof(GunkRawCanFrame));
   if (!s_canRxQ[1])  s_canRxQ[1]  = xQueueCreate(kCanRxQueueDepth, sizeof(GunkRawCanFrame));
 
@@ -598,7 +613,7 @@ bool GunkDongUsbHost::begin() {
   if (!s_cobsDecRx)   s_cobsDecRx   = allocPsram(kMaxCobsRawLen);
   if (!s_cobsTxRaw)   s_cobsTxRaw   = allocPsram(kMaxCobsRawLen);
   if (!s_cobsTxWire)  s_cobsTxWire  = allocPsram(kMaxCobsWireLen);
-  if (!s_isotpRxBuf)  s_isotpRxBuf  = allocPsram(GD_ISOTP_MAX_LEN + 16U);
+  if (!s_isotpRxBuf)  s_isotpRxBuf  = allocPsram(kIsotpHostRingCap * kIsotpSlotStride);
   if (!s_snifferRing) {
     s_snifferRing = static_cast<GunkSnifferLine*>(
         heap_caps_calloc(kSnifferCap, sizeof(GunkSnifferLine), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -934,6 +949,14 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     return;
   }
 
+  if (hdr.cmd == GD_EVT_ISOTP_DONE && payLen >= sizeof(GunkStatusRsp)) {
+    GunkStatusRsp dr = {};
+    memcpy(&dr, pay, sizeof(dr));
+    s_isotpDoneStatus = dr.status;
+    if (s_isotpDoneSem) xSemaphoreGive(s_isotpDoneSem);
+    return;
+  }
+
   if (hdr.cmd == GD_EVT_ISOTP_RX && payLen >= sizeof(GunkIsotpPduHdr)) {
     GunkIsotpPduHdr ph = {};
     memcpy(&ph, pay, sizeof(ph));
@@ -943,11 +966,20 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
       pulseRxTrafficFlash(actBit);
       noteBusActivity(actBit, 1200U);
       healBusErrorsOnLiveRx(actBit);
-      memcpy(s_isotpRxBuf, pay + sizeof(ph), pduBytes);
-      s_isotpRxLen   = pduBytes;
-      s_isotpRxId    = ph.can_id;
-      s_isotpRxBus   = ph.bus;
-      s_isotpRxReady = true;
+      portENTER_CRITICAL(&s_stateMux);
+      if (s_isotpRingCount >= kIsotpHostRingCap) {
+        s_isotpRingHead = static_cast<uint8_t>((s_isotpRingHead + 1U) % kIsotpHostRingCap);
+        s_isotpRingCount--;
+      }
+      const uint8_t wIdx = s_isotpRingTail;
+      s_isotpRingTail = static_cast<uint8_t>((s_isotpRingTail + 1U) % kIsotpHostRingCap);
+      s_isotpRingMeta[wIdx].len   = pduBytes;
+      s_isotpRingMeta[wIdx].canId = ph.can_id;
+      s_isotpRingMeta[wIdx].bus   = ph.bus;
+      uint8_t* dst = s_isotpRxBuf + (static_cast<size_t>(wIdx) * kIsotpSlotStride);
+      if (pduBytes > 0U) memcpy(dst, pay + sizeof(ph), pduBytes);
+      s_isotpRingCount++;
+      portEXIT_CRITICAL(&s_stateMux);
       if (s_isotpSem) xSemaphoreGive(s_isotpSem);
     }
     return;
@@ -1088,7 +1120,7 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
       s_bleBindReqSeen = true;
     }
   }
-  if (hdr.seq == s_waitSeq && (hdr.cmd == s_waitCmd || hdr.cmd == GD_RSP_STATUS || hdr.cmd == GD_EVT_ISOTP_DONE)) {
+  if (hdr.seq == s_waitSeq && (hdr.cmd == s_waitCmd || hdr.cmd == GD_RSP_STATUS)) {
     const uint16_t cp = (payLen > sizeof(s_waitBuf)) ? sizeof(s_waitBuf) : payLen;
     if (cp > 0) memcpy(s_waitBuf, pay, cp);
     s_waitLen     = cp;
@@ -1257,6 +1289,17 @@ bool GunkDongUsbHost::sendCobsPacket(uint8_t cmd, uint8_t seq, const void* paylo
   }
 
   xSemaphoreGive(s_txMutex);
+  return ok;
+}
+
+bool GunkDongUsbHost::sendOneWay(uint8_t cmd, const void* req, uint16_t reqLen) {
+  const bool linkUp = ((s_devHdl != nullptr && !s_devGoneFlag) || gunkdongBleClientIsConnected());
+  if (!linkUp || !s_cmdMutex) return false;
+  if (xSemaphoreTake(s_cmdMutex, pdMS_TO_TICKS(1500)) != pdTRUE) return false;
+  uint8_t seq = ++s_seqCounter;
+  if (seq == 0U) seq = ++s_seqCounter;
+  const bool ok = sendCobsPacket(cmd, seq, req, reqLen);
+  xSemaphoreGive(s_cmdMutex);
   return ok;
 }
 
@@ -1905,15 +1948,29 @@ bool GunkDongUsbHost::transceiveHwIsotp(uint8_t bus, uint32_t txId, uint32_t rxI
   memcpy(pkt, &ph, sizeof(ph));
   memcpy(pkt + sizeof(ph), txPdu, txLen);
 
-  (void)xSemaphoreTake(s_isotpSem, 0);
-  s_isotpRxReady = false;
+  portENTER_CRITICAL(&s_stateMux);
+  s_isotpRingHead  = 0U;
+  s_isotpRingTail  = 0U;
+  s_isotpRingCount = 0U;
+  portEXIT_CRITICAL(&s_stateMux);
+  while (xSemaphoreTake(s_isotpSem, 0) == pdTRUE) {}
+  if (s_isotpDoneSem) (void)xSemaphoreTake(s_isotpDoneSem, 0);
+  s_isotpDoneStatus = GD_STATUS_OK;
 
   GunkStatusRsp sr = {};
   uint16_t got = 0;
   const uint32_t txWait = (txLen > 256U) ? 4500UL : 1000UL;
-  const bool txOk = sendCmdWaitRsp(GD_CMD_ISOTP_TX, pkt, static_cast<uint16_t>(sizeof(ph) + txLen),
-                                   GD_EVT_ISOTP_DONE, &sr, sizeof(sr), got, txWait);
+  bool txOk = sendCmdWaitRsp(GD_CMD_ISOTP_TX, pkt, static_cast<uint16_t>(sizeof(ph) + txLen),
+                             GD_RSP_STATUS, &sr, sizeof(sr), got, txWait);
   heap_caps_free(pkt);
+  if (txOk && txLen > 7U && s_isotpDoneSem) {
+    // Wait for multi-frame CF completion event on C6; fast SF replies arriving concurrently
+    // are safely queued in s_isotpRing without losing s_isotpSem counts!
+    if (xSemaphoreTake(s_isotpDoneSem, pdMS_TO_TICKS(txWait)) != pdTRUE ||
+        s_isotpDoneStatus != GD_STATUS_OK) {
+      txOk = false;
+    }
+  }
   if (!txOk) {
     if (txWait >= 3000UL || timeoutMs >= 3000UL) {
       recordBusTimeout((bus == 0U) ? 0x01U : 0x02U);
@@ -1923,26 +1980,61 @@ bool GunkDongUsbHost::transceiveHwIsotp(uint8_t bus, uint32_t txId, uint32_t rxI
 
   uint32_t waitBudget = timeoutMs;
   const uint32_t tStart = millis();
-  while ((millis() - tStart) < 45000UL) {
-    if (xSemaphoreTake(s_isotpSem, pdMS_TO_TICKS(waitBudget)) != pdTRUE || !s_isotpRxReady) {
-      if (waitBudget >= 3000UL || (millis() - tStart) >= 3000UL) {
-        recordBusTimeout((bus == 0U) ? 0x01U : 0x02U);
-      }
-      return false;
+  static constexpr uint32_t kMaxEraseBudgetMs = 60000UL; // >= 45,000 ms M16C flash erase budget
+  while ((millis() - tStart) < kMaxEraseBudgetMs) {
+    bool hasSlot = false;
+    uint8_t rIdx = 0U;
+    uint16_t rlen = 0U;
+    portENTER_CRITICAL(&s_stateMux);
+    if (s_isotpRingCount > 0U) {
+      hasSlot = true;
+      rIdx = s_isotpRingHead;
+      rlen = s_isotpRingMeta[rIdx].len;
+      s_isotpRingHead = static_cast<uint8_t>((s_isotpRingHead + 1U) % kIsotpHostRingCap);
+      s_isotpRingCount--;
     }
-    s_isotpRxReady = false;
-    const uint16_t rlen = s_isotpRxLen;
-    if (rlen >= 3U && s_isotpRxBuf[0] == 0x7FU && s_isotpRxBuf[1] == txPdu[0]) {
-      const uint8_t nrc = s_isotpRxBuf[2];
+    portEXIT_CRITICAL(&s_stateMux);
+
+    if (!hasSlot) {
+      const uint32_t elapsed = millis() - tStart;
+      if (elapsed >= kMaxEraseBudgetMs) break;
+      uint32_t stepWait = waitBudget;
+      if (stepWait > (kMaxEraseBudgetMs - elapsed)) {
+        stepWait = kMaxEraseBudgetMs - elapsed;
+      }
+      if (xSemaphoreTake(s_isotpSem, pdMS_TO_TICKS(stepWait)) != pdTRUE) {
+        if (waitBudget >= 3000UL || (millis() - tStart) >= 3000UL) {
+          recordBusTimeout((bus == 0U) ? 0x01U : 0x02U);
+        }
+        return false;
+      }
+      portENTER_CRITICAL(&s_stateMux);
+      if (s_isotpRingCount > 0U) {
+        hasSlot = true;
+        rIdx = s_isotpRingHead;
+        rlen = s_isotpRingMeta[rIdx].len;
+        s_isotpRingHead = static_cast<uint8_t>((s_isotpRingHead + 1U) % kIsotpHostRingCap);
+        s_isotpRingCount--;
+      }
+      portEXIT_CRITICAL(&s_stateMux);
+      if (!hasSlot) {
+        // Unblocked by USB/BLE disconnect
+        return false;
+      }
+    }
+
+    const uint8_t* slotData = s_isotpRxBuf + (static_cast<size_t>(rIdx) * kIsotpSlotStride);
+    if (rlen >= 3U && slotData[0] == 0x7FU && slotData[1] == txPdu[0]) {
+      const uint8_t nrc = slotData[2];
       if (outLastNrc) *outLastNrc = nrc;
       if (nrc == 0x78U && handleNrc78) {
-        waitBudget = 15000UL;
+        waitBudget = 5000UL; // P2* = 5,000 ms reset on every 0x78 ResponsePending
         continue;
       }
       errorLogRecordNrc7F(bus, static_cast<uint16_t>(txId & 0x7FFU), txPdu[0], nrc);
     }
     const uint16_t cp = (rlen > rxCap) ? rxCap : rlen;
-    if (cp > 0 && rxPdu) memcpy(rxPdu, s_isotpRxBuf, cp);
+    if (cp > 0 && rxPdu) memcpy(rxPdu, slotData, cp);
     outRxLen = cp;
     return true;
   }

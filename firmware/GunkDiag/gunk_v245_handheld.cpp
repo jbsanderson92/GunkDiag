@@ -9,9 +9,12 @@
 #include "backup_store.h"
 #include "board_hal.h"
 #include "cim_12842079_gunk_patches.h"
+#include "flash_flight_recorder.h"
 #include "garage_auto_cache.h"
 #include "gunk_boot_crc_guard.h"
 #include "gunk_fw_patches.h"
+#include "gunk_virtual_tis.h"
+#include "gunkdong_blkx_host.h"
 #include "gunkdong_usb_host.h"
 #include "icm2_ui.h"
 #include "isk_vault_store.h"
@@ -24,11 +27,14 @@
 void icm2UiPostNonFaultToast(const char* msg);
 
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 extern "C" {
 #include <lgfx/utility/lgfx_miniz.h>
 }
 
+#include <ctype.h>
 #include <cstring>
+#include <strings.h>
 #include <vector>
 
 namespace {
@@ -127,13 +133,14 @@ enum IgnKeyProbeKind : uint8_t {
 
 struct GunkV245State {
     volatile bool busy       = false;
+    volatile bool flashWriteActive = false;
     bool          benchMode  = false;
     int           activeSub  = 0; // 0=CIM, 1=UEC, 2=REC, 3=ACC, 4=BCM & Doors
     bool          probed[4]  = {false, false, false, false}; // 0=CIM, 1=REC, 2=UEC, 3=ACC
     bool          online[4]  = {false, false, false, false};
     bool          gunked[4]  = {false, false, false, false};
     char          oemSw[4][18] = {"12842079AA", "12772126AE", "12783250BE", "12758248CA"};
-    char          status[64] = "Ready - connect GunkDong USB-C";
+    char          status[64] = "Ready - connect GunkDong USB-C or BLE";
     bool          tenderConfirmed = false;
 
     // Staged vs Baseline Extra Factory Gunk state (ZERO auto-writes on row tap!)
@@ -345,33 +352,115 @@ void toastMsg(const char* msg) {
     icm2UiMarkAllDirty();
 }
 
-bool unlockModule27Handheld(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t fallbackAlgo) {
+// Unified ISO-TP transceive: routes over C6-local BLKX single-RPC when paired over BLE,
+// or hardware ISO-TP over wired USB-C, recording flight-recorder SID/NRC telemetry.
+bool handheldIsotpTransceive(uint8_t bus, uint16_t txId, uint16_t rxId,
+                             const uint8_t* txPdu, uint16_t txLen,
+                             uint8_t* rxPdu, uint16_t rxCap, uint16_t& outRxLen,
+                             uint32_t timeoutMs, uint8_t* outNrc = nullptr) {
+    outRxLen = 0U;
+    if (outNrc) *outNrc = 0U;
+    if (!txPdu || txLen == 0U) return false;
+
+    const uint8_t reqSid = txPdu[0];
+    uint8_t nrc = 0U;
+    flashFlightNoteCan(bus, txId, reqSid, 0U);
+
+    if (g_dongle.isBleLinkActive() && gdBlkxBufferedBleActive()) {
+        GdBlkxIsoParams ip{};
+        ip.bus      = bus;
+        ip.txId     = txId;
+        ip.rxId     = rxId;
+        ip.funcId   = 0x101U;
+        ip.p2Ms     = static_cast<uint16_t>((timeoutMs > 60000UL) ? 60000UL : ((timeoutMs < 250UL) ? 250UL : timeoutMs));
+        ip.p2StarMs = (timeoutMs > 5000UL) ? timeoutMs : 5000UL;
+        ip.flags    = GD_BLKX_RQF_ANY_SID;
+        GdBlkxIsoResult r{};
+        const bool ok = gdBlkxIsotpRequest(ip, txPdu, txLen, rxPdu, rxCap, r);
+        nrc = r.nrc;
+        if (ok && r.status == GD_BLKX_OK) {
+            outRxLen = r.respLen;
+            flashFlightNoteCan(bus, txId, reqSid, 0U);
+            return true;
+        }
+        if (r.status == GD_BLKX_ERR_NRC && rxPdu && rxCap >= 3U) {
+            rxPdu[0] = 0x7FU;
+            rxPdu[1] = reqSid;
+            rxPdu[2] = r.nrc;
+            outRxLen = 3U;
+        }
+        if (outNrc) *outNrc = nrc;
+        flashFlightNoteCan(bus, txId, reqSid, nrc);
+        return false;
+    }
+
+    const bool ok = g_dongle.transceiveHwIsotp(bus, txId, rxId, txPdu, txLen,
+                                               rxPdu, rxCap, outRxLen, timeoutMs, true, &nrc);
+    if (!ok && nrc != 0U && outRxLen == 0U && rxPdu && rxCap >= 3U) {
+        rxPdu[0] = 0x7FU;
+        rxPdu[1] = reqSid;
+        rxPdu[2] = nrc;
+        outRxLen = 3U;
+    }
+    if (outNrc) *outNrc = nrc;
+    flashFlightNoteCan(bus, txId, reqSid, nrc);
+    return ok;
+}
+
+bool unlockModule27Handheld(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t fallbackAlgo,
+                            bool keepaliveCommDisabled = false) {
     char vErr[64] = {};
     (void)secVaultEnsureLoaded(vErr, sizeof(vErr));
+
     uint16_t algo = secVaultLookupChannelAlgo(txId, rxId, 0x01U);
     if (bus == GD_BUS_PBUS_500K && fallbackAlgo != 0U && (txId == 0x245U || algo >= 0xFF00U)) {
-        // Disambiguate P-Bus 03_CIM (0x245 -> 0x0365/0x0345) & ESP (0x243) from I-Bus ACC/DDM (0xFF00/0xFF01)
+        // Disambiguate P-Bus 03_CIM (0x245 -> 0x0365) & ESP (0x243) from I-Bus ACC/DDM (0xFF00/0xFF01)
         algo = fallbackAlgo;
     }
     if (algo == 0U) algo = fallbackAlgo;
 
-    uint8_t rx[64]{};
-    uint16_t rxLen = 0;
-    const uint8_t req10[2] = {0x10U, 0x02U};
-    (void)g_dongle.transceiveHwIsotp(bus, txId, rxId, req10, 2U, rx, sizeof(rx), rxLen, 700U);
+    // Deterministic cold-boot self-test whenever 0x0365 (03_CIM) is requested:
+    // NEVER silently fall back to +0x4444 or 0x0000!
+    if ((algo == 0x0365U || (bus == GD_BUS_PBUS_500K && txId == 0x245U)) &&
+        !secVaultSelfTest0365(vErr, sizeof(vErr))) {
+        toastMsg("SEC VAULT NOT LOADED - CHECK SECURITY ACCESS");
+        return false;
+    }
 
+    // NOTE: NEVER send UDS/KWP 0x10 0x02 (DiagnosticSessionControl) on GMLAN modules
+    // (unsupported on GMW3110 and illegal when 03_CIM is in bootblock mode after $A5 03!).
+    uint8_t rx[64]{};
+    uint16_t rxLen = 0U;
     const uint8_t reqSeed[2] = {0x27U, 0x01U};
     bool gotSeed = false;
-    for (uint8_t r37 = 0U; r37 < 5U; ++r37) {
+
+    for (uint8_t r37 = 0U; r37 < 4U; ++r37) {
         rxLen = 0U;
-        if (g_dongle.transceiveHwIsotp(bus, txId, rxId, reqSeed, 2U, rx, sizeof(rx), rxLen, 900U) &&
-            rxLen >= 4U && rx[0] == 0x67U) {
+        uint8_t nrc = 0U;
+        if (handheldIsotpTransceive(bus, txId, rxId, reqSeed, 2U, rx, sizeof(rx), rxLen, 900U, &nrc) &&
+            rxLen >= 4U && rx[0] == 0x67U && rx[1] == 0x01U) {
             gotSeed = true;
             break;
         }
-        // Wait out GMLAN 10-second power-on / bootblock NRC 0x37 (requiredTimeDelayNotExpired) or 0x21 (busyRepeat)
-        if (rxLen >= 3U && rx[0] == 0x7FU && rx[1] == 0x27U && (rx[2] == 0x37U || rx[2] == 0x21U)) {
-            vTaskDelay(pdMS_TO_TICKS(2600));
+        const uint8_t effNrc = (rxLen >= 3U && rx[0] == 0x7FU && rx[1] == 0x27U) ? rx[2] : nrc;
+        if (effNrc == 0x37U && r37 < 3U) {
+            // NRC 0x37 (requiredTimeDelayNotExpired): hold ignition ON + 2.0 s keepalive for 10.5 s
+            setStatusMsg("SEC DELAY (0x37) - HOLDING IGN ON 10.5S...");
+            flashFlightStep("SEC_DELAY_0x37", 0U, "holding_ign_10s5");
+            const uint32_t tHold0 = millis();
+            uint32_t lastTpMs = tHold0;
+            while ((millis() - tHold0) < 10500UL) {
+                if (keepaliveCommDisabled && (millis() - lastTpMs) >= 2000UL) {
+                    const uint8_t phys3E[8] = {0x01U, 0x3EU, 0, 0, 0, 0, 0, 0};
+                    (void)g_dongle.sendRawCan(bus, txId, phys3E, 8U, false);
+                    lastTpMs = millis();
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            continue;
+        }
+        if (effNrc == 0x21U && r37 < 3U) {
+            vTaskDelay(pdMS_TO_TICKS(1200));
             continue;
         }
         break;
@@ -379,26 +468,65 @@ bool unlockModule27Handheld(uint8_t bus, uint16_t txId, uint16_t rxId, uint16_t 
     if (!gotSeed) {
         return false;
     }
-    const uint16_t seed = (static_cast<uint16_t>(rx[2]) << 8) | rx[3];
+
+    const uint16_t seed = (static_cast<uint16_t>(rx[2]) << 8U) | rx[3];
     if (seed == 0x0000U) return true; // Already unlocked
 
-    uint16_t key = 0;
-    if (!secVaultCalcSeedKey(seed, algo, key, vErr, sizeof(vErr)) && fallbackAlgo != 0U && algo != fallbackAlgo) {
-        if (!secVaultCalcSeedKey(seed, fallbackAlgo, key, vErr, sizeof(vErr))) return false;
+    uint16_t key = 0U;
+    bool keyOk = secVaultCalcSeedKey(seed, algo, key, vErr, sizeof(vErr));
+    if (!keyOk && fallbackAlgo != 0U && algo != fallbackAlgo) {
+        keyOk = secVaultCalcSeedKey(seed, fallbackAlgo, key, vErr, sizeof(vErr));
     }
-    if (key == 0U && txId == 0x245U && bus == GD_BUS_PBUS_500K && algo != 0x0365U) {
-        (void)secVaultCalcSeedKey(seed, 0x0365U, key, vErr, sizeof(vErr));
+    // CRITICAL ANTI-LOCKOUT GUARD: NEVER transmit $27 02 00 00 when vault is unloaded or key fails!
+    if (!keyOk || key == 0x0000U) {
+        toastMsg("SEC VAULT NOT LOADED - CHECK SECURITY ACCESS");
+        return false;
     }
-    const uint8_t reqKey[4] = {0x27U, 0x02U, static_cast<uint8_t>(key >> 8), static_cast<uint8_t>(key & 0xFFU)};
-    return g_dongle.transceiveHwIsotp(bus, txId, rxId, reqKey, 4U, rx, sizeof(rx), rxLen, 900U) &&
-           rxLen >= 2U && rx[0] == 0x67U;
+
+    const uint8_t reqKey[4] = {
+        0x27U, 0x02U,
+        static_cast<uint8_t>(key >> 8U),
+        static_cast<uint8_t>(key & 0xFFU)
+    };
+    uint8_t keyNrc = 0U;
+    const bool unlocked = handheldIsotpTransceive(bus, txId, rxId, reqKey, 4U, rx, sizeof(rx), rxLen, 900U, &keyNrc) &&
+                          rxLen >= 2U && rx[0] == 0x67U && rx[1] == 0x02U;
+    return unlocked;
+}
+
+bool blkxSeedKeyRelayCb(uint16_t algo, uint8_t level, const uint8_t* seed, uint8_t seedLen,
+                        uint8_t* keyOut, uint8_t& keyLen, void* /*ctx*/) {
+    (void)level;
+    keyLen = 0U;
+    if (!seed || seedLen < 2U || !keyOut) return false;
+    char vErr[64] = {};
+    (void)secVaultEnsureLoaded(vErr, sizeof(vErr));
+    const uint16_t effAlgo = (algo != 0U) ? algo : 0x0365U;
+    if (effAlgo == 0x0365U && !secVaultSelfTest0365(vErr, sizeof(vErr))) {
+        return false;
+    }
+    const uint16_t seed16 = (static_cast<uint16_t>(seed[0]) << 8U) | seed[1];
+    if (seed16 == 0x0000U) {
+        keyOut[0] = 0x00U;
+        keyOut[1] = 0x00U;
+        keyLen    = 2U;
+        return true;
+    }
+    uint16_t key16 = 0U;
+    if (!secVaultCalcSeedKey(seed16, effAlgo, key16, vErr, sizeof(vErr)) || key16 == 0x0000U) {
+        return false;
+    }
+    keyOut[0] = static_cast<uint8_t>(key16 >> 8U);
+    keyOut[1] = static_cast<uint8_t>(key16 & 0xFFU);
+    keyLen    = 2U;
+    return true;
 }
 
 bool readAsciiDid(uint8_t bus, uint16_t txId, uint8_t did, char* outBuf, size_t cap) {
     uint8_t rx[64]{};
     uint16_t rxLen = 0;
     const uint8_t req[2] = {0x1AU, did};
-    if (!g_dongle.transceiveHwIsotp(bus, txId, txId + 0x400U, req, 2U, rx, sizeof(rx), rxLen, 600U) ||
+    if (!handheldIsotpTransceive(bus, txId, txId + 0x400U, req, 2U, rx, sizeof(rx), rxLen, 650U) ||
         rxLen < 6U || rx[0] != 0x5AU || rx[1] != did) {
         return false;
     }
@@ -525,33 +653,132 @@ static bool verifyLiveCim12842079PnGateHandheld() {
     return true;
 }
 
+const char* strcasestrLocal(const char* haystack, const char* needle) {
+    if (!haystack || !needle) return nullptr;
+    const size_t nlen = strlen(needle);
+    if (nlen == 0U) return haystack;
+    for (const char* p = haystack; *p; ++p) {
+        if (strncasecmp(p, needle, nlen) == 0) return p;
+    }
+    return nullptr;
+}
+
+bool findChildCaseInsensitiveSd(const char* parentDir, const char* wantLeaf, bool wantDir,
+                                char* outFullPath, size_t outCap) {
+    if (!parentDir || !wantLeaf || !*wantLeaf || !outFullPath || outCap < 4U) return false;
+    fs::File dir = SD_MMC.open(parentDir);
+    if (!dir || !dir.isDirectory()) {
+        if (dir) dir.close();
+        return false;
+    }
+    bool found = false;
+    for (;;) {
+        fs::File ent = dir.openNextFile();
+        if (!ent) break;
+        const bool isDir = ent.isDirectory();
+        const char* rawNm = ent.name();
+        const char* leaf  = rawNm ? strrchr(rawNm, '/') : nullptr;
+        leaf = leaf ? (leaf + 1) : rawNm;
+        if (isDir == wantDir && leaf && strcasecmp(leaf, wantLeaf) == 0) {
+            if (strcmp(parentDir, "/") == 0) {
+                snprintf(outFullPath, outCap, "/%s", leaf);
+            } else {
+                snprintf(outFullPath, outCap, "%s/%s", parentDir, leaf);
+            }
+            found = true;
+            ent.close();
+            break;
+        }
+        ent.close();
+    }
+    dir.close();
+    return found;
+}
+
+bool resolveSdPathCaseInsensitive(const char* requestedPath, char* outResolved, size_t outCap) {
+    if (!requestedPath || !*requestedPath || !outResolved || outCap < 4U) return false;
+    outResolved[0] = '\0';
+    if (!(boardHalSdMounted() || boardHalReprobeSdNow())) return false;
+    if (SD_MMC.exists(requestedPath)) {
+        strncpy(outResolved, requestedPath, outCap - 1U);
+        outResolved[outCap - 1U] = '\0';
+        return true;
+    }
+
+    const char* leaf = strrchr(requestedPath, '/');
+    leaf = leaf ? (leaf + 1) : requestedPath;
+    if (!*leaf) return false;
+
+    // 1. If path points into a non-flasher folder (e.g. /GUNKYstuff/BACKUPS/...), walk its segments case-insensitively
+    if (strcasestrLocal(requestedPath, "FLASHER") == nullptr) {
+        char curDir[128] = "/";
+        char tmp[128] = {};
+        strncpy(tmp, (requestedPath[0] == '/') ? (requestedPath + 1) : requestedPath, sizeof(tmp) - 1U);
+        char* savePtr = nullptr;
+        char* tok = strtok_r(tmp, "/", &savePtr);
+        while (tok != nullptr) {
+            char* nextTok = strtok_r(nullptr, "/", &savePtr);
+            char matched[128] = {};
+            if (!findChildCaseInsensitiveSd(curDir, tok, nextTok != nullptr, matched, sizeof(matched))) {
+                return false;
+            }
+            strncpy(curDir, matched, sizeof(curDir) - 1U);
+            tok = nextTok;
+        }
+        strncpy(outResolved, curDir, outCap - 1U);
+        outResolved[outCap - 1U] = '\0';
+        return true;
+    }
+
+    // 2. Case-insensitive search across /GUNKYstuff/FLASHER/ and /FLASHER/
+    char gunkyDir[64] = {};
+    char flasherDir[96] = {};
+    if (findChildCaseInsensitiveSd("/", "GUNKYstuff", true, gunkyDir, sizeof(gunkyDir)) &&
+        findChildCaseInsensitiveSd(gunkyDir, "FLASHER", true, flasherDir, sizeof(flasherDir))) {
+        if (findChildCaseInsensitiveSd(flasherDir, leaf, false, outResolved, outCap)) {
+            return true;
+        }
+    }
+    if (findChildCaseInsensitiveSd("/", "FLASHER", true, flasherDir, sizeof(flasherDir))) {
+        if (findChildCaseInsensitiveSd(flasherDir, leaf, false, outResolved, outCap)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool readRawSdFile(const char* path, std::vector<uint8_t>& outBytes) {
     outBytes.clear();
-    if (!(boardHalSdMounted() || boardHalReprobeSdNow())) return false;
-    if (!SD_MMC.exists(path)) return false;
-    fs::File f = SD_MMC.open(path, FILE_READ);
+    char resolved[160] = {};
+    if (!resolveSdPathCaseInsensitive(path, resolved, sizeof(resolved))) return false;
+    fs::File f = SD_MMC.open(resolved, FILE_READ);
     if (!f) return false;
     const size_t fsz = f.size();
     if (fsz == 0U || fsz > 1024UL * 1024UL) {
         f.close();
         return false;
     }
-    outBytes.resize(fsz);
-    const size_t got = boardHalSdReadChunked(f, outBytes.data(), fsz);
-    f.close();
-    if (got != fsz) {
-        outBytes.clear();
+    uint8_t* psBuf = static_cast<uint8_t*>(heap_caps_malloc(fsz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!psBuf) psBuf = static_cast<uint8_t*>(heap_caps_malloc(fsz, MALLOC_CAP_8BIT));
+    if (!psBuf) {
+        f.close();
         return false;
     }
-    return true;
+    const size_t got = boardHalSdReadChunked(f, psBuf, fsz);
+    f.close();
+    if (got == fsz) {
+        outBytes.assign(psBuf, psBuf + fsz);
+    }
+    heap_caps_free(psBuf);
+    return got == fsz;
 }
 
-// Extract matching entry from /GUNKYstuff/FLASHER/<zipName> into PSRAM vector using ESP32 ROM miniz
+// Extract matching entry from /GUNKYstuff/FLASHER/<zipName> or /FLASHER/<zipName> into PSRAM using ESP32 miniz
 bool extractZipEntryFromSd(const char* zipPath, const char* matchSub, std::vector<uint8_t>& outBytes) {
     outBytes.clear();
-    if (!(boardHalSdMounted() || boardHalReprobeSdNow())) return false;
-    if (!SD_MMC.exists(zipPath)) return false;
-    fs::File f = SD_MMC.open(zipPath, FILE_READ);
+    char resolved[160] = {};
+    if (!resolveSdPathCaseInsensitive(zipPath, resolved, sizeof(resolved))) return false;
+    fs::File f = SD_MMC.open(resolved, FILE_READ);
     if (!f) return false;
     const size_t fsz = f.size();
     if (fsz < 30U || fsz > 4UL * 1024UL * 1024UL) { f.close(); return false; }
@@ -585,20 +812,27 @@ bool extractZipEntryFromSd(const char* zipPath, const char* matchSub, std::vecto
         memcpy(nameBuf, &rawZip[pos + 30U], copyN);
         nameBuf[copyN] = '\0';
 
-        if (strstr(nameBuf, matchSub) != nullptr && uncompSz > 0U && uncompSz <= 512UL * 1024UL) {
+        if (strcasestrLocal(nameBuf, matchSub) != nullptr && uncompSz > 0U && uncompSz <= 512UL * 1024UL) {
             if (method == 0U && compSz == uncompSz) {
                 outBytes.assign(&rawZip[dataOff], &rawZip[dataOff + uncompSz]);
                 found = true;
                 break;
             } else if (method == 8U) {
-                outBytes.resize(uncompSz);
-                const size_t dec = lgfx_tinfl_decompress_mem_to_mem(
-                    outBytes.data(), uncompSz, &rawZip[dataOff], compSz, 0);
-                if (dec == uncompSz) {
-                    found = true;
-                    break;
+                uint8_t* decBuf = static_cast<uint8_t*>(
+                    heap_caps_malloc(uncompSz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (!decBuf) {
+                    decBuf = static_cast<uint8_t*>(heap_caps_malloc(uncompSz, MALLOC_CAP_8BIT));
                 }
-                outBytes.clear();
+                if (decBuf) {
+                    const size_t dec = lgfx_tinfl_decompress_mem_to_mem(
+                        decBuf, uncompSz, &rawZip[dataOff], compSz, 0);
+                    if (dec == uncompSz) {
+                        outBytes.assign(decBuf, decBuf + uncompSz);
+                        found = true;
+                    }
+                    heap_caps_free(decBuf);
+                    if (found) break;
+                }
             }
         }
         pos = dataOff + compSz;
@@ -607,90 +841,258 @@ bool extractZipEntryFromSd(const char* zipPath, const char* matchSub, std::vecto
     return found;
 }
 
+void sendFunctionalPbusSf(uint8_t sid, uint8_t sub = 0U, bool hasSub = false) {
+    // GMLAN 0x101 functional Single Frame: byte 0 MUST be 0xFE (all-nodes extended address)!
+    const uint8_t fExt[8] = {0xFEU, hasSub ? 0x02U : 0x01U, sid, sub, 0, 0, 0, 0};
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x101UL, fExt, 8U, false);
+}
+
+void sendFunctionalIbusSf(uint8_t sid, uint8_t sub = 0U, bool hasSub = false) {
+    const uint8_t fExt[8] = {0xFEU, hasSub ? 0x02U : 0x01U, sid, sub, 0, 0, 0, 0};
+    (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, fExt, 8U, false);
+}
+
+void restoreNormalComm3x(uint8_t bus, uint16_t physTxId) {
+    const uint8_t f20Ext[8] = {0xFEU, 0x01U, 0x20U, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+        (void)g_dongle.sendRawCan(bus, 0x101UL, f20Ext, 8U, false);
+        vTaskDelay(pdMS_TO_TICKS(60));
+    }
+    if (physTxId != 0U) {
+        const uint8_t phys20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
+        (void)g_dongle.sendRawCan(bus, physTxId, phys20, 8U, false);
+    }
+}
+
+struct HandheldStageProgCtx {
+    const char* modLabel;
+    uint32_t    totalPayloadBytes;
+    uint32_t    loaderBytes;
+};
+
+void blkxStageProgressCb(uint8_t state, uint8_t step, uint32_t doneBytes,
+                         uint32_t totalBytes, bool linkAlive, const char* msg, void* rawCtx) {
+    const auto* ctx = static_cast<const HandheldStageProgCtx*>(rawCtx);
+    char line[64] = {};
+    if (state == GD_BLKX_JS_STAGING) {
+        const uint32_t kb  = (totalBytes + 1023UL) / 1024UL;
+        const uint32_t pct = (totalBytes > 0U) ? static_cast<uint32_t>((static_cast<uint64_t>(doneBytes) * 100ULL) / totalBytes) : 0U;
+        snprintf(line, sizeof(line), "3/6 STAGING %luKB TO C6 %lu%%...",
+                 static_cast<unsigned long>(kb), static_cast<unsigned long>(pct));
+        setStatusMsg(line);
+        flashFlightStep("3/6_STAGE_C6", doneBytes, line);
+        return;
+    }
+    if (!linkAlive) {
+        snprintf(line, sizeof(line), "C6 AUTONOMOUS FLASH (%s)...", msg ? msg : "HOLD");
+        setStatusMsg(line);
+        flashFlightStep("C6_AUTONOMOUS", doneBytes, line);
+        return;
+    }
+    if (msg && strcmp(msg, "sec_delay_0x37_10s5") == 0) {
+        setStatusMsg("SEC DELAY (0x37) - HOLDING IGN ON 10.5S...");
+        flashFlightStep("4/6_SEC_0x37", doneBytes, "holding_ign_10s5");
+        return;
+    }
+    if (state == GD_BLKX_JS_WAIT_KEY || (doneBytes == 0U && step <= 8U)) {
+        setStatusMsg("4/6 BOOT $27 UNLOCK...");
+        flashFlightStep("4/6_BOOT_27", 0U, msg);
+        return;
+    }
+    const uint32_t ldrB = ctx ? ctx->loaderBytes : 867UL;
+    if (doneBytes <= ldrB) {
+        setStatusMsg("5/6 ERASING 0x0D0000...");
+        flashFlightStep("5/6_ERASE", doneBytes, msg);
+        return;
+    }
+    const uint32_t appDone = doneBytes - ldrB;
+    const uint32_t appTot  = (totalBytes > ldrB) ? (totalBytes - ldrB)
+                           : ((ctx && ctx->totalPayloadBytes > ldrB) ? (ctx->totalPayloadBytes - ldrB) : 1UL);
+    uint32_t pct = static_cast<uint32_t>((static_cast<uint64_t>(appDone) * 100ULL) / appTot);
+    if (pct > 100U) pct = 100U;
+    snprintf(line, sizeof(line), "6/6 FLASHING %lu%%...", static_cast<unsigned long>(pct));
+    setStatusMsg(line);
+    flashFlightStep("6/6_FLASH_36", appDone, line);
+}
+
 bool streamIbusGbfModule(uint16_t txId, uint16_t chunkBytes, bool postAeF0,
                          const std::vector<uint8_t>& drvGbf,
                          const std::vector<uint8_t>& appGbf) {
+    if (drvGbf.size() <= 20U || appGbf.size() <= 20U) return false;
+    const uint32_t drvLen = static_cast<uint32_t>(drvGbf.size() - 20U);
+    const uint32_t appLen = static_cast<uint32_t>(appGbf.size() - 20U);
+    const uint16_t rxId   = txId + 0x400U;
+
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
+
+    // 1. Prefer autonomous 4 MB C6 blkx_stage GDJ2 stage-to-flash (works over BOTH USB-C and paired BLE!)
+    char stgErr[64] = {};
+    if (gdBlkxEnsureStageFlashReady(stgErr, sizeof(stgErr))) {
+        const uint32_t imgCap = 4096UL + drvLen + appLen;
+        uint8_t* imgBuf = static_cast<uint8_t*>(heap_caps_malloc(imgCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!imgBuf) imgBuf = static_cast<uint8_t*>(heap_caps_malloc(imgCap, MALLOC_CAP_8BIT));
+        if (!imgBuf) {
+            toastMsg("PSRAM OOM BUILDING I-BUS STAGE IMAGE");
+            return false;
+        }
+
+        Gdj2Builder jb(imgBuf, imgCap);
+        jb.header(GD_BUS_IBUS_SWCAN, txId, rxId, 0x101U, 2000U, 80U,
+                  static_cast<uint8_t>(GDJ_HF_RESTORE_ON_FAIL | (explicitBench ? GDJ_HF_BENCH_OVERRIDE : 0U)),
+                  10700U, 0x00U);
+        const uint32_t offDrv = jb.addBlob32(drvGbf.data() + 20U, drvLen);
+        const uint32_t offApp = jb.addBlob32(appGbf.data() + 20U, appLen);
+
+        jb.opHvwu(5U, 160U);
+        const uint8_t sf3E[1] = {0x3EU};
+        const uint8_t sf28[1] = {0x28U};
+        jb.opFuncSf(sf3E, 1U);
+        jb.opDrain(30U);
+        jb.opFuncSf(sf28, 1U);
+        jb.opDrain(80U);
+
+        // Physical $A5 01 -> 0xE5 -> physical [02 A5 03] (tolerated if module is already in boot mode)
+        const uint8_t a501[2] = {0xA5U, 0x01U};
+        const uint8_t a503[2] = {0xA5U, 0x03U};
+        jb.opIsotp(GDJ_IF_ALLOW_FAIL, 0xE5U, 1500U, 3000UL, a501, 2U);
+        jb.opIsotp(static_cast<uint8_t>(GDJ_IF_SEND_ONLY | GDJ_IF_ALLOW_FAIL), 0U, 100U, 100UL, a503, 2U);
+        jb.opDrain(350U);
+
+        jb.opTp(true);
+        jb.opSec27(0x01U, 0xFF00U, 0U);
+        jb.opCommitPoint();
+
+        uint8_t r34Drv[6] = {0x34U, 0x00U, 0, 0, 0, 0};
+        putBe32(&r34Drv[2], drvLen);
+        jb.opIsotp(0U, 0x74U, 2500U, 20000UL, r34Drv, 6U);
+        jb.opUpload32NoAddr(0x80U, chunkBytes, offDrv, drvLen, 0x76U, 3000U, 12000UL);
+
+        uint8_t r34App[6] = {0x34U, 0x00U, 0, 0, 0, 0};
+        putBe32(&r34App[2], appLen);
+        jb.opIsotp(0U, 0x74U, 3000U, 45000UL, r34App, 6U);
+        jb.opUpload32NoAddr(0x80U, chunkBytes, offApp, appLen, 0x76U, 4500U, 15000UL);
+
+        if (postAeF0) {
+            const uint8_t aeF0[2] = {0xAEU, 0xF0U};
+            jb.opIsotp(GDJ_IF_ALLOW_FAIL, 0xEEU, 1200U, 3000UL, aeF0, 2U);
+        }
+        jb.opRestore(60U);
+
+        const uint32_t imgLen = jb.finish32();
+        if (imgLen == 0U || !jb.ok()) {
+            heap_caps_free(imgBuf);
+            toastMsg("I-BUS GDJ2 SCRIPT BUILD FAILED");
+            return false;
+        }
+
+        HandheldStageProgCtx pctx{"IBUS", drvLen + appLen, drvLen};
+        GdBlkxJobResult jres{};
+        char runErr[64] = {};
+        const bool ok = gdBlkxRunStageJobV2(GD_BLKX_JOB_IBUS_GBF_FLASH, imgBuf, imgLen,
+                                            explicitBench, 10700U,
+                                            blkxSeedKeyRelayCb, nullptr, 360000UL,
+                                            jres, blkxStageProgressCb, &pctx,
+                                            runErr, sizeof(runErr));
+        heap_caps_free(imgBuf);
+        if (!ok) {
+            flashFlightNoteCan(GD_BUS_IBUS_SWCAN, txId, jres.failOp, jres.nrc);
+            toastMsg(runErr[0] ? runErr : "I-BUS STAGED FLASH FAILED");
+        }
+        return ok;
+    }
+
+    // 2. Legacy wired USB-C direct fallback (only if dongle lacks 4 MB blkx_stage partition)
     if (!g_dongle.isUsbConnected()) {
-        toastMsg("WIRED USB-C REQUIRED FOR FLASHING");
+        toastMsg(stgErr[0] ? stgErr : "UPGRADE C6 FW FOR BLE STAGED FLASH");
         return false;
     }
-    const uint16_t rxId = txId + 0x400U;
     (void)g_dongle.pulseHvwu(160U);
     (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, true);
 
-    const uint8_t f3E[8] = {0x01U, 0x3EU, 0, 0, 0, 0, 0, 0};
-    const uint8_t f28[8] = {0x01U, 0x28U, 0, 0, 0, 0, 0, 0};
-    (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f3E, 8U, false);
+    sendFunctionalIbusSf(0x3EU);
     vTaskDelay(pdMS_TO_TICKS(30));
-    (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f28, 8U, false);
+    sendFunctionalIbusSf(0x28U);
     vTaskDelay(pdMS_TO_TICKS(80));
 
     uint8_t rx[64]{};
     uint16_t rxLen = 0;
     const uint8_t a5Req[2] = {0xA5U, 0x01U};
-    if (g_dongle.transceiveHwIsotp(GD_BUS_IBUS_SWCAN, txId, rxId, a5Req, 2U, rx, sizeof(rx), rxLen, 1500U) &&
+    if (handheldIsotpTransceive(GD_BUS_IBUS_SWCAN, txId, rxId, a5Req, 2U, rx, sizeof(rx), rxLen, 1500U) &&
         rxLen >= 1U && rx[0] == 0xE5U) {
         const uint8_t a5Go[8] = {0x02U, 0xA5U, 0x03U, 0, 0, 0, 0, 0};
         (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, txId, a5Go, 8U, false);
         vTaskDelay(pdMS_TO_TICKS(350));
     }
 
-    if (!unlockModule27Handheld(GD_BUS_IBUS_SWCAN, txId, rxId, 0xFF00U)) {
-        const uint8_t f20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
-        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f20, 8U, false);
+    if (!unlockModule27Handheld(GD_BUS_IBUS_SWCAN, txId, rxId, 0xFF00U, true)) {
+        restoreNormalComm3x(GD_BUS_IBUS_SWCAN, txId);
         return false;
     }
+
+    uint32_t lastTpMs = millis();
+    auto pumpIdleTp = [&]() {
+        if ((millis() - lastTpMs) >= 2000UL) {
+            const uint8_t phys3E[8] = {0x01U, 0x3EU, 0, 0, 0, 0, 0, 0};
+            (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, txId, phys3E, 8U, false);
+            lastTpMs = millis();
+        }
+    };
 
     auto streamOne = [&](const std::vector<uint8_t>& gbf, const char* tag) -> bool {
         if (gbf.size() <= 20U) return false;
         const size_t total = gbf.size() - 20U;
-        const uint8_t r34[6] = {0x34U, 0x00U,
-                                static_cast<uint8_t>((total >> 24) & 0xFFU),
-                                static_cast<uint8_t>((total >> 16) & 0xFFU),
-                                static_cast<uint8_t>((total >> 8)  & 0xFFU),
-                                static_cast<uint8_t>(total & 0xFFU)};
-        if (!g_dongle.transceiveHwIsotp(GD_BUS_IBUS_SWCAN, txId, rxId, r34, 6U, rx, sizeof(rx), rxLen, 12000U) ||
+        uint8_t r34[6] = {0x34U, 0x00U, 0, 0, 0, 0};
+        putBe32(&r34[2], static_cast<uint32_t>(total));
+        if (!handheldIsotpTransceive(GD_BUS_IBUS_SWCAN, txId, rxId, r34, 6U, rx, sizeof(rx), rxLen, 25000U) ||
             rxLen < 1U || rx[0] != 0x74U) {
             return false;
         }
+        lastTpMs = millis();
         std::vector<uint8_t> pdu(2U + chunkBytes);
         size_t off = 0;
         while (off < total) {
+            pumpIdleTp();
             const size_t rem = total - off;
             const size_t n   = (rem > chunkBytes) ? chunkBytes : rem;
             const bool last  = (off + n >= total);
             pdu[0] = 0x36U;
             pdu[1] = last ? 0x80U : 0x00U;
             memcpy(&pdu[2], &gbf[20U + off], n);
-            if (!g_dongle.transceiveHwIsotp(GD_BUS_IBUS_SWCAN, txId, rxId,
-                                            pdu.data(), static_cast<uint16_t>(2U + n),
-                                            rx, sizeof(rx), rxLen, 8000U) ||
+            if (!handheldIsotpTransceive(GD_BUS_IBUS_SWCAN, txId, rxId,
+                                         pdu.data(), static_cast<uint16_t>(2U + n),
+                                         rx, sizeof(rx), rxLen, 8000U) ||
                 rxLen < 1U || rx[0] != 0x76U) {
                 return false;
             }
+            lastTpMs = millis();
             off += n;
             char pmsg[64];
-            snprintf(pmsg, sizeof(pmsg), "%s %u%%", tag, static_cast<unsigned>((off * 100U) / total));
+            snprintf(pmsg, sizeof(pmsg), "6/6 FLASHING %s %u%%...", tag, static_cast<unsigned>((off * 100U) / total));
             setStatusMsg(pmsg);
+            flashFlightStep("6/6_IBUS_36", static_cast<uint32_t>(off), pmsg);
         }
         return true;
     };
 
     if (!streamOne(drvGbf, "DRV") || !streamOne(appGbf, "APP")) {
-        const uint8_t f20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
-        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f20, 8U, false);
+        restoreNormalComm3x(GD_BUS_IBUS_SWCAN, txId);
         return false;
     }
     if (postAeF0) {
         const uint8_t aeF0[2] = {0xAEU, 0xF0U};
-        (void)g_dongle.transceiveHwIsotp(GD_BUS_IBUS_SWCAN, txId, rxId, aeF0, 2U, rx, sizeof(rx), rxLen, 1200U);
+        (void)handheldIsotpTransceive(GD_BUS_IBUS_SWCAN, txId, rxId, aeF0, 2U, rx, sizeof(rx), rxLen, 1200U);
     }
+    restoreNormalComm3x(GD_BUS_IBUS_SWCAN, txId);
     return true;
 }
 
 // Read live 24-bit M16C virtual $23 slice (0x200000..0x20001A or 0x100400..0x1017FF), stripping 4-byte [0x63, A2, A1, A0] echo!
+// Enforces >= 12 ms GMLAN P3_client gap between $23 slices with 1 automatic 30 ms retry on transient timeout.
 bool readCim23SlicePbus(uint32_t addr24, uint8_t sz, uint8_t* outData) {
     if (sz == 0U || sz > 27U || !outData) return false;
+    static int64_t s_last23RxUs = 0;
     const uint8_t req[6] = {
         0x23U,
         static_cast<uint8_t>((addr24 >> 16U) & 0xFFU),
@@ -699,14 +1101,26 @@ bool readCim23SlicePbus(uint32_t addr24, uint8_t sz, uint8_t* outData) {
         0x00U,
         sz
     };
-    uint8_t rx[48]{};
-    uint16_t rxLen = 0U;
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, req, 6U, rx, sizeof(rx), rxLen, 750U)) {
-        return false;
-    }
-    if (rxLen >= static_cast<uint16_t>(sz + 4U) && rx[0] == 0x63U) {
-        memcpy(outData, &rx[4], sz);
-        return true;
+    for (uint8_t attempt = 0U; attempt < 2U; ++attempt) {
+        if (s_last23RxUs != 0) {
+            const int64_t dtUs = esp_timer_get_time() - s_last23RxUs;
+            if (dtUs >= 0 && dtUs < 12000LL) {
+                const uint32_t waitMs = static_cast<uint32_t>((12000LL - dtUs + 999LL) / 1000LL);
+                vTaskDelay(pdMS_TO_TICKS((waitMs > 0U) ? waitMs : 1U));
+            }
+        }
+        uint8_t rx[48]{};
+        uint16_t rxLen = 0U;
+        const bool ok = handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                                req, 6U, rx, sizeof(rx), rxLen, 750U);
+        s_last23RxUs = esp_timer_get_time();
+        if (ok && rxLen >= static_cast<uint16_t>(sz + 4U) && rx[0] == 0x63U) {
+            memcpy(outData, &rx[4], sz);
+            return true;
+        }
+        if (attempt == 0U) {
+            vTaskDelay(pdMS_TO_TICKS(30)); // 1 automatic 30 ms retry on transient timeout
+        }
     }
     return false;
 }
@@ -717,12 +1131,12 @@ bool readLiveCim512AndSaveBackup(char outVin[18],
                                  Cim93Lc66::Report& outRep,
                                  char* outSavedPath,
                                  size_t pathCap) {
-    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
     uint8_t rx[64]{};
     uint16_t rxLen = 0U;
     memset(outVin, 0, 18U);
     const uint8_t reqVin[2] = {0x1AU, 0x90U};
-    if (g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqVin, 2U, rx, sizeof(rx), rxLen, 700U) &&
+    if (handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqVin, 2U, rx, sizeof(rx), rxLen, 700U) &&
         rxLen >= 19U && rx[0] == 0x5AU) {
         for (size_t i = 0U; i < 17U; ++i) {
             const char c = static_cast<char>(rx[2U + i]);
@@ -731,15 +1145,18 @@ bool readLiveCim512AndSaveBackup(char outVin[18],
         outVin[17] = '\0';
     }
 
-    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U)) {
-        if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0345U)) {
-            return false;
-        }
+    // Known NG9-3 M16C CIM -> 0x0365 ONLY (never fire a second wrong-algo 0x0345 $27 02 attempt!)
+    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U, false)) {
+        return false;
     }
 
     uint8_t hdr27[27]{};
     const bool gotHdr = readCim23SlicePbus(0x200000UL, 27U, hdr27) ||
                         readCim23SlicePbus(0x1012B9UL, 27U, hdr27);
+    if (!gotHdr) {
+        return false; // NEVER save an incomplete/headerless 512 B buffer!
+    }
+
     uint8_t shadow275[275]{};
     uint16_t off = 0U;
     while (off < 275U) {
@@ -749,9 +1166,12 @@ bool readLiveCim512AndSaveBackup(char outVin[18],
         }
         off = static_cast<uint16_t>(off + chunk);
     }
+    if (off != 275U) {
+        return false;
+    }
 
-    if (!Cim93Lc66::assembleFromLive23(gotHdr ? hdr27 : nullptr, gotHdr ? 27U : 0U,
-                                       shadow275, outPlain512, outRep)) {
+    if (!Cim93Lc66::assembleFromLive23(hdr27, 27U, shadow275, outPlain512, outRep) ||
+        outRep.validCrcs24 < Cim93Lc66::MIN_VALID_CRCS) {
         return false;
     }
     if (outRep.vin[0] && strlen(outRep.vin) == 17U) {
@@ -760,11 +1180,11 @@ bool readLiveCim512AndSaveBackup(char outVin[18],
         strcpy(outVin, "UNKNOWNVIN");
     }
 
-    // 1. Save read-only 512 B backup to /GUNKYstuff/BACKUPS/CIM_<VIN>_93LC66A.bin on SD
+    // 1. Save read-only 512 B backup to /GUNKYstuff/BACKUPS/CIM_<VIN>_93LC66A.bin on MicroSD when present
     bool sdSaved = false;
     char bakPath[96]{};
     snprintf(bakPath, sizeof(bakPath), "/GUNKYstuff/BACKUPS/CIM_%s_93LC66A.bin", outVin);
-    if (boardHalEnsureSd() && SD_MMC.cardType() != CARD_NONE) {
+    if ((boardHalSdMounted() || boardHalReprobeSdNow()) && SD_MMC.cardType() != CARD_NONE) {
         if (!SD_MMC.exists("/GUNKYstuff"))         (void)SD_MMC.mkdir("/GUNKYstuff");
         if (!SD_MMC.exists("/GUNKYstuff/BACKUPS")) (void)SD_MMC.mkdir("/GUNKYstuff/BACKUPS");
         fs::File bf = SD_MMC.open(bakPath, FILE_WRITE);
@@ -776,7 +1196,8 @@ bool readLiveCim512AndSaveBackup(char outVin[18],
         }
     }
 
-    // 2. Also save unique internal SPIFFS + /CIM_BACKUPS copy AND auto-append VIN + 6B ISK to /GUNKYstuff/ISK_VAULT/known_isks.json!
+    // 2. Always save unique internal SPIFFS copy (succeeds even with zero MicroSD card inserted!)
+    //    AND auto-append VIN + 6B ISK to /GUNKYstuff/ISK_VAULT/known_isks.json when SD is mounted.
     char altPath[128]{};
     const bool spiffsOrSdOk = backupStoreSaveUniqueCimEeprom(outVin, outPlain512, nullptr, altPath, sizeof(altPath), nullptr);
     (void)iskVaultUpsertFrom512(outVin, outPlain512, 512U, "CIM_93LC66A_BIN");
@@ -794,12 +1215,12 @@ bool readLive5IskSlotsFromCim(Cim5IskSlot outSlots4[4]) {
     uint16_t rxLen = 0U;
     const uint8_t rF8[2] = {0x1AU, kGunk5IskDidLo};
     const uint8_t rF9[2] = {0x1AU, kGunk5IskDidHi};
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, rF8, 2U, rx, sizeof(rx), rxLen, 650U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, rF8, 2U, rx, sizeof(rx), rxLen, 650U) ||
         rxLen < 22U || rx[0] != 0x5AU || rx[1] != kGunk5IskDidLo) {
         return false;
     }
     memcpy(&outSlots4[0], &rx[2], 20U);
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, rF9, 2U, rx, sizeof(rx), rxLen, 650U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, rF9, 2U, rx, sizeof(rx), rxLen, 650U) ||
         rxLen < 22U || rx[0] != 0x5AU || rx[1] != kGunk5IskDidHi) {
         return false;
     }
@@ -812,7 +1233,7 @@ bool loadCimLoaderAndStockAppFromSd(std::vector<uint8_t>& outLoader867,
     outLoader867.clear();
     outStock179k.clear();
 
-    // 1. Prefer direct /GUNKYstuff/FLASHER/01_MOD6186_12842079AA.gbf + 02_MOD749_12789509AA.gbf on SD
+    // 1. Case-insensitive search across /GUNKYstuff/FLASHER/ and /FLASHER/ for raw .gbf files
     std::vector<uint8_t> rawApp, rawLdr;
     if (readRawSdFile("/GUNKYstuff/FLASHER/01_MOD6186_12842079AA.gbf", rawApp)) {
         uint8_t hdr20[20]{};
@@ -823,7 +1244,7 @@ bool loadCimLoaderAndStockAppFromSd(std::vector<uint8_t>& outLoader867,
         (void)cim_patches::extractCimMod749Loader867(rawLdr, outLoader867);
     }
 
-    // 2. Fallback to /GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip if needed
+    // 2. Case-insensitive fallback to SAAB_CIM_ECU6187_12842079_2006-2011.zip in /GUNKYstuff/FLASHER/ or /FLASHER/
     if (outStock179k.empty() &&
         extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip", "01_MOD6186", rawApp)) {
         uint8_t hdr20[20]{};
@@ -843,46 +1264,64 @@ bool ensureCim512BackupAndKeyGateHandheld(char outVin[18]) {
     if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return false; }
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
-    if (!g_dongle.isUsbConnected()) {
-        toastMsg("WIRED USB-C REQUIRED (ABORTED OVER BLE)");
+    char linkErr[64] = {};
+    if (!g_dongle.isUsbConnected() && !gdBlkxEnsureStageFlashReady(linkErr, sizeof(linkErr))) {
+        toastMsg(linkErr[0] ? linkErr : "CONNECT USB-C OR STAGING-CAPABLE BLE");
         return false;
     }
-    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen;
+    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
     if (!explicitBench && (ls.vbatMv < 10700U)) {
         toastMsg("CIM REQUIRES VBAT >= 10.7V + MAINTAINER");
         return false;
     }
     if (!s_v25.tenderConfirmed) {
-        toastMsg("ARM 12V MAINTAINER & USB-C GATE FIRST");
+        toastMsg("ARM 12V MAINTAINER & AUTO-BACKUP FIRST");
         return false;
     }
 
-    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
     uint8_t rx[64]{};
     uint16_t rxLen = 0U;
 
-    // Require authenticated Hitag2 key in ISM before modifying 03_CIM (unless isolated bench mode)
+    // Require authenticated Hitag2 key in ISM before modifying 03_CIM (unless isolated bench mode).
+    // Query $1A 0x45 (all payload bytes), $1A 0x10, $1A 0x54, AND live P-Bus ignition independently!
     if (!explicitBench) {
-        bool keyValid = false;
+        bool keyFrom45 = false;
         const uint8_t reqKey45[2] = {0x1AU, 0x45U};
-        const uint8_t reqKey10[2] = {0x1AU, 0x10U};
-        if (g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqKey45, 2U, rx, sizeof(rx), rxLen, 700U) &&
-            rxLen >= 3U && rx[0] == 0x5AU) {
-            keyValid = (rx[2] != 0x00U) || ls.ignKeyOn;
-        } else if (g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqKey10, 2U, rx, sizeof(rx), rxLen, 700U) &&
-                   rxLen >= 3U && rx[0] == 0x5AU) {
-            keyValid = ((rx[2] & 0x01U) != 0U) || ls.ignKeyOn;
-        } else {
-            keyValid = ls.ignKeyOn;
+        if (handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqKey45, 2U, rx, sizeof(rx), rxLen, 700U) &&
+            rxLen >= 3U && rx[0] == 0x5AU && rx[1] == 0x45U) {
+            for (uint16_t k = 2U; k < rxLen; ++k) {
+                if (rx[k] != 0x00U) { keyFrom45 = true; break; }
+            }
         }
-        if (!keyValid) {
+
+        bool keyFrom10 = false;
+        const uint8_t reqKey10[2] = {0x1AU, 0x10U};
+        if (handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqKey10, 2U, rx, sizeof(rx), rxLen, 700U) &&
+            rxLen >= 3U && rx[0] == 0x5AU && rx[1] == 0x10U) {
+            if ((rx[2] & 0x01U) != 0U || (rxLen >= 4U && (rx[3] & 0x0FU) != 0U)) {
+                keyFrom10 = true;
+            }
+        }
+
+        bool keyFrom54 = false;
+        const uint8_t reqKey54[2] = {0x1AU, 0x54U};
+        if (handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqKey54, 2U, rx, sizeof(rx), rxLen, 550U) &&
+            rxLen >= 3U && rx[0] == 0x5AU && rx[1] == 0x54U) {
+            if ((rx[2] & 0x1FU) != 0U) keyFrom54 = true;
+        }
+
+        g_dongle.getLiveState(ls);
+        const bool keyFromBus = ls.ignKeyOn || (ls.ign060Word != 0U);
+        if (!(keyFrom45 || keyFrom10 || keyFrom54 || keyFromBus)) {
             toastMsg("INSERT AUTHENTICATED KEY IN ISM FIRST");
             return false;
         }
     }
 
-    // Mandatory read-only 512 B 93LC66A backup -> /GUNKYstuff/BACKUPS/CIM_<VIN>_93LC66A.bin + known_isks.json BEFORE $28/$A5!
-    setStatusMsg("Backing up 512B 93LC66A -> SD...");
+    // Mandatory read-only 512 B 93LC66A backup -> SPIFFS (+ SD /GUNKYstuff/BACKUPS/ when mounted) BEFORE $28/$A5!
+    setStatusMsg("2/6 READING 512B 93LC66A BACKUP...");
+    flashFlightStep("2/6_BACKUP_93LC66", 0U, "reading_23_slices");
     uint8_t plain512[512]{};
     Cim93Lc66::Report rep{};
     char savedPath[128]{};
@@ -890,20 +1329,19 @@ bool ensureCim512BackupAndKeyGateHandheld(char outVin[18]) {
         toastMsg("ABORTED: 512B 93LC66A BACKUP FAILED");
         return false;
     }
+    setStatusMsg("2/6 93LC66A BACKUP OK");
+    flashFlightStep("2/6_BACKUP_OK", 512U, savedPath);
     return true;
 }
 
-void sendFunctionalPbusSf(uint8_t sid, uint8_t sub = 0U, bool hasSub = false) {
-    uint8_t fExt[8] = {0xFEU, hasSub ? 0x02U : 0x01U, sid, sub, 0, 0, 0, 0};
-    uint8_t fStd[8] = {hasSub ? 0x02U : 0x01U, sid, sub, 0, 0, 0, 0, 0};
-    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x101UL, fExt, 8U, false);
-    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x101UL, fStd, 8U, false);
-}
-
 bool flashOnePassCimHandheld() {
+    flashFlightStep("1/6_VERIFY_PN", 0U, "checking_12842079_did");
     if (!verifyLiveCim12842079PnGateHandheld()) {
         return false;
     }
+    setStatusMsg("1/6 $1A CIM OK");
+    flashFlightStep("1/6_CIM_OK", 0U, "pn_verified");
+
     char vinBuf[18]{};
     if (!ensureCim512BackupAndKeyGateHandheld(vinBuf)) {
         return false;
@@ -915,7 +1353,16 @@ bool flashOnePassCimHandheld() {
         return false;
     }
 
-    // Preserve existing secondary 5-ISK slots if CIM is already Gunked with populated slots; otherwise canonical Default Gunk (SHA-256 0e72a4ea...)
+    // Verify cold-boot 0x0365 security table availability & deterministic self-test BEFORE building/staging!
+    {
+        char vErr[64] = {};
+        if (!secVaultSelfTest0365(vErr, sizeof(vErr))) {
+            toastMsg("SEC VAULT NOT LOADED - CHECK SECURITY ACCESS");
+            return false;
+        }
+    }
+
+    // Preserve existing secondary 5-ISK slots if CIM is already Gunked with populated slots
     Cim5IskSlot liveSlots[4]{};
     bool hasPopulatedLive5Isk = false;
     if (readLive5IskSlotsFromCim(liveSlots)) {
@@ -958,92 +1405,221 @@ bool flashOnePassCimHandheld() {
         return false;
     }
 
-    // 1. Enter GMLAN programming session (matching SPS 44586_cim_12842079aa & studio_cim.cpp)
-    setStatusMsg("Entering CIM programming mode...");
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
+
+    // -------------------------------------------------------------------------
+    // Primary Path: Stage entire 181 KB GDJ2 job into C6 4 MB blkx_stage NOR flash
+    // (CRC-32 + SHA-256 verified BEFORE any CAN TX; autonomous across BLE/USB drops!)
+    // -------------------------------------------------------------------------
+    char stgErr[64] = {};
+    if (gdBlkxEnsureStageFlashReady(stgErr, sizeof(stgErr))) {
+        setStatusMsg("3/6 STAGING 181KB TO C6...");
+        flashFlightStep("3/6_STAGE_C6", 0U, "building_gdj2");
+
+        const uint32_t imgCap = 4096UL + static_cast<uint32_t>(loader867.size() + patched179k.size());
+        uint8_t* imgBuf = static_cast<uint8_t*>(heap_caps_malloc(imgCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!imgBuf) imgBuf = static_cast<uint8_t*>(heap_caps_malloc(imgCap, MALLOC_CAP_8BIT));
+        if (!imgBuf) {
+            toastMsg("PSRAM OOM BUILDING CIM GDJ2 IMAGE");
+            return false;
+        }
+
+        Gdj2Builder jb(imgBuf, imgCap);
+        jb.header(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x101U, 2000U, 80U,
+                  static_cast<uint8_t>(GDJ_HF_RESTORE_ON_FAIL | (explicitBench ? GDJ_HF_BENCH_OVERRIDE : 0U)),
+                  10700U, 0x00U);
+        const uint32_t offLdr = jb.addBlob32(loader867.data(), static_cast<uint32_t>(loader867.size()));
+        const uint32_t offApp = jb.addBlob32(patched179k.data(), static_cast<uint32_t>(patched179k.size()));
+
+        const uint8_t sf3E[1] = {0x3EU};
+        const uint8_t sf28[1] = {0x28U};
+        jb.opFuncSf(sf3E, 1U);
+        jb.opDrain(25U);
+        jb.opFuncSf(sf28, 1U);
+        jb.opDrain(65U);
+        jb.opTp(true);
+
+        // App-mode $27 pre-unlock (tolerated if already unlocked), then pause $3E across physical $A5 01 -> 0xE5 -> $A5 03
+        jb.opSec27(0x01U, 0x0365U, GDJ_SF_TOLERATE_FAIL);
+        jb.opTp(false);
+        jb.opA5Prog(350U);
+
+        // Bootblock $27 01/02 unlock BEFORE $34 erase (holds 10.5 s keepalive automatically on NRC 0x37)
+        jb.opTp(true);
+        jb.opSec27(0x01U, 0x0365U, 0U);
+
+        // Upload 867 B MOD749 RAM flash driver + $36 80 activation
+        uint8_t req34L[6] = {0x34U, 0x00U, 0, 0, 0, 0};
+        putBe32(&req34L[2], CIM_MOD749_LOADER_SIZE_BYTES);
+        jb.opIsotp(0U, 0x74U, 2000U, 10000UL, req34L, 6U);
+        jb.opUpload32(0x00U, 256U, CIM_MOD749_LOADER_LOAD_ADDR, offLdr,
+                      static_cast<uint32_t>(loader867.size()), 0x76U, 2000U, 10000UL);
+
+        uint8_t reqExecL[6] = {0x36U, 0x80U, 0, 0, 0, 0};
+        putBe32(&reqExecL[2], CIM_MOD749_LOADER_LOAD_ADDR);
+        jb.opIsotp(0U, 0x76U, 2000U, 10000UL, reqExecL, 6U);
+        jb.opDrain(250U);
+
+        // Commit point: all $27 handshakes complete; C6 finishes $34 erase + 702x256B $36 + $A2 + $20 autonomously!
+        jb.opCommitPoint();
+
+        uint8_t erase34[6] = {0x34U, 0x00U, 0, 0, 0, 0};
+        putBe32(&erase34[2], CIM_APP_FLASH_SIZE_BYTES);
+        jb.opIsotp(0U, 0x74U, 2500U, 45000UL, erase34, 6U);
+
+        jb.opUpload32(0x00U, 256U, CIM_APP_FLASH_BASE_ADDR, offApp,
+                      CIM_APP_FLASH_SIZE_BYTES, 0x76U, 4500U, 15000UL);
+
+        uint8_t fin80[6] = {0x36U, 0x80U, 0, 0, 0, 0};
+        putBe32(&fin80[2], CIM_APP_FLASH_BASE_ADDR);
+        jb.opIsotp(GDJ_IF_ALLOW_FAIL, 0x76U, 3000U, 8000UL, fin80, 6U);
+
+        jb.opVerifyA2(1500U, 5000UL);
+        jb.opRestore(60U);
+
+        const uint32_t imgLen = jb.finish32();
+        if (imgLen == 0U || !jb.ok()) {
+            heap_caps_free(imgBuf);
+            toastMsg("CIM GDJ2 SCRIPT BUILD FAILED");
+            return false;
+        }
+
+        HandheldStageProgCtx pctx{"03_CIM", CIM_MOD749_LOADER_SIZE_BYTES + CIM_APP_FLASH_SIZE_BYTES,
+                                  CIM_MOD749_LOADER_SIZE_BYTES};
+        GdBlkxJobResult jres{};
+        char runErr[64] = {};
+        const bool ok = gdBlkxRunStageJobV2(GD_BLKX_JOB_CIM_FLASH_179K, imgBuf, imgLen,
+                                            explicitBench, 10700U,
+                                            blkxSeedKeyRelayCb, nullptr, 300000UL,
+                                            jres, blkxStageProgressCb, &pctx,
+                                            runErr, sizeof(runErr));
+        heap_caps_free(imgBuf);
+        if (!ok) {
+            flashFlightNoteCan(GD_BUS_PBUS_500K, 0x245U, jres.failOp, jres.nrc);
+            toastMsg(runErr[0] ? runErr : "03_CIM STAGED FLASH FAILED");
+            return false;
+        }
+
+        s_v25.cimBase           = CimExtraOpts{};
+        s_v25.cimBase.sclDelete = true;
+        s_v25.cimStaged         = s_v25.cimBase;
+        s_v25.cimSyncedOnce     = true;
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Fallback Direct Wired-USB Path (only if dongle lacks 4 MB blkx_stage)
+    // -------------------------------------------------------------------------
+    if (!g_dongle.isUsbConnected()) {
+        toastMsg(stgErr[0] ? stgErr : "UPGRADE C6 FW FOR BLE STAGED FLASH");
+        return false;
+    }
+
+    // 1. Enter GMLAN programming session: ONLY [FE 01 3E] and [FE 01 28] on 0x101,
+    //    followed by PHYSICAL 0x245 $A5 01 -> 0x645 0xE5 -> PHYSICAL 0x245 [02 A5 03 00...]!
+    setStatusMsg("4/6 BOOT $27 UNLOCK...");
+    flashFlightStep("4/6_ENTER_BOOT", 0U, "func_28_phys_a5");
     sendFunctionalPbusSf(0x3EU);
     vTaskDelay(pdMS_TO_TICKS(25));
     sendFunctionalPbusSf(0x28U);
     vTaskDelay(pdMS_TO_TICKS(65));
 
-    (void)unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U);
+    (void)unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U, true);
 
     uint8_t rx[64]{};
     uint16_t rxLen = 0U;
-    sendFunctionalPbusSf(0xA5U, 0x01U, true);
-    vTaskDelay(pdMS_TO_TICKS(45));
     const uint8_t a5Req[2] = {0xA5U, 0x01U};
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, a5Req, 2U, rx, sizeof(rx), rxLen, 1000U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, a5Req, 2U, rx, sizeof(rx), rxLen, 1000U) ||
         rxLen < 1U || rx[0] != 0xE5U) {
-        sendFunctionalPbusSf(0x20U);
+        restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
         toastMsg("03_CIM REJECTED $A5 01 PROG REQUEST");
         return false;
     }
 
-    sendFunctionalPbusSf(0xA5U, 0x03U, true);
-    vTaskDelay(pdMS_TO_TICKS(300));
+    const uint8_t physA503[8] = {0x02U, 0xA5U, 0x03U, 0, 0, 0, 0, 0};
+    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, physA503, 8U, false);
+    vTaskDelay(pdMS_TO_TICKS(350));
 
-    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U) &&
-        !unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0345U)) {
-        sendFunctionalPbusSf(0x20U);
+    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U, true)) {
+        restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
         toastMsg("03_CIM BOOTBLOCK $27 UNLOCK FAILED");
         return false;
     }
 
-    // 2. Upload 867 B MOD749 RAM flash driver to M16C volatile SRAM 0x000400..0x000762
+    uint32_t lastTpMs = millis();
+    auto pumpIdlePbusTp = [&]() {
+        if ((millis() - lastTpMs) >= 2000UL) {
+            const uint8_t phys3E[8] = {0x01U, 0x3EU, 0, 0, 0, 0, 0, 0};
+            (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, phys3E, 8U, false);
+            lastTpMs = millis();
+        }
+    };
+
+    // 2. Upload 867 B MOD749 RAM flash driver
     setStatusMsg("Uploading 867B MOD749 RAM driver...");
+    flashFlightStep("4/6_MOD749_UPLOAD", 0U, "req34_mod749");
     uint8_t req34L[6] = {0x34U, 0x00U, 0, 0, 0, 0};
     putBe32(&req34L[2], CIM_MOD749_LOADER_SIZE_BYTES);
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, req34L, 6U, rx, sizeof(rx), rxLen, 2000U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, req34L, 6U, rx, sizeof(rx), rxLen, 2000U) ||
         rxLen < 1U || rx[0] != 0x74U) {
-        sendFunctionalPbusSf(0x20U);
+        restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
         toastMsg("MOD749 $34 REQUEST REJECTED");
         return false;
     }
+    lastTpMs = millis();
 
     uint8_t ldrPdu[262]{};
     size_t loff = 0U;
     while (loff < loader867.size()) {
+        pumpIdlePbusTp();
         const size_t take = ((loader867.size() - loff) > 256U) ? 256U : (loader867.size() - loff);
         ldrPdu[0] = 0x36U;
         ldrPdu[1] = 0x00U;
         putBe32(&ldrPdu[2], CIM_MOD749_LOADER_LOAD_ADDR + static_cast<uint32_t>(loff));
         memcpy(&ldrPdu[6], loader867.data() + loff, take);
-        if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U,
-                                        ldrPdu, static_cast<uint16_t>(6U + take),
-                                        rx, sizeof(rx), rxLen, 2000U) ||
+        if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                     ldrPdu, static_cast<uint16_t>(6U + take),
+                                     rx, sizeof(rx), rxLen, 2000U) ||
             rxLen < 1U || rx[0] != 0x76U) {
-            sendFunctionalPbusSf(0x20U);
+            restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
             toastMsg("MOD749 $36 TRANSFER FAILED");
             return false;
         }
+        lastTpMs = millis();
         loff += take;
     }
 
     uint8_t reqExecL[6] = {0x36U, 0x80U, 0, 0, 0, 0};
     putBe32(&reqExecL[2], CIM_MOD749_LOADER_LOAD_ADDR);
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqExecL, 6U, rx, sizeof(rx), rxLen, 2000U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqExecL, 6U, rx, sizeof(rx), rxLen, 2000U) ||
         rxLen < 1U || rx[0] != 0x76U) {
-        sendFunctionalPbusSf(0x20U);
+        restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
         toastMsg("MOD749 $36 80 ACTIVATION FAILED");
         return false;
     }
+    lastTpMs = millis();
     vTaskDelay(pdMS_TO_TICKS(250));
 
-    // 3. Erase M16C Application Flash ONLY (0x0D0000..0x0FBDFF = 0x0002BE00; 0x0FC000..0x0FFFFF untouched!)
-    setStatusMsg("Erasing CIM App Flash 0x0D0000...");
+    // 3. Erase M16C Application Flash ONLY (0x0D0000..0x0FBDFF = 0x0002BE00; 45 s 0x78 budget)
+    setStatusMsg("5/6 ERASING 0x0D0000...");
+    flashFlightStep("5/6_ERASE_0D0000", 0U, "req34_02be00");
     uint8_t erase34[6] = {0x34U, 0x00U, 0, 0, 0, 0};
     putBe32(&erase34[2], CIM_APP_FLASH_SIZE_BYTES);
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, erase34, 6U, rx, sizeof(rx), rxLen, 15000U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, erase34, 6U, rx, sizeof(rx), rxLen, 45000UL) ||
         rxLen < 1U || rx[0] != 0x74U) {
-        sendFunctionalPbusSf(0x20U);
+        restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
         toastMsg("03_CIM $34 ERASE REJECTED");
         return false;
     }
+    lastTpMs = millis();
 
-    // 4. Stream 702 x 256 B blocks to 0x0D0000..0x0FBDFF with 4-byte big-endian target address
+    // 4. Stream 702 x 256 B blocks to 0x0D0000..0x0FBDFF ($3E suppressed while $36 is in flight)
     uint8_t blkPdu[262]{};
     uint32_t curOff = 0U;
     while (curOff < CIM_APP_FLASH_SIZE_BYTES) {
+        pumpIdlePbusTp();
         blkPdu[0] = 0x36U;
         blkPdu[1] = 0x00U;
         putBe32(&blkPdu[2], CIM_APP_FLASH_BASE_ADDR + curOff);
@@ -1052,50 +1628,48 @@ bool flashOnePassCimHandheld() {
         const bool lastBlk = (curOff + 256UL >= CIM_APP_FLASH_SIZE_BYTES);
         bool ok = false;
         for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
-            ok = g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U,
-                                            blkPdu, 262U, rx, sizeof(rx), rxLen,
-                                            lastBlk ? 8000U : 4500U) &&
+            ok = handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                         blkPdu, 262U, rx, sizeof(rx), rxLen,
+                                         lastBlk ? 8000U : 4500U) &&
                  rxLen >= 1U && rx[0] == 0x76U;
             if (!ok) vTaskDelay(pdMS_TO_TICKS(65));
         }
+        lastTpMs = millis();
         if (!ok) {
+            restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
             toastMsg("03_CIM $36 BLOCK WRITE FAILED");
             return false;
         }
         curOff += 256UL;
         if ((curOff & 0x1FFFUL) == 0UL || lastBlk) {
             char pmsg[48];
-            snprintf(pmsg, sizeof(pmsg), "Flashing 03_CIM %lu%%",
+            snprintf(pmsg, sizeof(pmsg), "6/6 FLASHING %lu%%...",
                      static_cast<unsigned long>((curOff * 100UL) / CIM_APP_FLASH_SIZE_BYTES));
             setStatusMsg(pmsg);
+            flashFlightStep("6/6_FLASH_36", curOff, pmsg);
         }
     }
 
     // 5. Finalize ($36 80 0x000D0000) & Stage-C hardware $A2 == 0xE2 0x00 verification BEFORE $20 reboot!
     uint8_t fin80[6] = {0x36U, 0x80U, 0, 0, 0, 0};
     putBe32(&fin80[2], CIM_APP_FLASH_BASE_ADDR);
-    (void)g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, fin80, 6U, rx, sizeof(rx), rxLen, 3000U);
+    (void)handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, fin80, 6U, rx, sizeof(rx), rxLen, 3000U);
 
     const uint8_t reqA2[1] = {0xA2U};
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqA2, 1U, rx, sizeof(rx), rxLen, 1200U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqA2, 1U, rx, sizeof(rx), rxLen, 1200U) ||
         !boot_guard::verifyStageCGmlanA2(rx, rxLen)) {
+        restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
         toastMsg("STAGE-C $A2 CHECK FAILED BEFORE $20!");
         return false;
     }
 
-    // 6. 3x functional 0x101 $20 (60 ms) + physical 0x245 $20 reboot
-    for (int i = 0; i < 3; ++i) {
-        sendFunctionalPbusSf(0x20U);
-        vTaskDelay(pdMS_TO_TICKS(60));
-    }
-    const uint8_t phys20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
-    (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x245UL, phys20, 8U, false);
+    // 6. 3x functional 0x101 [FE 01 20 ...] (60 ms) + physical 0x245 $20 reboot
+    restoreNormalComm3x(GD_BUS_PBUS_500K, 0x245U);
 
-    // Sync local baseline/staged CIM options to canonical Default Gunked state (Unplugged-SCL ON!)
-    s_v25.cimBase          = CimExtraOpts{};
-    s_v25.cimBase.sclDelete= true;
-    s_v25.cimStaged        = s_v25.cimBase;
-    s_v25.cimSyncedOnce    = true;
+    s_v25.cimBase           = CimExtraOpts{};
+    s_v25.cimBase.sclDelete = true;
+    s_v25.cimStaged         = s_v25.cimBase;
+    s_v25.cimSyncedOnce     = true;
     return true;
 }
 
@@ -1103,19 +1677,20 @@ bool flashOnePassModuleByIndex(int modIdx) {
     if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return false; }
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
-    if (!g_dongle.isUsbConnected()) {
-        toastMsg("WIRED USB-C REQUIRED - BLE FLASH BLOCKED");
+    char linkErr[64] = {};
+    if (!g_dongle.isUsbConnected() && !gdBlkxEnsureStageFlashReady(linkErr, sizeof(linkErr))) {
+        toastMsg(linkErr[0] ? linkErr : "CONNECT USB-C OR STAGING-CAPABLE BLE");
         return false;
     }
     if (!s_v25.tenderConfirmed) {
-        toastMsg("ARM 12V MAINTAINER & USB-C GATE FIRST");
+        toastMsg("ARM 12V MAINTAINER & AUTO-BACKUP FIRST");
         return false;
     }
     if (ls.liveRpm > 0U || ls.liveSpeedKph10 > 0U) {
         toastMsg("ENGINE MUST BE OFF (RPM == 0)");
         return false;
     }
-    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen;
+    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
     if (!explicitBench && ls.vbatMv < 10700U) {
         toastMsg("CONNECT 12V MAINTAINER (VBAT >= 10.7V)");
         return false;
@@ -1147,6 +1722,10 @@ bool flashOnePassModuleByIndex(int modIdx) {
         return encodeAcc2StageOptionBlock(a);
     };
 
+    const uint8_t flashBus = (modIdx == 0) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
+    const uint16_t flashTx = (modIdx == 0 || modIdx == 3) ? 0x245U : ((modIdx == 1) ? 0x249U : 0x24FU);
+    s_v25.flashWriteActive = true;
+    flashFlightBeginJob(kModShort[(modIdx >= 0 && modIdx < 4) ? modIdx : 0], flashBus, flashTx, "gunk_1pass_flash");
     (void)g_dongle.setDiagLock(true, true);
     bool ok = false;
     if (modIdx == 0) {
@@ -1224,6 +1803,8 @@ bool flashOnePassModuleByIndex(int modIdx) {
         }
     }
     (void)g_dongle.setDiagLock(false, false);
+    s_v25.flashWriteActive = false;
+    flashFlightEndJob(ok, s_v25.status);
 
     if (ok) {
         s_v25.gunked[modIdx] = true;
@@ -1752,8 +2333,11 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
     }
 
     const uint32_t t0 = millis();
-    if (!unlockModule27Handheld(bus, tx, rxId, (subMod == 0) ? 0x0365U : 0xFF00U) &&
-        !(subMod == 0 && unlockModule27Handheld(bus, tx, rxId, 0x0345U))) {
+    s_v25.flashWriteActive = true;
+    flashFlightBeginJob("EXTRA_3B_APPLY", bus, tx, "apply_f7_opt");
+    if (!unlockModule27Handheld(bus, tx, rxId, (subMod == 0) ? 0x0365U : 0xFF00U)) {
+        s_v25.flashWriteActive = false;
+        flashFlightEndJob(false, "27_unlock_failed");
         toastMsg("$27 SECURITY UNLOCK FAILED");
         return;
     }
@@ -1761,8 +2345,10 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
     req3B[0] = 0x3BU;
     req3B[1] = kGunkOptDid;
     memcpy(&req3B[2], &blk, 16U);
-    if (g_dongle.transceiveHwIsotp(bus, tx, rxId, req3B, 18U, rx, sizeof(rx), rxLen, 900U) &&
+    if (handheldIsotpTransceive(bus, tx, rxId, req3B, 18U, rx, sizeof(rx), rxLen, 900U) &&
         rxLen >= 2U && rx[0] == 0x7BU) {
+        s_v25.flashWriteActive = false;
+        flashFlightEndJob(true, "applied_f7_ok");
         if (gIdx >= 0) s_v25.gunked[gIdx] = true;
         if (subMod == 0)      { s_v25.cimBase = s_v25.cimStaged; s_v25.cimSyncedOnce = true; }
         else if (subMod == 1) { s_v25.uecBase = s_v25.uecStaged; }
@@ -1775,6 +2361,8 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
                  static_cast<unsigned long>(millis() - t0));
         toastMsg(ok);
     } else {
+        s_v25.flashWriteActive = false;
+        flashFlightEndJob(false, "3b_f7_rejected");
         toastMsg("REJECTED - GUNK THIS MODULE FIRST");
     }
 }
@@ -1842,8 +2430,7 @@ void jobReadKeyInIgnition(int) {
         s_v25.viewerVin[17] = '\0';
     }
 
-    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U) &&
-        !unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0345U)) {
+    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U)) {
         toastMsg("CIM $27 UNLOCK FAILED - CHECK KEY IN ISM");
         return;
     }
@@ -1970,9 +2557,12 @@ void jobApplyConfirmed5IskSlots(int) {
         return;
     }
     setStatusMsg("Writing Gunk 5-ISK Slots #2..#5...");
-    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
-    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U) &&
-        !unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0345U)) {
+    s_v25.flashWriteActive = true;
+    flashFlightBeginJob("CIM_5ISK_WRITE", GD_BUS_PBUS_500K, 0x245U, "write_f8_f9");
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U)) {
+        s_v25.flashWriteActive = false;
+        flashFlightEndJob(false, "27_unlock_failed");
         toastMsg("CIM $27 SECURITY UNLOCK FAILED");
         return;
     }
@@ -1987,10 +2577,12 @@ void jobApplyConfirmed5IskSlots(int) {
     reqF9[1] = kGunk5IskDidHi;
     memcpy(&reqF9[2], &s_v25.staged5Isk[2], 20U);
 
-    if (!g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqF8, 22U, rx, sizeof(rx), rxLen, 900U) ||
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqF8, 22U, rx, sizeof(rx), rxLen, 900U) ||
         rxLen < 2U || rx[0] != 0x7BU ||
-        !g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqF9, 22U, rx, sizeof(rx), rxLen, 900U) ||
+        !handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, reqF9, 22U, rx, sizeof(rx), rxLen, 900U) ||
         rxLen < 2U || rx[0] != 0x7BU) {
+        s_v25.flashWriteActive = false;
+        flashFlightEndJob(false, "3b_f8_f9_rejected");
         toastMsg("$3B F8/F9 REJECTED - GUNK CIM FIRST!");
         return;
     }
@@ -1999,9 +2591,13 @@ void jobApplyConfirmed5IskSlots(int) {
     Cim5IskSlot verifySlots[4]{};
     if (!readLive5IskSlotsFromCim(verifySlots) ||
         memcmp(verifySlots, s_v25.staged5Isk, sizeof(verifySlots)) != 0) {
+        s_v25.flashWriteActive = false;
+        flashFlightEndJob(false, "5isk_verify_mismatch");
         toastMsg("5-ISK READBACK VERIFY MISMATCH");
         return;
     }
+    s_v25.flashWriteActive = false;
+    flashFlightEndJob(true, "5isk_saved_ok");
 
     memcpy(s_v25.base5Isk, s_v25.staged5Isk, sizeof(s_v25.base5Isk));
     s_v25.slots5IskRead = true;
@@ -2198,12 +2794,10 @@ void gunkV245SweepPostFlashTransientUCodes(uint32_t settleMs) {
     g_dongle.getLiveState(ls);
     if (ls.liveRpm > 0U) return;
 
-    const uint8_t f20[8] = {0x01U, 0x20U, 0, 0, 0, 0, 0, 0};
     const uint8_t f20Ext[8] = {0xFEU, 0x01U, 0x20U, 0, 0, 0, 0, 0};
     for (int i = 0; i < 3; ++i) {
         (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x101UL, f20Ext, 8U, false);
-        (void)g_dongle.sendRawCan(GD_BUS_PBUS_500K, 0x101UL, f20, 8U, false);
-        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f20, 8U, false);
+        (void)g_dongle.sendRawCan(GD_BUS_IBUS_SWCAN, 0x101UL, f20Ext, 8U, false);
         vTaskDelay(pdMS_TO_TICKS(60));
     }
     vTaskDelay(pdMS_TO_TICKS(settleMs));
@@ -2224,7 +2818,7 @@ void gunkV245SweepPostFlashTransientUCodes(uint32_t settleMs) {
 
     for (const auto& nb : kNeighbors) {
         const uint16_t rxId = (nb.tx >= 0x7E0U) ? (nb.tx + 8U) : (nb.tx + 0x400U);
-        if (!g_dongle.transceiveHwIsotp(nb.bus, nb.tx, rxId, req18, 4U, rx, sizeof(rx), rxLen, 320U) ||
+        if (!handheldIsotpTransceive(nb.bus, nb.tx, rxId, req18, 4U, rx, sizeof(rx), rxLen, 320U) ||
             rxLen < 5U || rx[0] != 0x58U || rx[1] == 0U) {
             continue;
         }
@@ -2237,35 +2831,44 @@ void gunkV245SweepPostFlashTransientUCodes(uint32_t settleMs) {
             }
         }
         if (onlyTransientU) {
-            (void)g_dongle.transceiveHwIsotp(nb.bus, nb.tx, rxId, clr14, 1U, rx, sizeof(rx), rxLen, 450U);
+            (void)handheldIsotpTransceive(nb.bus, nb.tx, rxId, clr14, 1U, rx, sizeof(rx), rxLen, 450U);
         }
     }
 }
 
 bool gunkV245IsWorkerBusy() { return s_v25.busy; }
+bool gunkV245IsFlashWriteActive() { return s_v25.flashWriteActive; }
 const char* gunkV245StatusLine() { return s_v25.status; }
+void gunkV245SetBootResetStatus(const char* msg) {
+    if (msg && msg[0]) {
+        setStatusMsg(msg);
+    }
+}
 
 // =============================================================================
-// 1. GUNK MODULES (SCR_GUNK_MODULES_V25 — Wired USB-C + 12V Maintainer + 512B Auto-Backup)
+// 1. GUNK MODULES (SCR_GUNK_MODULES_V25 — USB-C / BLE BLKX Staged + 12V Maintainer + 512B Auto-Backup)
 // =============================================================================
 int gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows) {
     int n = 0;
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
-    const bool usbOk = g_dongle.isUsbConnected();
+    const bool usbOk      = g_dongle.isUsbConnected();
+    const bool bleStageOk = !usbOk && ls.bleConnected && gdBlkxStageFlashReady();
 
     char linkVal[28];
     if (usbOk) {
         if (ls.vbatMv > 0U) snprintf(linkVal, sizeof(linkVal), "USB %.1fV", static_cast<double>(ls.vbatMv) * 0.001);
         else                strcpy(linkVal, "USB-C OK");
+    } else if (bleStageOk) {
+        strcpy(linkVal, "BLE STAGED OK");
     } else if (ls.bleConnected) {
         strcpy(linkVal, "BLE BLOCKED");
     } else {
         strcpy(linkVal, "PLUG USB-C");
     }
 
-    pushRow(outRows, n, maxRows, "Wired USB-C & >=10.7V Gate", linkVal, false, true, false, false, true,
-            usbOk ? kColGreenSwatch : kColAmberSwatch);
+    pushRow(outRows, n, maxRows, "Dongle Link & >=10.7V Gate", linkVal, false, true, false, false, true,
+            (usbOk || bleStageOk) ? kColGreenSwatch : kColAmberSwatch);
     pushRow(outRows, n, maxRows, "12V Maintainer & Auto-Backup", s_v25.tenderConfirmed ? "ARMED" : "TAP ARM", true);
     pushRow(outRows, n, maxRows, "Check Car & Module Status", s_v25.busy ? "BUSY" : "SCAN", true);
     pushRow(outRows, n, maxRows, "Gunk 03_CIM (Unplugged-SCL ON)", s_v25.gunked[0] ? "GUNK v2.6" : "FLASH", true);
@@ -3069,4 +3672,252 @@ int gunkV245BuildSdmAirbagRows(GunkV245MenuRowOut* outRows, int maxRows) {
 void gunkV245ActivateSdmAirbagRow(int rowIdx) {
     if (rowIdx == 0)      runAsyncJob(jobSdmAirbagReadOrClear, 0);
     else if (rowIdx == 1) runAsyncJob(jobSdmAirbagReadOrClear, 1);
+}
+
+// =============================================================================
+// 7. OFFLINE GUNKSPS (LIVE $1A GATHER, CROSS-FLASH SHIELD & DIRECT BLKX FLASH)
+// =============================================================================
+namespace {
+
+struct HandheldOfflineSpsState {
+    bool                      gathered   = false;
+    bool                      shieldOk   = false;
+    gunk_vtis::GunkSpsCalMode calMode    = gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED;
+    gunk_vtis::LiveEcuSpsInfo cimInfo{};
+    uint8_t                   onlineCnt  = 0U;
+    char                      shieldNote[32] = "TAP GATHER $1A";
+} s_offlineSps;
+
+void jobOfflineSpsGather(int) {
+    if (!g_dongle.isCarConnectedNow()) {
+        toastMsg("NOT CONNECTED TO CAR");
+        return;
+    }
+    setStatusMsg("SPS: GATHERING LIVE $1A IDs...");
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    (void)g_dongle.pulseHvwu(160U);
+    (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, !g_dongle.isBleLinkActive());
+
+    auto isotpCb = [](uint8_t bus, uint16_t txId, uint16_t rxId,
+                      const uint8_t* txPdu, uint16_t txLen,
+                      std::vector<uint8_t>& rxOut, uint8_t* outNrc, uint32_t timeoutMs) -> bool {
+        rxOut.clear();
+        if (outNrc) *outNrc = 0U;
+        uint8_t rxBuf[128]{};
+        uint16_t rxLen = 0U;
+        if (!handheldIsotpTransceive(bus, txId, rxId, txPdu, txLen, rxBuf, sizeof(rxBuf), rxLen, timeoutMs)) {
+            return false;
+        }
+        rxOut.assign(rxBuf, rxBuf + rxLen);
+        return true;
+    };
+
+    size_t targetCnt = 0U;
+    const gunk_vtis::SpsTargetDef* targets = gunk_vtis::getSaab93SpsTargets(targetCnt);
+    uint8_t online = 0U;
+    gunk_vtis::LiveEcuSpsInfo cimInfo{};
+    for (size_t i = 0U; i < targetCnt; ++i) {
+        gunk_vtis::LiveEcuSpsInfo info{};
+        if (gunk_vtis::gatherLiveEcuSpsInfo(targets[i], isotpCb, info)) {
+            online++;
+            if (i == 0U) cimInfo = info;
+        }
+    }
+
+    const gunk_vtis::CrossFlashVerdict verd = gunk_vtis::evaluateCimCrossFlashShield(cimInfo);
+    s_offlineSps.cimInfo   = cimInfo;
+    s_offlineSps.onlineCnt = online;
+    s_offlineSps.gathered  = true;
+    s_offlineSps.shieldOk  = verd.allowed;
+    if (!cimInfo.online) {
+        strcpy(s_offlineSps.shieldNote, "03_CIM OFFLINE");
+    } else if (verd.allowed) {
+        strcpy(s_offlineSps.shieldNote, "12842079AA OK");
+    } else if (cimInfo.sw_pn == 12821667UL) {
+        strcpy(s_offlineSps.shieldNote, "BLOCK 12821667");
+    } else {
+        strcpy(s_offlineSps.shieldNote, "BLOCK 03-05 CIM");
+    }
+
+    // Zero-click Auto-SAS on working /tech2/gunk_tech2_work.bin whenever live VIN is read with key ON!
+    if (cimInfo.online && cimInfo.ign_key_on && strlen(cimInfo.vin) == 17U) {
+        if ((boardHalSdMounted() || boardHalReprobeSdNow())) {
+            Spi2Guard guard(true);
+            char workCard[64] = "";
+            if (sasEnsureWorkingTech2CardNoLock(workCard, sizeof(workCard))) {
+                uint8_t ssa714[gunk_vtis::kTech2SsaRecordBytes]{};
+                if (sasReadSsaNoLock(workCard, ssa714)) {
+                    gunk_vtis::SasGrantSummary sasSum{};
+                    const bool granted = gunk_vtis::authorizeOfflineSsa714(
+                        ssa714, cimInfo.vin,
+                        [](uint16_t algo, uint16_t seed, uint16_t& outKey) -> bool {
+                            char err[32]{};
+                            return secVaultCalcSeedKey(seed, algo, outKey, err, sizeof(err)) && (seed == 0U || outKey != 0U);
+                        },
+                        nullptr, true, sasSum);
+                    if (granted) {
+                        File wf = SD.open(workCard, "r+");
+                        if (wf && wf.size() >= (gunk_vtis::kTech2SsaOffset + sizeof(ssa714))) {
+                            wf.seek(gunk_vtis::kTech2SsaOffset);
+                            (void)wf.write(ssa714, sizeof(ssa714));
+                            wf.flush();
+                        }
+                        if (wf) wf.close();
+                    }
+                }
+            }
+        }
+    }
+
+    char msg[60];
+    snprintf(msg, sizeof(msg), "SPS: %u ECU(s) | %s", static_cast<unsigned>(online), s_offlineSps.shieldNote);
+    setStatusMsg(msg);
+    toastMsg(msg);
+}
+
+void jobOfflineSpsProgramCim(int) {
+    if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return; }
+    if (!s_v25.tenderConfirmed) { toastMsg("ARM 12V MAINTAINER FIRST"); return; }
+
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
+    if (!explicitBench && ls.vbatMv < 10700U) {
+        toastMsg("CONNECT 12V MAINTAINER (VBAT >= 10.7V)");
+        return;
+    }
+
+    char vErr[64] = {};
+    if (!secVaultSelfTest0365(vErr, sizeof(vErr))) {
+        toastMsg("SEC VAULT NOT LOADED - CHECK SECURITY ACCESS");
+        return;
+    }
+
+    std::vector<uint8_t> loader867, stock179k;
+    if (!loadCimLoaderAndStockAppFromSd(loader867, stock179k)) {
+        toastMsg("MISSING 12842079AA / MOD749 IN /GUNKYstuff/FLASHER");
+        return;
+    }
+
+    gunk_vtis::ResolvedSpsCalibration cal{};
+    cal.mode           = s_offlineSps.calMode;
+    cal.target_tag     = "03_CIM";
+    cal.target_app_pn  = 12842079UL;
+    cal.alpha_code     = "AA";
+    cal.loader_addr    = CIM_MOD749_LOADER_LOAD_ADDR;
+    cal.loader_payload = std::move(loader867);
+    cal.app_base_addr  = CIM_APP_FLASH_BASE_ADDR;
+    if (s_offlineSps.calMode == gunk_vtis::GunkSpsCalMode::FACTORY_STOCK) {
+        cal.app_payload = std::move(stock179k);
+    } else {
+        uint16_t crcs[3]{};
+        std::wstring wErr;
+        if (!cim_patches::buildDefaultGunkCim12842079(stock179k.data(), stock179k.size(), cal.app_payload, crcs, wErr, nullptr)) {
+            toastMsg("SPS GUNK PATCH 3-BANK CRC FAILED");
+            return;
+        }
+    }
+    cal.three_bank_ok = gunk_vtis::verifyCim12842079ThreeBankCrc(cal.app_payload.data(), cal.app_payload.size());
+    cal.app_crc32     = gunk_vtis::crc32Ieee(cal.app_payload.data(), cal.app_payload.size());
+    gunk_vtis::sha256Compute(cal.app_payload.data(), cal.app_payload.size(), cal.app_sha256);
+    cal.ready = cal.three_bank_ok;
+
+    // Cross-Flash Shield BEFORE any $28 / $A5 / $34!
+    if (!verifyLiveCim12842079PnGateHandheld()) {
+        return;
+    }
+
+    char vinBuf[18]{};
+    if (!ensureCim512BackupAndKeyGateHandheld(vinBuf)) {
+        return;
+    }
+
+    char stgErr[64] = {};
+    if (!gdBlkxEnsureStageFlashReady(stgErr, sizeof(stgErr))) {
+        toastMsg(stgErr[0] ? stgErr : "C6 4MB blkx_stage REQUIRED");
+        return;
+    }
+
+    std::vector<uint8_t> gdj2;
+    uint32_t gdjCrc = 0U;
+    uint8_t  gdjSha[32]{};
+    if (!gunk_vtis::buildCim12842079Gdj2Image(cal, explicitBench, 10700U, gdj2, gdjCrc, gdjSha)) {
+        toastMsg("SPS GDJ2 IMAGE BUILD FAILED");
+        return;
+    }
+
+    s_v25.flashWriteActive = true;
+    flashFlightBeginJob("SPS_CIM", GD_BUS_PBUS_500K, 0x245U, "offline_gunksps_blkx");
+    (void)g_dongle.setDiagLock(true, true);
+
+    HandheldStageProgCtx pctx{"03_CIM", CIM_MOD749_LOADER_SIZE_BYTES + CIM_APP_FLASH_SIZE_BYTES, CIM_MOD749_LOADER_SIZE_BYTES};
+    GdBlkxJobResult jres{};
+    char runErr[64] = {};
+    const bool ok = gdBlkxRunStageJobV2(GD_BLKX_JOB_CIM_FLASH_179K, gdj2.data(), static_cast<uint32_t>(gdj2.size()),
+                                        explicitBench, 10700U, blkxSeedKeyRelayCb, nullptr, 300000UL,
+                                        jres, blkxStageProgressCb, &pctx, runErr, sizeof(runErr));
+
+    (void)g_dongle.setDiagLock(false, false);
+    s_v25.flashWriteActive = false;
+    flashFlightEndJob(ok, ok ? "Programming Complete" : runErr);
+
+    if (!ok) {
+        flashFlightNoteCan(GD_BUS_PBUS_500K, 0x245U, jres.failOp, jres.nrc);
+        toastMsg(runErr[0] ? runErr : "OFFLINE GUNKSPS FAILED");
+        return;
+    }
+    s_v25.gunked[0] = (s_offlineSps.calMode == gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED);
+    gunkV245SweepPostFlashTransientUCodes(1500U);
+    setStatusMsg("Programming Complete");
+    toastMsg("PROGRAMMING COMPLETE");
+}
+
+} // namespace
+
+int gunkV245BuildOfflineSpsRows(GunkV245MenuRowOut* outRows, int maxRows) {
+    int n = 0;
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool usbOk      = g_dongle.isUsbConnected();
+    const bool bleStageOk = !usbOk && ls.bleConnected && gdBlkxStageFlashReady();
+
+    pushRow(outRows, n, maxRows, "Dongle BLKX Stage Link",
+            usbOk ? "USB STAGED OK" : (bleStageOk ? "BLE STAGED OK" : "CONNECT C6"),
+            false, true, false, false, true, (usbOk || bleStageOk) ? kColGreenSwatch : kColAmberSwatch);
+    pushRow(outRows, n, maxRows, "12V Maintainer & Auto-Backup", s_v25.tenderConfirmed ? "ARMED" : "TAP ARM", true);
+    pushRow(outRows, n, maxRows, "Gather Live $1A Info & Auto-SAS", s_v25.busy ? "BUSY" : "REQUEST INFO", true);
+
+    const bool isEnh = (s_offlineSps.calMode == gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED);
+    pushRow(outRows, n, maxRows, "Calibration Mode", isEnh ? "[2] GUNK ENH" : "[1] STOCK .GBF", true);
+
+    char hwVal[28];
+    if (!s_offlineSps.gathered) {
+        strcpy(hwVal, "--");
+    } else {
+        snprintf(hwVal, sizeof(hwVal), "%lu / %lu",
+                 static_cast<unsigned long>(s_offlineSps.cimInfo.hw_pn),
+                 static_cast<unsigned long>(s_offlineSps.cimInfo.sw_pn));
+    }
+    pushRow(outRows, n, maxRows, "03_CIM HW / SW ($1A CB/C1)", hwVal, false, true);
+    pushRow(outRows, n, maxRows, "Cross-Flash Shield", s_offlineSps.shieldNote, false, true, false, false, true,
+            s_offlineSps.shieldOk ? kColGreenSwatch : kColAmberSwatch);
+    pushRow(outRows, n, maxRows, "Program 03_CIM (4MB blkx_stage)", isEnh ? "FLASH ENH" : "FLASH STOCK", true);
+    pushRow(outRows, n, maxRows, "SPS Status", s_v25.status, false, true);
+    return n;
+}
+
+void gunkV245ActivateOfflineSpsRow(int rowIdx) {
+    if (rowIdx == 1) {
+        s_v25.tenderConfirmed = !s_v25.tenderConfirmed;
+        icm2UiMarkAllDirty();
+    } else if (rowIdx == 2) {
+        runAsyncJob(jobOfflineSpsGather, 0);
+    } else if (rowIdx == 3) {
+        s_offlineSps.calMode = (s_offlineSps.calMode == gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED)
+                                   ? gunk_vtis::GunkSpsCalMode::FACTORY_STOCK
+                                   : gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED;
+        icm2UiMarkAllDirty();
+    } else if (rowIdx == 6) {
+        runAsyncJob(jobOfflineSpsProgramCim, 0);
+    }
 }

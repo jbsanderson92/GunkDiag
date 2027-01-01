@@ -1084,12 +1084,26 @@ bool secVaultEnsureLoaded(char* errOut, size_t errCap) {
     if (loadVaultFromNvsInternal(errOut, errCap)) {
         return true;
     }
-    if (!sdEnsureMounted()) {
+    if (!(boardHalSdMounted() || sdEnsureMounted())) {
         if (errOut && errCap) snprintf(errOut, errCap, "CONFIGURE OFFLINE NVS SETUP (NO SD MOUNTED)");
         return false;
     }
-    Spi2Guard guard(true);
-    return loadVaultFromSdNoLock(errOut, errCap);
+    {
+        Spi2Guard guard(true);
+        if (loadVaultFromSdNoLock(errOut, errCap)) {
+            return true;
+        }
+    }
+    // Lazy cold-boot SD -> sec_nvs auto-import if user booted directly into Gunk Modules
+    // without opening Security Access first (handles sec_tables.bin / dllsecurity.dll / tech2.bin).
+    static bool s_triedLazySdBuild = false;
+    if (!s_triedLazySdBuild) {
+        s_triedLazySdBuild = true;
+        if (secVaultBuildNvsFromSd(errOut, errCap) && s_vaultPsram && s_vaultPsram->loaded) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool secVaultGetCachedStatus(SecVaultStatus& outStatus) {
@@ -1192,6 +1206,10 @@ bool secVaultCalcSeedKey(uint16_t seed, uint16_t algoId, uint16_t& keyOut,
         const uint8_t* t1 = rt.extTables + 3328U;
         const uint8_t* t2 = rt.extTables + 6656U;
         keyOut = SsaRecordFmt::calcFourRoundFromTable(seed, algoId, t0, t1, t2);
+        if (keyOut == 0x0000U) {
+            if (errOut && errCap) snprintf(errOut, errCap, "ZERO KEY COMPUTED FOR ALGO 0x%04X", static_cast<unsigned>(algoId));
+            return false;
+        }
         return true;
     }
 
@@ -1199,5 +1217,42 @@ bool secVaultCalcSeedKey(uint16_t seed, uint16_t algoId, uint16_t& keyOut,
         snprintf(errOut, errCap, "SEED 0x%04X NOT IN TECH2.BIN SAS (ALGO 0x%04X)",
                  static_cast<unsigned>(seed), static_cast<unsigned>(algoId));
     }
+    return false;
+}
+
+bool secVaultSelfTest0365(char* errOut, size_t errCap) {
+    if (!secVaultEnsureLoaded(errOut, errCap) || !s_vaultPsram || !s_vaultPsram->loaded) {
+        if (errOut && errCap && errOut[0] == '\0') {
+            snprintf(errOut, errCap, "SEC VAULT NOT LOADED - CHECK SECURITY ACCESS");
+        }
+        return false;
+    }
+    const SecVaultRuntime& rt = *s_vaultPsram;
+    if (rt.hasExtTables) {
+        // Ground-truth CIM 12842079AA ROM vector @ 0x0DAD2A / 0x0DADB4: seed 0x1234 -> key 0xDB24 (algo 0x0365)
+        uint16_t k = 0U;
+        if (!secVaultCalcSeedKey(0x1234U, 0x0365U, k, errOut, errCap) ||
+            k == 0x0000U || k == 0xFFFFU || k == static_cast<uint16_t>(0x1234U + 0x4444U) || k != 0xDB24U) {
+            if (errOut && errCap) snprintf(errOut, errCap, "SEC VAULT 0x0365 SELF-TEST FAILED (0x%04X)", static_cast<unsigned>(k));
+            return false;
+        }
+        return true;
+    }
+    // Single-car tech2.bin SSA card fallback: verify at least one valid pre-solved 0x0365 slot exists (never +0x4444)
+    const uint8_t* ssa = rt.base.ssaBlock;
+    for (uint8_t i = 0U; i < 51U; ++i) {
+        const uint8_t* st = ssa + 0x132U + (i * 8U);
+        if (!SsaRecordFmt::isValidSeedSlot(st)) continue;
+        const uint16_t slotAlgo = static_cast<uint16_t>((static_cast<uint16_t>(st[2]) << 8U) | st[3]);
+        const uint16_t slotSeed = static_cast<uint16_t>((static_cast<uint16_t>(st[4]) << 8U) | st[5]);
+        if (slotAlgo == 0x0365U && slotSeed != 0x0000U && slotSeed != 0xFFFFU) {
+            uint16_t k = 0U;
+            if (secVaultCalcSeedKey(slotSeed, 0x0365U, k, errOut, errCap) &&
+                k != 0x0000U && k != 0xFFFFU && k != static_cast<uint16_t>(slotSeed + 0x4444U)) {
+                return true;
+            }
+        }
+    }
+    if (errOut && errCap) snprintf(errOut, errCap, "NO 0x0365 CIM TABLES IN SEC VAULT");
     return false;
 }

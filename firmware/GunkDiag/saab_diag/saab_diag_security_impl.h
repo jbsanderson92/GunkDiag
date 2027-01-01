@@ -1112,27 +1112,21 @@ bool secCimBootUploadLoader(IsoTpFlashTransport& tp,
         return false;
     }
 
-    // Enter programming mode: $A5 01 -> 0xE5, then $A5 03 + 300 ms boot settle
+    // Enter programming mode physically on 0x245: $A5 01 -> 0xE5 on 0x645, then physical 0x245 $A5 03 + 350 ms boot settle
+    // (Never broadcast $A5 03 functionally on 0x101 to powertrain ECUs!)
     const uint8_t a5Req[2] = { 0xA5U, 0x01U };
     const uint8_t a5Go[2]  = { 0xA5U, 0x03U };
     size_t respLen = 0U;
-    bool usedFuncA5 = false;
-    FlashReqResult rA5 = tp.request(a5Req, sizeof(a5Req), respBuf, respCap, respLen, 900UL, 3000UL);
-    if (rA5 != FLASH_REQ_OK || respLen < 1U || respBuf[0] != 0xE5U) {
-        usedFuncA5 = true;
-        rA5 = tp.requestFunctional(a5Req, sizeof(a5Req), respBuf, respCap, respLen, 900UL, 3000UL);
-    }
+    const FlashReqResult rA5 = tp.request(a5Req, sizeof(a5Req), respBuf, respCap, respLen, 900UL, 3000UL);
     if (rA5 == FLASH_REQ_OK && respLen >= 1U && respBuf[0] == 0xE5U) {
         tp.setTesterPresentEnabled(false);
-        const bool sentGo = usedFuncA5
-                                ? (tp.sendFunctional(a5Go, sizeof(a5Go)) && tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS))
-                                : (tp.sendOnly(a5Go, sizeof(a5Go)) == FLASH_REQ_OK && tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS));
+        const bool sentGo = (tp.sendOnly(a5Go, sizeof(a5Go)) == FLASH_REQ_OK && tp.flushTx(FLASHER_TX_ACK_TIMEOUT_MS));
         if (!sentGo) {
             secCimRestoreNormalAndClose(tp, 100UL);
             if (errOut && errCap) sdCopyStr(errOut, errCap, "CIM $A5 03 SEND FAILED");
             return false;
         }
-        tp.drainRx(300U);   // 300 ms resident 0x0FC000 bootblock handoff settle
+        tp.drainRx(350U);   // 350 ms resident 0x0FC000 bootblock handoff settle
         tp.setTesterPresentEnabled(true);
     }
 

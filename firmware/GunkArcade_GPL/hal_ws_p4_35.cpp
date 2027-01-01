@@ -341,27 +341,44 @@ extern "C" void gdHalStorePackedBatteryStatus(uint32_t packed) {
     s_gdAxpBatPacked.store(packed, std::memory_order_relaxed);
 }
 
+bool axpUpdateBits(uint8_t reg, uint8_t clrMask, uint8_t setMask) {
+  if (!s_axpDev) return false;
+  uint8_t cur = 0U;
+  if (!i2cReadReg8(s_axpDev, reg, &cur, 1U)) {
+    return i2cWriteReg8(s_axpDev, reg, setMask);
+  }
+  const uint8_t nxt = static_cast<uint8_t>((cur & static_cast<uint8_t>(~clrMask)) | setMask);
+  return (nxt == cur) ? true : i2cWriteReg8(s_axpDev, reg, nxt);
+}
+
 extern "C" bool gdHalPollBatteryStatusIfDue(uint32_t nowMs) {
-    static uint32_t s_lastPollMs = 0U;
+    static uint32_t s_lastPollMs  = 0U;
+    static uint8_t  s_lastPresent = 0xFFU;
     if (nowMs < 2500UL || static_cast<uint32_t>(nowMs - s_lastPollMs) < 2500UL) return true;
     s_lastPollMs = nowMs;
-    static i2c_master_dev_handle_t s_axpDev = nullptr;
-    if (s_axpDev == nullptr) {
-        i2c_master_bus_handle_t bus = nullptr;
-        if (i2c_master_get_bus_handle(I2C_NUM_0, &bus) != ESP_OK || bus == nullptr) return true;
-        i2c_device_config_t dc = {};
-        dc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-        dc.device_address  = 0x34;
-        dc.scl_speed_hz    = 400000;
-        if (i2c_master_bus_add_device(bus, &dc, &s_axpDev) != ESP_OK) { s_axpDev = nullptr; return true; }
+
+    // Non-contending I2C0 lock so touch polling on Task_InputTouch never jitters!
+    I2cLockGuard lock(pdMS_TO_TICKS(15));
+    if (!lock.ok) return true;
+    if (s_axpDev == nullptr && !i2cAddDevLocked(kAxp2101Addr, s_axpDev)) {
+        return true;
     }
-    auto rd8 = [&](uint8_t r, uint8_t& v) -> bool {
-        return i2c_master_transmit_receive(s_axpDev, &r, 1U, &v, 1U, 40) == ESP_OK;
-    };
+
     uint8_t st0 = 0U, st1 = 0U, vbH = 0U, vbL = 0U, soc = 0xFFU;
-    if (rd8(0x00U, st0) && rd8(0x01U, st1) && rd8(0x34U, vbH) && rd8(0x35U, vbL)) {
-        (void)rd8(0xA4U, soc);
-        gdHalStorePackedBatteryStatus(gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc));
+    if (i2cReadReg8(s_axpDev, 0x00U, &st0, 1U) &&
+        i2cReadReg8(s_axpDev, 0x01U, &st1, 1U) &&
+        i2cReadReg8(s_axpDev, 0x34U, &vbH, 1U) &&
+        i2cReadReg8(s_axpDev, 0x35U, &vbL, 1U)) {
+        (void)i2cReadReg8(s_axpDev, 0xA4U, &soc, 1U);
+        const uint32_t pk = gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc);
+        gdHalStorePackedBatteryStatus(pk);
+        const uint8_t pres = ((pk & 0x01UL) != 0UL) ? 1U : 0U;
+        if (pres != s_lastPresent) {
+            s_lastPresent = pres;
+            // Enable flat-100mA cell charger ONLY while a valid 2.50..4.45V LiPo cell is detected
+            (void)axpUpdateBits(0x18U, 0x02U, pres ? 0x02U : 0x00U);
+            (void)axpUpdateBits(0x69U, 0x37U, pres ? 0x01U : 0x00U);
+        }
     }
     return true;
 }
@@ -371,31 +388,21 @@ bool initAxp2101BatterylessUsb() {
     return false;
   }
   uint8_t chipId = 0;
-  uint8_t st1    = 0;
+  uint8_t st0    = 0;
   (void)i2cReadReg8(s_axpDev, 0x03, &chipId, 1);
-  (void)i2cReadReg8(s_axpDev, 0x00, &st1, 1);
+  (void)i2cReadReg8(s_axpDev, 0x00, &st0, 1);
 
   // 1. Prevent battery-missing or PWROK fault halts when running purely from 5V USB-C
   (void)i2cWriteReg8(s_axpDev, 0x10, 0x30); // PMU common cfg: disable PWROK auto-shutdown fault
   (void)i2cWriteReg8(s_axpDev, 0x22, 0x02); // Disable battery-fault power-off triggers
-  (void)i2cWriteReg8(s_axpDev, 0x50, 0x14); // Disable TS NTC thermistor pin to charger (no floating NTC fault)
+  (void)i2cWriteReg8(s_axpDev, 0x50, 0x14); // Disable TS NTC pin (0x50) for 2-pin MX1.25 header
 
-  // 2. Raise USB VBUS input current limit to 2000 mA / unlimited & VINDPM 4.36V for LCD + GunkDong OTG load
-  (void)i2cWriteReg8(s_axpDev, 0x14, 0x06); // VINDPM = 4.36V
-  (void)i2cWriteReg8(s_axpDev, 0x15, 0x06); // Input current limit = 2000 mA / unlimited
-  (void)i2cWriteReg8(s_axpDev, 0x16, 0x05); // VSYS min = 4.1V
+  // 2. Plug-and-play USB OTG + LiPo hybrid input path: VINDPM = 4.36V, VBUS = 1500mA, VSYS = 3.00V floor
+  (void)axpUpdateBits(0x15U, 0x0FU, 0x06U);  // VINDPM = 4.36 V
+  (void)axpUpdateBits(0x16U, 0x07U, 0x04U);  // VBUS input current limit = 1500 mA
+  (void)axpUpdateBits(0x24U, 0x07U, 0x04U);  // VSYS minimum / cutoff floor = 3.00 V
 
-  // 3. Batteryless safety: if no Li-Ion cell is attached, disable cell charger
-  const bool batPresent = ((st1 & 0x08U) != 0U);
-  uint8_t chgCtrl = 0;
-  if (i2cReadReg8(s_axpDev, 0x18, &chgCtrl, 1)) {
-    if (!batPresent) {
-      chgCtrl &= static_cast<uint8_t>(~0x02U);
-    }
-    (void)i2cWriteReg8(s_axpDev, 0x18, chgCtrl);
-  }
-
-  // 4. Immediately enable 3.30V system & LCD/touch/SD rails (DCDC1 + ALDO1..4 + BLDO1..2 + DLDO1)
+  // 3. Immediately enable 3.30V system & LCD/touch/SD rails (DCDC1 + ALDO1..4 + BLDO1..2 + DLDO1)
   (void)i2cWriteReg8(s_axpDev, 0x82, 0x12); // DCDC1 = 3.30V
   uint8_t dcEn = 0x01;
   if (i2cReadReg8(s_axpDev, 0x80, &dcEn, 1)) {
@@ -413,47 +420,35 @@ bool initAxp2101BatterylessUsb() {
   }
   (void)i2cWriteReg8(s_axpDev, 0x90, ldoEn0);
 
-  // 5. Enable OTG 5V VBUS output / GPIO1 high-drive gate when powered from UART-C
+  // 4. Enable OTG 5V VBUS output / GPIO1 high-drive gate when powered from UART-C
   (void)i2cWriteReg8(s_axpDev, 0x19, 0x06);
   (void)i2cWriteReg8(s_axpDev, 0x27, 0x06);
 
   for (uint8_t r = 0x48; r <= 0x4A; ++r) {
     (void)i2cWriteReg8(s_axpDev, r, 0xFF);
   }
-    // [GUNK_AXP2101_280MAH_PROFILE] Safe 280 mAh 3.7V LiPo + USB OTG hybrid power-path profile
-    {
-        auto gdAxpRd8 = [&](uint8_t reg, uint8_t& val) -> bool { return ([&]() -> bool { i2c_master_bus_handle_t _bus = nullptr; if (i2c_master_get_bus_handle(I2C_NUM_0, &_bus) != ESP_OK || !_bus) return false; i2c_device_config_t _dc = {}; _dc.dev_addr_length = I2C_ADDR_BIT_LEN_7; _dc.device_address = 0x34; _dc.scl_speed_hz = 400000; i2c_master_dev_handle_t _dv = nullptr; if (i2c_master_bus_add_device(_bus, &_dc, &_dv) != ESP_OK) return false; const bool _ok = (i2c_master_transmit_receive(_dv, &reg, 1U, &val, 1U, 50) == ESP_OK); (void)i2c_master_bus_rm_device(_dv); return _ok; })(); };
-        auto gdAxpWr8 = [&](uint8_t reg, uint8_t val) -> bool { return ([&]() -> bool { i2c_master_bus_handle_t _bus = nullptr; if (i2c_master_get_bus_handle(I2C_NUM_0, &_bus) != ESP_OK || !_bus) return false; i2c_device_config_t _dc = {}; _dc.dev_addr_length = I2C_ADDR_BIT_LEN_7; _dc.device_address = 0x34; _dc.scl_speed_hz = 400000; i2c_master_dev_handle_t _dv = nullptr; if (i2c_master_bus_add_device(_bus, &_dc, &_dv) != ESP_OK) return false; const uint8_t _b[2] = {reg, val}; const bool _ok = (i2c_master_transmit(_dv, _b, 2U, 50) == ESP_OK); (void)i2c_master_bus_rm_device(_dv); return _ok; })(); };
-        auto gdAxpUpd = [&](uint8_t reg, uint8_t clrMask, uint8_t setMask) -> bool {
-            uint8_t cur = 0U;
-            if (!gdAxpRd8(reg, cur)) return gdAxpWr8(reg, setMask);
-            const uint8_t nxt = static_cast<uint8_t>((cur & static_cast<uint8_t>(~clrMask)) | setMask);
-            return (nxt == cur) ? true : gdAxpWr8(reg, nxt);
-        };
-        uint8_t chipId = 0U;
-        if (gdAxpRd8(0x03U, chipId) && ((chipId & 0xCFU) == 0x4AU)) {
-            (void)gdAxpUpd(0x15U, 0x0FU, 0x06U); // VINDPM = 4.36 V
-            (void)gdAxpUpd(0x16U, 0x07U, 0x04U); // VBUS limit = 1500 mA
-            (void)gdAxpUpd(0x24U, 0x07U, 0x04U); // VSYS cutoff = 3.00 V
-            (void)gdAxpUpd(0x50U, 0x1FU, 0x10U); // Disable TS pin block (2-pin MX1.25)
-            (void)gdAxpUpd(0x30U, 0x02U, 0x0DU); // Enable VBAT/VBUS/VSYS ADCs
-            (void)gdAxpUpd(0x68U, 0x01U, 0x01U); // Enable battery detection
-            (void)gdAxpUpd(0x61U, 0x0FU, 0x01U); // Pre-charge = 25 mA
-            (void)gdAxpUpd(0x62U, 0x1FU, 0x06U); // Fast charge = 150 mA
-            (void)gdAxpUpd(0x63U, 0x1FU, 0x11U); // Termination = 25 mA + enabled
-            (void)gdAxpUpd(0x64U, 0x07U, 0x03U); // Target CV = 4.20 V
-            (void)gdAxpUpd(0x18U, 0x0FU, 0x0AU); // Enable LiPo charger + fuel gauge
-            uint8_t st0 = 0U, st1 = 0U, vbH = 0U, vbL = 0U, soc = 0xFFU;
-            (void)gdAxpRd8(0x00U, st0);
-            (void)gdAxpRd8(0x01U, st1);
-            (void)gdAxpRd8(0x34U, vbH);
-            (void)gdAxpRd8(0x35U, vbL);
-            (void)gdAxpRd8(0xA4U, soc);
-            const uint32_t pk = gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc);
-            gdHalStorePackedBatteryStatus(pk);
-            (void)gdAxpUpd(0x69U, 0x37U, ((pk & 1UL) != 0UL) ? 0x01U : 0x00U);
-        }
-    }
+
+  // 5. Plug-and-Play Flat-100mA AXP2101 LiPo Profile (Zero NVS Menus, safe for >=250 mAh 2-pin MX1.25 cells):
+  //    25 mA pre-charge (0x61), flat 100 mA CC (0x62 = 0x04), 25 mA termination (0x63), 4.20 V CV (0x64)
+  (void)axpUpdateBits(0x30U, 0x02U, 0x0DU);  // Enable VBAT / VBUS / VSYS ADCs
+  (void)axpUpdateBits(0x68U, 0x01U, 0x01U);  // Enable battery detection
+  (void)axpUpdateBits(0x61U, 0x0FU, 0x01U);  // Pre-charge = 25 mA
+  (void)axpUpdateBits(0x62U, 0x1FU, 0x04U);  // Constant-current fast charge = flat 100 mA (4 * 25 mA)
+  (void)axpUpdateBits(0x63U, 0x1FU, 0x11U);  // Termination = 25 mA + termination enabled
+  (void)axpUpdateBits(0x64U, 0x07U, 0x03U);  // CV target = 4.20 V
+  (void)axpUpdateBits(0x18U, 0x08U, 0x08U);  // Enable fuel gauge
+
+  uint8_t st1 = 0U, vbH = 0U, vbL = 0U, soc = 0xFFU;
+  (void)i2cReadReg8(s_axpDev, 0x00U, &st0, 1U);
+  (void)i2cReadReg8(s_axpDev, 0x01U, &st1, 1U);
+  (void)i2cReadReg8(s_axpDev, 0x34U, &vbH, 1U);
+  (void)i2cReadReg8(s_axpDev, 0x35U, &vbL, 1U);
+  (void)i2cReadReg8(s_axpDev, 0xA4U, &soc, 1U);
+  const uint32_t pk = gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc);
+  gdHalStorePackedBatteryStatus(pk);
+  const bool cellAttached = ((pk & 0x01UL) != 0UL);
+  (void)axpUpdateBits(0x18U, 0x02U, cellAttached ? 0x02U : 0x00U);
+  (void)axpUpdateBits(0x69U, 0x37U, cellAttached ? 0x01U : 0x00U);
   return true;
 }
 

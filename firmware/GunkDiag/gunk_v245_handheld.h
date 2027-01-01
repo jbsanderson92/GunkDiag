@@ -26,9 +26,11 @@ struct GunkV245MenuRowOut {
 // Post-flash $20 + 1,500 ms bus settle (RPM == 0) transient U2105..U214F neighbor sweep
 void gunkV245SweepPostFlashTransientUCodes(uint32_t settleMs = 1500U);
 
-// State queries for icm2_ui.cpp
+// State queries for icm2_ui.cpp & flight recorder
 bool        gunkV245IsWorkerBusy();
+bool        gunkV245IsFlashWriteActive();
 const char* gunkV245StatusLine();
+void        gunkV245SetBootResetStatus(const char* msg);
 
 // Gunk Modules (SCR_GUNK_MODULES_V25)
 int  gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows);
@@ -75,3 +77,7 @@ void gunkV245ActivateCimSclStatusRow(int rowIdx, bool& outJumpToGunkModules);
 // SDM 0x250 Airbag
 int  gunkV245BuildSdmAirbagRows(GunkV245MenuRowOut* outRows, int maxRows);
 void gunkV245ActivateSdmAirbagRow(int rowIdx);
+
+// Offline GunkSPS (SCR_OFFLINE_GUNKSPS_V25: Live $1A Gather + Cross-Flash Shield + Stock vs Enhanced BLKX Flash)
+int  gunkV245BuildOfflineSpsRows(GunkV245MenuRowOut* outRows, int maxRows);
+void gunkV245ActivateOfflineSpsRow(int rowIdx);
