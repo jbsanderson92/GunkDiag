@@ -51,6 +51,23 @@
 
 ---
 
+## Live `v3.0.0` Handheld UI & Companion `GunkDong` DIY Hardware Gallery
+
+<p align="center">
+  <img src="docs/images/gunk-v3-ecosystem-and-diy-collage.jpg" alt="GunkDiag v3.0.0 Wireless BLE 5.0 APPS Menus and Companion GunkDong DIY ESP32-C6 Dual-CAN Hardware Build" width="820" />
+  <br />
+  <em><code>GunkDiag v3.0.0</code> mechanic-friendly <code>APPS</code> menus with live 4-bar Battery + 4-bar BLE 5.0 HUD alongside the companion <code>GunkDong</code> DIY Dual-CAN perfboard build.</em>
+</p>
+
+| `APPS` — Wireless Module Upgrades, SRS Check & Guided Wizards | `APPS` — TCM Setup, `Gunk68K`, Repair Guide & `sec_nvs` Vault |
+| :---: | :---: |
+| <img src="docs/images/gunkdiag-v3-apps-upgrades-and-srs.jpg" alt="GunkDiag APPS screen showing Module Upgrades & Options WIRELESS OK, Airbag & Seatbelt SRS CHECK, Steering Lock & Keys, Service Wizards GUIDED, Full Car Fault Sweep, and Live Module Diagnostics" width="410" /> | <img src="docs/images/gunkdiag-v3-apps-tools-and-vault.jpg" alt="GunkDiag APPS screen showing Live Module Diagnostics, Transmission Setup TCM, Gunk68K Card Emulator, Workshop Repair Guide, Custom File Flasher, and Security Key Vault READY" width="410" /> |
+| *`Module Upgrades & Options [WIRELESS OK]`, `Airbag & Seatbelt SRS [SRS CHECK]`, `Steering Lock & Keys`, and `Service Wizards [GUIDED]`* | *`Transmission Setup (TCM)`, `Gunk68K Card Emulator`, `Workshop Repair Guide`, `Custom File Flasher`, and internal `Security Key Vault [READY]`* |
+| **Companion `GunkDong` DIY Perfboard — Top Component Side** | **Companion `GunkDong` DIY Perfboard — Underside Wiring** |
+| <img src="docs/images/gunkdong-diy-perfboard-top.jpg" alt="Companion GunkDong ESP32-C6 DIY perfboard top side" width="380" /> | <img src="docs/images/gunkdong-diy-perfboard-underside.jpg" alt="Companion GunkDong ESP32-C6 DIY perfboard underside wiring" width="380" /> |
+
+---
+
 ## Complete `/docs` Technical & Builder Reference Library
 
 | Reference Document | What It Covers |
