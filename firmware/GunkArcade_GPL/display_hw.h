@@ -1,7 +1,11 @@
 /*
- * GunkDiag(TM) - Dual-Board LovyanGFX DisplayHw Adapter (ESP32-P4 ST7796 & ESP32-S3 ST77922)
+ * GunkArcade_GPL (app1 @ 0x650000) — Standalone GPL-2.0 Arcade Partition
  * Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Note: The separate firmware/GunkDiag/ (app0) diagnostic target is licensed
+ * separately under root LICENSE.md; this author-owned source file inside
+ * firmware/GunkArcade_GPL/ (app1) is licensed under GPL-2.0-or-later.
  */
 #ifndef S3_MASTER_DISPLAY_HW_H
 #define S3_MASTER_DISPLAY_HW_H

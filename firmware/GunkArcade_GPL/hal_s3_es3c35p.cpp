@@ -1,7 +1,11 @@
 /*
- * GunkDiag(TM) - Minimal Register/Pin HAL for ES3C35P ESP32-S3 3.5" QSPI
+ * GunkArcade_GPL (app1 @ 0x650000) — Standalone GPL-2.0 Arcade Partition
  * Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Note: The separate firmware/GunkDiag/ (app0) diagnostic target is licensed
+ * separately under root LICENSE.md; this author-owned source file inside
+ * firmware/GunkArcade_GPL/ (app1) is licensed under GPL-2.0-or-later.
  */
 #include "board_hal.h"
 

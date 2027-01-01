@@ -1125,13 +1125,8 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
                          writeDid3B(vm, 0x6CU, nullptr, 0U, nrc) &&
                          writeDid3B(vm, 0x63U, nullptr, 0U, nrc) &&
                          writeDid3B(vm, 0x66U, nullptr, 0U, nrc);
-#if GUNKDIAG_PRIVATE_REMAN
-            } else {
-                execOk = writeDid3B(vm, 0x42U, nullptr, 0U, nrc);
-#else
             } else {
                 execOk = false;
-#endif
             }
             break;
         }

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Shared verified staging & Dual-OTA commit engine for:
- *   1. USB-C CDC Serial (`p4push` base64 stream from DongleSuite93BLS.exe)
+ *   1. USB-C CDC Serial (`p4push` base64 stream from GunkDongleSuite_9440.exe)
  *   2. High-Speed Wi-Fi 6 HTTP (`POST /api/ota_p4`, `/api/gpack_upload`, `/api/c6fw_upload`)
  *   3. Chunked BLE 5.0 GATT OTA Receiver (`6E400010-...` COBS Dual-OTA service)
  *

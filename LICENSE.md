@@ -6,7 +6,9 @@
 
 ## Part A — Firmware, Source Code, Scripts & Compiled Binaries (`SPDX: PolyForm-Noncommercial-1.0.0`)
 
-All firmware, source code, host scripts, schemas, and compiled binaries in this repository are licensed for **personal, hobbyist, educational, and non-commercial DIY home builds only** under the **PolyForm Noncommercial License 1.0.0** below. Any commercial manufacturing, cloning, paid flashing/tuning services, bundling, or resale of hardware, boards, or kits running or derived from this software without prior written authorization from **Sanderson Tech LLC** is strictly prohibited.
+> **Dual-Partition `app1` (`GunkArcade_GPL`) GPL-2.0 Scope Carve-Out:** Part A applies to `firmware/GunkDiag/**` (`app0` diagnostic handheld firmware), host scripts, schemas, and `app0` binaries. The separate standalone `app1` arcade partition located under `firmware/GunkArcade_GPL/**` (compiled into its own isolated `ota_1` binary at `0x650000`) is licensed under the **GNU General Public License v2.0 or later (`SPDX-License-Identifier: GPL-2.0-or-later`)**—see `firmware/GunkArcade_GPL/LICENSE` and `LICENSES/GPL-2.0.txt` (with third-party MIT notice in `firmware/GunkArcade_GPL/games/micro_theft/LICENSE`).
+
+All `firmware/GunkDiag/**` (`app0`) firmware, source code, host scripts, schemas, and compiled `app0` binaries in this repository are licensed for **personal, hobbyist, educational, and non-commercial DIY home builds only** under the **PolyForm Noncommercial License 1.0.0** below. Any commercial manufacturing, cloning, paid flashing/tuning services, bundling, or resale of hardware, boards, or kits running or derived from this software without prior written authorization from **Sanderson Tech LLC** is strictly prohibited.
 
 ```text
 # PolyForm Noncommercial License 1.0.0
@@ -152,5 +154,5 @@ All hardware wiring documentation, connector pinouts, circuit schematics, PCB la
 
 ## Part C — Trademark & Brand Reservation + Clean-Room Interoperability Disclaimer
 
-- **Sanderson Tech LLC Trademarks:** `ICM67™`, `GunkDiag™`, `Gunk Diagnostics™`, `GunkDong™`, and `Gunk Dongle™` are proprietary trademarks and product brands of **Sanderson Tech LLC**. Nothing in Parts A or B grants any right to use these names, logos, or trade dress to market, endorse, or sell third-party hardware, kits, or services.
+- **Sanderson Tech LLC Trademarks:** `ICM67™`, `GunkDiag™`, `Gunk Diagnostics™`, `GunkDong™`, `Gunk Dongle™`, `Gunk Dongle Suite™`, and `Gunk68K™` are proprietary trademarks and product brands of **Sanderson Tech LLC**. Nothing in Parts A or B grants any right to use these names, logos, or trade dress to market, endorse, or sell third-party hardware, kits, or services.
 - **Nominative Fair-Use & Clean-Room Notice:** `Saab`, `General Motors` (`GM`), `GMLAN`, `Tech 2`, `Tech2Win`, `TIS2000`, `GlobalTIS`, `WIS`, `Trionic`, and `GameShark` are trademarks of their respective owners and are referenced solely under nominative fair use to identify vehicle bus interoperability. Zero OEM firmware binaries, calibration images, PCMCIA images, or proprietary security keys/constants are hosted or distributed in this repository.

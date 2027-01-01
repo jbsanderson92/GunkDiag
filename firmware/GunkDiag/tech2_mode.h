@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#define GUNKDIAG_HAS_TECH2_RUNNER 0
+
 class IcmLinkPort;
 class IcmRouter;
 

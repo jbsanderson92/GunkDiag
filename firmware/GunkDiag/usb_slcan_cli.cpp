@@ -914,10 +914,14 @@ void handleLine(const char* s, size_t len, char term) {
     } else if (strcasecmp(s, "flasher") == 0 || strncasecmp(s, "flasher ", 8) == 0) {
         flasherCliCommand(s + 7, Serial);
     } else if (strcasecmp(s, "tech2") == 0) {
+#if GUNKDIAG_HAS_TECH2_RUNNER
         requestSdFlush();
         Serial.println("[BOOT] Flushing SD & switching to Gunk68K Virtual Machine...");
         delay(100);
         requestTech2Reboot();
+#else
+        Serial.println("[GUNK68K] Run Gunk68K Card Emulator in Gunk Dongle Suite on Windows.");
+#endif
     } else if (strcasecmp(s, "testmode") == 0) {
         const bool on = toggleGaugeTestMode();
         if (g_taskHandleUi) xTaskNotifyGive(g_taskHandleUi);

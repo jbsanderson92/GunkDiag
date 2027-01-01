@@ -79,11 +79,7 @@ static const WizardRecipeDef kRecipes[WIZ_RCP_COUNT] = {
       kGateWriteSec, 10700, WIZ_UI_STANDARD,
       "CIM", "CIM Column Integration Module", "0x245",
       "Turn Ignition OFF, install target CIM, turn Ignition ON", "Keep working transponder key in ISM & wheels centered",
-#if GUNKDIAG_PRIVATE_REMAN
-      2, { "Add / Marry Replacement CIM", "In-Car Backup & Release CIM", nullptr, nullptr, nullptr } },
-#else
       1, { "Add / Marry Replacement CIM", nullptr, nullptr, nullptr, nullptr } },
-#endif
 
     { WIZ_RCP_9440_ISM_SCL, WIZ_HUB_ADD_REMOVE, WIZ_PLAT_9440, 2003, 2014,
       kGateWriteSec, 10700, WIZ_UI_STANDARD,

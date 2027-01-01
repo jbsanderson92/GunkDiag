@@ -22,7 +22,7 @@ static constexpr const char* SAS_SHARD_DIR              = "/SAS_SD";
 static constexpr const char* SAS_BACKUP_DIR             = "/SECURITY/BACKUPS";
 static constexpr const char* SAS_LEGACY_BACKUP_DIR      = "/SAS_SD/BACKUPS";
 static constexpr const char* SAS_BACKUP_GOLDEN_NAME     = "golden_master.ssa";
-static constexpr const char* SAS_BACKUP_PRE_VIRGIN_NAME = "pre_virginize_last.ssa";
+static constexpr const char* SAS_BACKUP_PRE_VIRGIN_NAME = "pre_reset_sas_last.ssa";
 static constexpr size_t      SAS_MAX_BACKUP_CARS        = 160U; // >= 128 vehicles in OPI PSRAM
 
 enum class SasCardStatus : uint8_t {
@@ -55,13 +55,13 @@ struct SasCardInfo {
 // PCMCIA linear-flash geometry of the SSA record that SsaRecordFmt modifies:
 //   0x00FE0000 .. 0x00FE02C9 (714 bytes) = 20 B header (0xB1 id, status, 10 B TIS serial, DB ver, FreeShots, 0xFFFF)
 //   + 11 x 26 B VINTuples @ +0x014 + 51 x 8 B SeedTuples @ +0x132. Nothing else in the 64 KB
-//   sector (or the 32 MB image) is ever touched by ACCESS or VIRGINIZE.
+//   sector (or the 32 MB image) is ever touched by ACCESS or RESET SAS RECORD.
 static constexpr uint32_t SAS_CARD_EXPECTED_BYTES = 32UL * 1024UL * 1024UL;
 
 enum class SasSectorBadge : uint8_t {
     NO_CARD      = 0,
-    VIRGIN_BLANK = 1,   // INIT_AUTH erased 0xFF record (ready for Tech 2 "Obtain Security Access")
-    UNCONFIGURED = 2,   // PRE_AUTH seeds awaiting patch, or hollow 0-seed record needing VIRGINIZE
+    VIRGIN_BLANK = 1,   // INIT_AUTH erased 0xFF record (ready for 68K "Obtain Security Access")
+    UNCONFIGURED = 2,   // PRE_AUTH seeds awaiting patch, or hollow 0-seed record needing SAS reset
     ACTIVE       = 3    // 0xB1 0x00 POST_AUTH + >=1 solved module seed/key pairs
 };
 
@@ -964,7 +964,7 @@ inline bool sasRestoreSsa(const char* backupFileName,
     return sasRestoreSsaNoLock(backupFileName, outInfo, msgOut, msgCap, nullptr);
 }
 
-// VIRGINIZE / REMOVE flow: automatically saves /SAS_SD/BACKUPS/pre_virginize_last.ssa if the active
+// RESET SAS RECORD / REMOVE flow: automatically saves /SECURITY/BACKUPS/pre_reset_sas_last.ssa if the active
 // 714-byte SSA block is non-blank, then restores ONLY 0x00FE0000..0x00FE02C9 to erased-flash (0xFF)
 // via "r+", invalidates /tech2/ssa_nvram.bin, and read-back verifies all 714 bytes == 0xFF.
 inline bool sasRemoveAccessNoLock(SasCardInfo& outInfo, char* msgOut, size_t msgCap,
@@ -1023,13 +1023,13 @@ inline bool sasRemoveAccessNoLock(SasCardInfo& outInfo, char* msgOut, size_t msg
     sasInspectCardNoLock(outInfo, cardPath);
     if (msgOut && msgCap) {
         if (wr != sizeof(ff)) {
-            snprintf(msgOut, msgCap, "VIRGINIZE WRITE FAILED");
+            snprintf(msgOut, msgCap, "SAS RESET WRITE FAILED");
         } else if (!verified) {
-            snprintf(msgOut, msgCap, "VIRGINIZE VERIFY FAILED");
+            snprintf(msgOut, msgCap, "SAS RESET VERIFY FAILED");
         } else if (savedSafety) {
-            snprintf(msgOut, msgCap, "VIRGINIZED (UNDO: pre_virginize_last)");
+            snprintf(msgOut, msgCap, "SAS RECORD RESET (UNDO SAVED)");
         } else {
-            snprintf(msgOut, msgCap, "VIRGINIZED: 714B @FE0000 = 0xFF");
+            snprintf(msgOut, msgCap, "SAS RECORD RESET: 714B @FE0000 = 0xFF");
         }
     }
     return verified;

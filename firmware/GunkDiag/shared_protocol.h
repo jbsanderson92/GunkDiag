@@ -623,7 +623,7 @@ typedef struct {
 typedef enum : uint8_t {
     ICM_MAR_ACT_STATUS        = 0x00,
     ICM_MAR_ACT_ARM_LEARN     = 0x01,
-    ICM_MAR_ACT_VIRGINIZE     = 0x02,
+    ICM_MAR_ACT_RESET_SAS     = 0x02,
     ICM_MAR_ACT_SET_VIN       = 0x03,
     ICM_MAR_ACT_PROPOSE_CODES = 0x04,
     ICM_MAR_ACT_FAKE_CODES    = 0x05

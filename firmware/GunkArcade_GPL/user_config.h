@@ -1,13 +1,11 @@
 /*
- * GunkDiag(TM) - Handheld OBD-II Configuration (paired with GunkDong USB-C)
+ * GunkArcade_GPL (app1 @ 0x650000) — Standalone GPL-2.0 Arcade Partition
  * Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Pure OBD-II diagnostic client configuration:
- *  - Full 480x320 handheld viewport (TOP_CROP_PIXELS = 0)
- *  - Signature 52px bottom < / status capsule / > navigation dock (BOTTOM_NAV_BTN_H = 48)
- *  - Zero SID / SID-HPD / Virtual O-Bus / ICM2 head-unit bus spoofing
- *  - Zero proprietary GM/Saab ROMs or immobilizer cipher tables
+ * Note: The separate firmware/GunkDiag/ (app0) diagnostic target is licensed
+ * separately under root LICENSE.md; this author-owned source file inside
+ * firmware/GunkArcade_GPL/ (app1) is licensed under GPL-2.0-or-later.
  */
 #pragma once
 #ifndef SAAB_ICM2_USER_CONFIG_H

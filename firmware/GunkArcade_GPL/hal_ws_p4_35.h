@@ -1,18 +1,11 @@
 /*
- * GunkDiag(TM) - Minimal Hardware HAL for Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5
+ * GunkArcade_GPL (app1 @ 0x650000) — Standalone GPL-2.0 Arcade Partition
  * Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Hardware map (batteryless 5V USB operation):
- *  - Onboard ESP32-C6 reset: GPIO54 held LOW (power save), Speaker PA GPIO53 held LOW
- *  - I2C0 (400 kHz): SDA=GPIO7, SCL=GPIO8
- *      * AXP2101 PMIC @ 0x34 (batteryless 5V USB, 2A VBUS limit, LCD/system rails, OTG 5V VBUS)
- *      * TCA9554 IO Expander @ 0x20 (probed & configured when populated for LCD RST/CS/BL/VBUS)
- *      * FT6336 @ 0x38 (with GT911 @ 0x5D/0x14 fallback), TP_RST=GPIO50, TP_INT=GPIO29
- *  - ST7796 80 MHz SPI2 DMA (480x320 landscape):
- *      * MOSI=GPIO20, SCLK=GPIO21, CS=GPIO23, DC=GPIO26, RST=GPIO27, BL=GPIO28
- *  - 4-bit SDIO 3.0 MicroSD (LDO_VO4 ch4 + Q1 gate GPIO45=LOW):
- *      * CLK=GPIO43, CMD=GPIO44, D0..D3=GPIO39,40,41,42
+ * Note: The separate firmware/GunkDiag/ (app0) diagnostic target is licensed
+ * separately under root LICENSE.md; this author-owned source file inside
+ * firmware/GunkArcade_GPL/ (app1) is licensed under GPL-2.0-or-later.
  */
 #pragma once
 #ifndef GUNKDIAG_HAL_WS_P4_35_H_

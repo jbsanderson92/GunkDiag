@@ -42,6 +42,13 @@
 - **Handheld Target Board:** [Waveshare `ESP32-P4-WIFI6-Touch-LCD-3.5`](https://docs.waveshare.com/ESP32-P4-WIFI6-Touch-LCD-3.5) • [WCH CH343 USB-UART Driver](https://www.wch-ic.com/downloads/CH343SER_EXE.html)
 - **Arcade (`app1` @ `0x650000`) Credits & Licenses ([`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)):** [**Freedoom `v0.13.0`**](https://freedoom.github.io/download.html) • [**ESP-DOOM**](https://github.com/rear16/ESP-DOOM) / [**doomgeneric**](https://github.com/ozkl/doomgeneric) / [**Chocolate Doom**](https://github.com/chocolate-doom/chocolate-doom) • [**OpenLara**](https://github.com/XProger/OpenLara/releases) • [**gnuboy**](https://github.com/rofl0r/gnuboy) / [**Retro-Go**](https://github.com/ducalex/retro-go) / [**gbdev Homebrew Hub**](https://hh.gbdev.io/)
 
+
+> [!IMPORTANT]
+> **One Active Controller at a Time (`USB-C` Priority + Direct Windows Bluetooth LE):**  
+> - `GunkDong` serves **one active controller at once**: either **`GunkDongleSuite_9440.exe` / `Gunk68K.exe`** on Windows (USB-C or Bluetooth LE) **or** the **`GunkDiag` Handheld** (USB-C OTG or BLE 5.0). Both host bindings (`pcid` + `bhid`) stay saved in NVS, **one active at a time**—disconnect the Handheld or close the PC USB port (`DTR=0`) before switching hosts. An open USB-C port (`DTR=1` with live USB `SOF`) immediately preempts Bluetooth LE and resumes BLE advertising within `250 ms` of port close or cable unplug.  
+> - **Windows 10/11 Bluetooth LE:** Simply turn **Bluetooth ON** in Windows Quick Settings and click **Connect** inside `GunkDongleSuite_9440.exe` or `Gunk68K.exe`. **Do NOT pair `GunkDong` in *Windows Settings › Bluetooth & devices***—the Suite connects directly over WinRT GATT, and an OS-level pairing can hold the link in the background and hide the dongle from the Suite.  
+> - **Why NXP `TJA` (`TJA1040` / `TJA1050` / `TJA1051T/3`) Is Mentioned Alongside `SN65HVD230` (`VP230`):** NXP `TJA`-series transceivers are the factory `500 kbps` P-Bus HS-CAN transceivers soldered onboard most vehicle modules (`CIM`, `ECM`, `TCM`, `MIU`, `ESP`). The DIY `GunkDong` BOM specifies `3.3 V` single-supply **`SN65HVD230` (`VP230`)** for simple `3.3 V`-only `ESP32-C6` wiring; if building a custom PCB with **`TJA1051T/3`** to match the vehicle modules' transceiver family, note it is **not** pin-equivalent to a `3.3 V` `VP230` breakout (`TJA1051T/3` requires **`5 V` on `Pin 3 VCC`**, **`3.3 V` on `Pin 5 VIO`**, and `Pin 8 S = GND`).
+
 ---
 
 ## Complete `/docs` Technical & Builder Reference Library

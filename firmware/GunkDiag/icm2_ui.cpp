@@ -598,7 +598,7 @@ enum UiConfirmKind : uint8_t {
     UI_CONFIRM_LAUNCH       = 1,   // "Are you sure you want to launch?"  [ CANCEL ] / [ LAUNCH ]
     UI_CONFIRM_EXIT         = 2,   // "Are you sure you want to exit?"    [ CANCEL ] / [ EXIT ]
     UI_CONFIRM_WIS_DTC      = 3,   // "ARE YOU SURE?" / "OPEN WIS DOC FOR [DTC]?" [ CANCEL ] / [ YES ]
-    UI_CONFIRM_SAS_VIRGIN   = 5,   // "VIRGINIZE SSA SECTOR?"  [ CANCEL ] / [ VIRGINIZE ]
+    UI_CONFIRM_SAS_RESET    = 5,   // "RESET SSA RECORD?"  [ CANCEL ] / [ RESET ]
     UI_CONFIRM_SAS_RESTORE  = 6,   // "RESTORE SSA BACKUP?"    [ CANCEL ] / [ RESTORE ]
     UI_CONFIRM_CAN_FILT_CLR = 7,   // "CLEAR CAN WHITELIST?"   [ CANCEL ] / [ CLEAR ]
     UI_CONFIRM_HCD          = 8,   // "ARE YOU SURE?" / "REBOOT INTO BULB CHECK?"            [ CANCEL ] / [ REBOOT ]
@@ -3785,7 +3785,7 @@ void acceptConfirm() {
         refreshSasBackupsList();
         s_sasUiValid = true;
         g_ui.rowsNeedCheck = true;
-        showToast(ok ? "VIRGINIZED (ROLLBACK SAVED)" : s_sasUiStatus, 2400UL);
+        showToast(ok ? "SAS RECORD RESET (ROLLBACK SAVED)" : s_sasUiStatus, 2400UL);
         syncTouchModeForCurrentScreen();
         markDirtyAll();
         return;
@@ -5785,7 +5785,7 @@ enum SecurityAccessRowId : uint8_t {
     SAS_ROW_BACKUPS        = 0,
     SAS_ROW_BACKUP_CURRENT,
     SAS_ROW_RESCAN,
-    SAS_ROW_VIRGINIZE,
+    SAS_ROW_RESET_SAS,
 };
 
 int buildSecurityAccessRowIds(SecurityAccessRowId* outIds, int maxIds) {
@@ -5800,7 +5800,7 @@ int buildSecurityAccessRowIds(SecurityAccessRowId* outIds, int maxIds) {
     push(SAS_ROW_BACKUPS);
     push(SAS_ROW_BACKUP_CURRENT);
     push(SAS_ROW_RESCAN);
-    push(SAS_ROW_VIRGINIZE);
+    push(SAS_ROW_RESET_SAS);
     return n;
 }
 
@@ -6454,8 +6454,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                     case SAS_ROW_RESCAN:
                         addK("Rescan 32 MB Card", "SYNC", ROW_ACTION);
                         break;
-                    case SAS_ROW_VIRGINIZE:
-                        addK("Reset Working 68K Card", "RESET", ROW_ACTION);
+                    case SAS_ROW_RESET_SAS:
+                        addK("Reset SAS Record", "RESET", ROW_ACTION);
                         break;
                 }
             }
@@ -7253,7 +7253,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             add("T8 Card-7 Poll", busFeatLabel(ICM_BUSTX_T8_CARD7_POLL));
             const char* icmStVal = (g_ui.debugMode == ICM_DBG_ON_FAKE)
                                        ? ((g_ui.busTxFlags & ICM_BUSTX_MARRIAGE_045) ? "FAKE MARRIED" : "FAKE (TX OFF)")
-                                       : (vArmed ? "TAP TO VIRGINIZE"
+                                       : (vArmed ? "TAP TO RESET"
                                                  : (isMarried ? "MARRIED (DIVORCE)" : "UNMARRIED"));
             add("ICM2 Status", icmStVal);
             add("O-Bus Poll Status", "", true);
@@ -7720,12 +7720,17 @@ void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
             return;
         }
         case UI_ACT_LAUNCH_TECH2:
+#if !GUNKDIAG_HAS_TECH2_RUNNER
+            showToast("RUN GUNK68K IN GUNK DONGLE SUITE ON WINDOWS", 3200UL);
+            return;
+#else
             if (!icm2CheckTech2LaunchAllowed(st, millis(), blockReason)) {
                 icm2_notify_error(ERR_SRC_CAN_BUS, 0xE1U, blockReason ? blockReason : "GUNK68K BLOCKED: PARK CAR", true);
                 return;
             }
             openConfirm(UI_CONFIRM_LAUNCH, act, "GUNK68K VM");
             return;
+#endif
         case UI_ACT_LAUNCH_FLASHER:
             if (!icm2CheckFlasherLaunchAllowed(st, millis(), blockReason)) {
                 icm2_notify_error(ERR_SRC_CAN_BUS, 0xE2U, blockReason ? blockReason : "FLASHER BLOCKED", true);
@@ -8310,6 +8315,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             if (idx >= 0 && idx < cnt) {
                 const AppMenuRowId selApp = ids[idx];
                 const bool allowedOffline = (selApp == APP_ROW_SD_CARD ||
+                                             selApp == APP_ROW_ESPTECH32 ||
                                              selApp == APP_ROW_SECURITY_ACCESS ||
                                              selApp == APP_ROW_SAAB_WIS ||
                                              selApp == APP_ROW_USB_CAN ||
@@ -8568,13 +8574,13 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                         }
                         markDirtyAll();
                         break;
-                    case SAS_ROW_VIRGINIZE:
+                    case SAS_ROW_RESET_SAS:
                         if (!boardHalSdMounted()) {
                             showToast("NO MICROSD INSERTED", 1800UL);
                         } else if (s_sasUiInfo.status == SasCardStatus::NO_BIN) {
                             showToast("NO 32 MB CARD ON SD", 1800UL);
                         } else {
-                            openConfirm(UI_CONFIRM_SAS_VIRGIN, UI_ACT_SAS_VIRGIN, "RESET 68K CARD ACCESS");
+                            openConfirm(UI_CONFIRM_SAS_RESET, UI_ACT_SAS_VIRGIN, "RESET SAS RECORD");
                         }
                         break;
                 }
@@ -9633,14 +9639,14 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                     showToast("UNMARRIED: PAIR VIA 68K");
                 } else if (g_ui.virginArmUntilMs == 0U || static_cast<int32_t>(nowMs - g_ui.virginArmUntilMs) >= 0) {
                     g_ui.virginArmUntilMs = nowMs + 2500UL;
-                    showToast("TAP AGAIN TO VIRGINIZE");
+                    showToast("TAP AGAIN TO RESET");
                 } else {
                     g_ui.virginArmUntilMs = 0U;
                     UiOutboundCmd cmd{};
                     cmd.type = UI_CMD_MARRIAGE_SYNC;
-                    cmd.data.marSync.action = ICM_MAR_ACT_VIRGINIZE;
+                    cmd.data.marSync.action = ICM_MAR_ACT_RESET_SAS;
                     pushUiCommand(cmd);
-                    showToast("VIRGINIZED");
+                    showToast("PAIRING RESET");
                 }
                 g_ui.rowsNeedCheck = true;
             } else if (idx == 6) {
@@ -14958,10 +14964,10 @@ void drawUnifiedConfirmModal(StripCanvas& c, uint32_t nowMs) {
             okLbl   = "YES";
             okStyle = UI_ACT_STYLE_ACCENT;
             break;
-        case UI_CONFIRM_SAS_VIRGIN:
-            q       = "Reset 714-byte access sector on 68K card?";
+        case UI_CONFIRM_SAS_RESET:
+            q       = "Reset 714-byte SAS record on 68K card?";
             sub     = "Auto-saves rollback & clears /SECURITY/sec_vault.bin";
-            okLbl   = "VIRGINIZE";
+            okLbl   = "RESET SAS";
             okStyle = UI_ACT_STYLE_DANGER;
             break;
         case UI_CONFIRM_SAS_RESTORE:
@@ -17950,6 +17956,10 @@ void executePendingAction(uint8_t targetBl) {
             s3FwRunSdUpdate(g_ui.pal);
             break; // never returns
         case UI_ACT_LAUNCH_TECH2: {
+#if !GUNKDIAG_HAS_TECH2_RUNNER
+            showToast("RUN GUNK68K IN GUNK DONGLE SUITE ON WINDOWS", 3200UL);
+            break;
+#else
             // Ensure /tech2/gunk_tech2_work.bin working clone exists so user's master tech2.bin stays pristine
             if (boardHalSdMounted()) {
                 Spi2Guard guard(true);
@@ -17965,6 +17975,7 @@ void executePendingAction(uint8_t targetBl) {
             vTaskDelay(pdMS_TO_TICKS(600));
             requestTech2Reboot();
             break;
+#endif
         }
         case UI_ACT_EXIT_SHELL:
             if (s_shellExitHandler) {

@@ -285,7 +285,7 @@ bool ensureOnboardGpackOpen() {
         if (s_spiffsGpackFile) s_spiffsGpackFile.close();
     }
 
-    // 2. Private_Shop XIP internal flash hook (0 bytes in Public Clean-Room GunkDiag)
+    // 2. Optional onboard XIP flash slot (0 bytes in Public Clean-Room GunkDiag)
     // [GPACK_PRIVATE_XIP_HOOK]
 
     // 3. Optional microSD expansion slot (/GUNKYstuff/FLASHER/gunk_my03_11.gpack)
