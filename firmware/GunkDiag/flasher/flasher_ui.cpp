@@ -705,7 +705,7 @@ void fuiDrawStep1SelectAction(StripCanvas& c, const FlashManifest* m, const UiTh
         c.drawRoundRect(8, 44, 464, 17, 4, COL_AMBER);
         c.setTextDatum(MC_DATUM);
         c.setTextColor(COL_AMBER);
-        c.drawString("PRE-CAR BUILD v2.4.6: 12.5-14.2V Maintainer + Wired USB-C + Backup Req",
+        c.drawString("v3.0.0 SAFETY: 12.5-14.2V Battery Charger + Staged USB/BLE + Backup Req",
                      240, 52, &fonts::Font0);
     }
 

@@ -229,23 +229,23 @@ const char* cimUiServiceTitle(uint8_t svcKind) {
 
 const char* cimAdjustUiScreenTitle(ScreenId scr) {
     switch (scr) {
-        case SCR_LED_ENABLE:        return "LED ENABLER";
-        case SCR_CIM_ADJUST_HOME:   return CIM_UI_APP_TITLE;
-        case SCR_CIM_KEY_VIEWER:    return "93LC66A & KEY SLOTS";
-        case SCR_CIM_5ISK_PAIR:     return "5-ISK & KEY PAIRING";
-        case SCR_CIM_SCL_STATUS:    return "UNPLUGGED-SCL STATUS";
-        case SCR_CIM_NVM_EDIT_MENU: return "EEPROM CONFIGURATION";
-        case SCR_CIM_SERVICE_MENU:  return "MARRIAGE & VIN TOOLS";
-        case SCR_CIM_BUS_MODS_MENU: return "CONFIGURED MODULES";
-        case SCR_CIM_VIN_SYNC_MENU: return "SYNC CHASSIS VIN";
+        case SCR_LED_ENABLE:        return "EXTERIOR LIGHTING";
+        case SCR_CIM_ADJUST_HOME:   return "STEERING & KEYS";
+        case SCR_CIM_KEY_VIEWER:    return "KEY & IMMO BACKUP";
+        case SCR_CIM_5ISK_PAIR:     return "MULTI-CAR KEY SHARE";
+        case SCR_CIM_SCL_STATUS:    return "STEERING LOCK DELETE";
+        case SCR_CIM_NVM_EDIT_MENU: return "KEY & LOCK MEMORY";
+        case SCR_CIM_SERVICE_MENU:  return "PAIRING & VIN TOOLS";
+        case SCR_CIM_BUS_MODS_MENU: return "INSTALLED MODULES";
+        case SCR_CIM_VIN_SYNC_MENU: return "SYNC VEHICLE VIN";
         case SCR_CIM_KEYS_MENU:     return "KEYS & REMOTES";
         case SCR_CIM_PIN_MENU:      return "SECURITY PIN";
-        case SCR_CIM_BACKUP_MENU:   return "RESTORE CIM BACKUP";
+        case SCR_CIM_BACKUP_MENU:   return "RESTORE KEY BACKUP";
         case SCR_CIM_WIZ_PAGE:
             if (s_cimUiPtr && s_cimUiPtr->wizTitle[0] != '\0') {
                 return s_cimUiPtr->wizTitle;
             }
-            return CIM_UI_APP_TITLE;
+            return "STEERING & KEYS";
         default:
             return "";
     }
@@ -374,7 +374,7 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
                 add(lbl, ledEnableInProcLampIsLed(i) ? "LED" : "HALOGEN", false, ROW_NORMAL);
             }
         }
-        add("3-Second Live Lamp Test ($AE)", loaded ? "TEST" : "NONE", false, ROW_ACTION);
+        add("3-Second Live Lamp Test", loaded ? "TEST" : "NONE", false, ROW_ACTION);
         add("Restore Stock Lighting Backup", ledEnableInProcHasStockBackup() ? "RESTORE" : "NO SAVE", false, ROW_ACTION);
         const char* stTxt = ledEnableInProcStatusText();
         if (stTxt && stTxt[0] != '\0') {
@@ -389,11 +389,11 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
 
     switch (scr) {
         case SCR_CIM_ADJUST_HOME: {
-            add("93LC66A Backup & Key Slots", "KEY #1 SAFE", true);
-            add("5-ISK & Ignition Key Pairing", gunkV245HasUnsaved5IskChanges() ? "UNSAVED*" : "READ KEY", true);
-            add("SAS 0.0\xC2\xB0 Steering Angle Cal", "0.0 DEG", true);
-            add("Unplugged-SCL Status & Faults", "AUTO ON", true);
-            add("CIM Marriage, VIN & Backups", "TOOLS", true);
+            add("Key Backup & Paired Key Slots", "KEY #1 SAFE", true);
+            add("5-Car Key Sharing & Read Key", gunkV245HasUnsaved5IskChanges() ? "UNSAVED*" : "READ KEY", true);
+            add("Zero Steering Angle Sensor", "0.0 DEG", true);
+            add("Steering Lock Delete & Faults", "AUTO ON", true);
+            add("Module Pairing, VIN & Backups", "TOOLS", true);
             break;
         }
 
@@ -447,21 +447,21 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
         }
 
         case SCR_CIM_SERVICE_MENU: {
-            add("Pair Engine ECU (T8) to CIM", "WIZARD", true);
-            add("Marry Replacement / Virgin CIM", "WIZARD", true);
-            add("Configured Bus Modules", "24 ECUs", true);
-            add("Sync Chassis VIN Across Modules", "$3B 90", true);
+            add("Pair Engine Computer to Keys", "WIZARD", true);
+            add("Pair Replacement Steering Unit", "WIZARD", true);
+            add("Installed Vehicle Modules", "24 MODS", true);
+            add("Sync Vehicle VIN Across Car", "SYNC VIN", true);
             snprintf(vbuf, sizeof(vbuf), "%u SAVED",
                      static_cast<unsigned>(ws ? ws->backupCount : 0U));
-            add("Restore Saved CIM Backup", vbuf, true);
-            add("93LC66A EEPROM Configuration", "93LC66A", true);
-            add("Transponder Keys & PIN Tools", "HITAG2", true);
+            add("Restore Saved Key Backup", vbuf, true);
+            add("Advanced Key Memory Editor", "MEMORY", true);
+            add("Spare Keys & Security PIN", "KEYS", true);
             break;
         }
 
         case SCR_CIM_BUS_MODS_MENU: {
-            add("Read Live Bus Masks ($1A 4A..4C)", ws->sdStatus.busy ? "WAIT" : "READ", false, ROW_ACTION);
-            add("Write Configured Modules Wizard", "COMMIT", false, ROW_ACTION);
+            add("Read Installed Vehicle Modules", ws->sdStatus.busy ? "WAIT" : "READ", false, ROW_ACTION);
+            add("Save Installed Modules List", "SAVE", false, ROW_ACTION);
             for (uint8_t k = 0U; k < 24U && n < maxRows; ++k) {
                 const uint8_t didOff = k / 8U;
                 const uint8_t bit    = k & 7U;
@@ -473,7 +473,7 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
         }
 
         case SCR_CIM_VIN_SYNC_MENU: {
-            add("Probe Live Module VINs ($1A 90)", ws->sdStatus.busy ? "WAIT" : "SCAN", false, ROW_ACTION);
+            add("Read All Module VINs", ws->sdStatus.busy ? "WAIT" : "SCAN", false, ROW_ACTION);
             const size_t tCnt = saabDiagVinSyncTargetCount();
             const uint32_t fullMask = (tCnt >= 32U) ? 0xFFFFFFFFUL : ((1UL << tCnt) - 1UL);
             const bool allOn = ((ws->vinSyncSelMask & fullMask) == fullMask);
@@ -494,13 +494,13 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
         }
 
         case SCR_CIM_KEYS_MENU: {
-            add("Read Live Keys & Remotes ($1A)", ws->sdStatus.busy ? "WAIT" : "READ", false, ROW_ACTION);
+            add("Read Paired Keys & Remotes", ws->sdStatus.busy ? "WAIT" : "READ", false, ROW_ACTION);
             snprintf(vbuf, sizeof(vbuf), "%02X%02X%02X%02X",
                      ws->pinBytes[0], ws->pinBytes[1], ws->pinBytes[2], ws->pinBytes[3]);
-            add("Security PIN Entry & Write", vbuf, true);
-            add("Program Transponder Keys ($3B)", "WIZARD", true);
-            add("Sync CIM Keys to Trionic 8", "WIZARD", true);
-            add("Erase All CIM Keys ($3B 60)", "WIZARD", true);
+            add("Security PIN Entry & Save", vbuf, true);
+            add("Program Spare Keys", "WIZARD", true);
+            add("Sync Keys to Engine Computer", "WIZARD", true);
+            add("Erase All Paired Keys", "WIZARD", true);
             if (ws->sdSec.keysValid) {
                 snprintf(vbuf, sizeof(vbuf), "%u KEYS", static_cast<unsigned>(ws->sdSec.keyCount));
                 add("Transponder Key Count", vbuf, false, ROW_INFO);
@@ -523,8 +523,8 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
                 snprintf(vbuf, sizeof(vbuf), "0x%02X", static_cast<unsigned>(ws->pinBytes[b]));
                 add(lbl, vbuf, false, ROW_STEPPER);
             }
-            add("Verify Security PIN ($3B 67)", "TEST", false, ROW_ACTION);
-            add("Write PIN to 93LC66A EEPROM", "COMMIT", false, ROW_ACTION);
+            add("Verify Security PIN", "TEST", false, ROW_ACTION);
+            add("Save Security PIN to Memory", "SAVE", false, ROW_ACTION);
             break;
         }
 
@@ -616,7 +616,7 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
             if (!ledEnableInProcIsLoaded()) showToast("READ CAR LIGHTING FIRST");
             else {
                 (void)ledEnableInProcRequestPreview3s();
-                showToast("3S LIVE LAMP TEST ($AE)");
+                showToast("3-SECOND LIVE BULB TEST");
             }
         } else if (idx == (5 + lampCnt)) {
             char msg[64] = "";
@@ -652,8 +652,8 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
             bool openMaster = false;
             gunkV245ActivateCimKeyViewerRow(idx, openMaster);
             if (openMaster) {
-                if (!g_dongle.isUsbConnected()) {
-                    showToast("WIRED USB-C REQUIRED FOR 179K MASTER BACKUP");
+                if (!g_dongle.isUsbConnected() && !gdBlkxStageFlashReady()) {
+                    showToast("CONNECT DONGLE VIA USB OR WIRELESS FIRST");
                 } else {
                     cimUiLaunchWizard(CWIZ_MASTER_BACKUP, 2U, "CIM MASTER BACKUP", false, st);
                 }
@@ -668,8 +668,8 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
             bool openVirginWiz  = false;
             gunkV245ActivateCim5IskRow(idx, wantApplyModal, openVirginWiz);
             if (openVirginWiz) {
-                if (!g_dongle.isUsbConnected()) {
-                    showToast("WIRED USB-C REQUIRED FOR KEY MARRIAGE");
+                if (!g_dongle.isUsbConnected() && !gdBlkxStageFlashReady()) {
+                    showToast("CONNECT DONGLE VIA USB OR WIRELESS FIRST");
                 } else {
                     cimUiLaunchWizard(CWIZ_HITAG2_KEYS, 3U, "VIRGIN KEY MARRIAGE", false, st);
                 }
@@ -700,7 +700,7 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
             const SaabDiagCimPageWizView& pw = ws->sdSec.pageWiz;
             if (idx == 0) {
                 if (!pw.nvmEditReady) {
-                    showToast("READ 93LC66A EEPROM FIRST");
+                    showToast("READ KEY & IMMOBILIZER MEMORY FIRST");
                 } else {
                     cimUiLaunchWizard(CWIZ_LIVE_EEP_COMMIT, 4U, "WRITE TO CIM", false, st);
                 }
@@ -756,7 +756,7 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
             if (idx == 0) {
                 ws->masksSeeded = false;
                 (void)saabDiagRequestReadMarriageMasks();
-                showToast("READING $1A 4A..4C...");
+                showToast("READING CONFIGURED CAR MODULES...");
             } else if (idx == 1) {
                 cimUiLaunchServiceWizard(SD_CIM_SVC_WRITE_MASKS, st);
             } else if (idx >= 2 && idx < 26) {
@@ -800,7 +800,7 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
         case SCR_CIM_KEYS_MENU:
             if (idx == 0) {
                 (void)saabDiagRequestReadKeysAndRemotes();
-                showToast("READING KEYS ($1A)...");
+                showToast("READING PROGRAMMED KEYS...");
             } else if (idx == 1) {
                 pushScreen(SCR_CIM_PIN_MENU, &st);
             } else if (idx == 2) {
@@ -891,90 +891,90 @@ void cimUiGetServiceGuidance(const CimAdjustUiWorkspace& ws,
                              const char*& outL2,
                              const char*& outL3,
                              const char*& outBtn) {
-    outHead = "GUIDED CIM SERVICE PROCEDURE";
-    outL1   = "Automatic 93LC66A safety backup runs before write.";
-    outL2   = "Keep key in ISM (ON, engine OFF, 0 RPM) during procedure.";
+    outHead = "GUIDED STEERING & KEY SERVICE";
+    outL1   = "Automatic key & immobilizer backup runs before write.";
+    outL2   = "Keep key in ignition (ON, engine OFF) during procedure.";
     outL3   = "Tap action button below to execute and verify.";
-    outBtn  = "EXECUTE >";
+    outBtn  = "START >";
     switch (ws.svcKind) {
         case SD_CIM_SVC_SAS_CAL:
-            outHead = "CENTER FRONT WHEELS & ZERO SAS";
+            outHead = "CENTER FRONT WHEELS & ZERO SENSOR";
             outL1   = "1. Park on level ground with front wheels straight ahead.";
             outL2   = "2. Center steering wheel near 0.0 deg and release wheel.";
-            outL3   = "3. Tap [ CALIBRATE ] to unlock CIM $27 and zero SAS ($AE 04/05).";
+            outL3   = "3. Tap [ CALIBRATE ] below to zero the steering angle sensor.";
             outBtn  = "CALIBRATE";
             break;
         case SD_CIM_SVC_PAIR_ECM:
-            outHead = "PAIR ENGINE ECU (TRIONIC 8) TO CIM";
-            outL1   = "1. Saves 93LC66A NVM backup (internal + SD if inserted).";
-            outL2   = "2. Unlocks CIM & Trionic 8 via sec_vault ($27) and pairs immo.";
-            outL3   = "3. Syncs transponder key table so engine cranking is authorized.";
-            outBtn  = "PAIR ECM >";
+            outHead = "PAIR ENGINE COMPUTER TO STEERING UNIT";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
+            outL2   = "2. Unlocks Steering Unit & Engine Computer offline.";
+            outL3   = "3. Syncs paired key table so engine cranking is authorized.";
+            outBtn  = "PAIR ENGINE >";
             break;
         case SD_CIM_SVC_MARRY_CIM:
-            outHead = "MARRY REPLACEMENT / VIRGIN CIM";
-            outL1   = "1. Saves 93LC66A NVM backup before marriage programming.";
-            outL2   = "2. Transfers chassis immobilizer secret & VIN from Trionic 8.";
-            outL3   = "3. Applies configured bus module masks ($3B 4A..4C).";
-            outBtn  = "MARRY CIM >";
+            outHead = "PAIR REPLACEMENT STEERING UNIT (CIM)";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
+            outL2   = "2. Transfers vehicle immobilizer secret & VIN from Engine.";
+            outL3   = "3. Configures installed vehicle modules automatically.";
+            outBtn  = "PAIR UNIT >";
             break;
         case SD_CIM_SVC_DIVORCE_CIM:
-            outHead = "DIVORCE / RELEASE INSTALLED CIM";
-            outL1   = "1. Saves 93LC66A NVM backup before release.";
+            outHead = "RELEASE / UNPAIR STEERING UNIT (CIM)";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
             outL2   = ws.divorceKeepScl
-                          ? "2. Resets CIM to Factory Virgin while keeping SCL latch."
-                          : "2. Resets CIM & SCL marriage state to Factory Virgin.";
-            outL3   = "3. Live 93LC66A readback verifies virginized 16-slot CRCs.";
-            outBtn  = "DIVORCE CIM >";
+                          ? "2. Resets unit to Factory Virgin while keeping Steering Lock."
+                          : "2. Resets unit & Steering Lock state to Factory Virgin.";
+            outL3   = "3. Verifies clean memory checksums on live readback.";
+            outBtn  = "RELEASE UNIT >";
             break;
         case SD_CIM_SVC_PAIR_SCL:
-            outHead = "PAIR STEERING COLUMN LOCK (SCL)";
-            outL1   = "1. Saves 93LC66A NVM backup before SCL pairing.";
-            outL2   = "2. Keep key in ISM with column unlocked and stationary.";
-            outL3   = "3. Pairs SCL security latch to installed CIM via $27 / $3B.";
-            outBtn  = "PAIR SCL >";
+            outHead = "PAIR STEERING COLUMN LOCK";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
+            outL2   = "2. Keep key in ignition with steering unlocked and parked.";
+            outL3   = "3. Pairs Steering Column Lock to installed Steering Unit.";
+            outBtn  = "PAIR LOCK >";
             break;
         case SD_CIM_SVC_WRITE_MASKS:
-            outHead = "COMMIT CONFIGURED BUS MODULES ($3B 4A..4C)";
-            outL1   = "1. Saves 93LC66A NVM backup before updating bus presence masks.";
-            outL2   = "2. Writes edited 4A / 4B / 4C configured ECU masks to CIM.";
-            outL3   = "3. Eliminates false missing-ECU DTCs after audio/body retrofits.";
-            outBtn  = "WRITE MASKS >";
+            outHead = "SAVE INSTALLED VEHICLE MODULES";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
+            outL2   = "2. Writes installed vehicle module list to Steering Unit.";
+            outL3   = "3. Prevents false missing-module codes after upgrades.";
+            outBtn  = "SAVE LIST >";
             break;
         case SD_CIM_SVC_SYNC_VINS:
-            outHead = "SYNC CHASSIS VIN ACROSS SELECTED MODULES";
-            outL1   = "1. Reads authoritative 17-character chassis VIN from CIM.";
-            outL2   = "2. Unlocks each selected body/audio/cluster module ($27).";
-            outL3   = "3. Programs DID $3B 90 and verifies $1A 90 readback.";
+            outHead = "SYNC VEHICLE VIN ACROSS MODULES";
+            outL1   = "1. Reads 17-character vehicle VIN from Steering Unit.";
+            outL2   = "2. Unlocks each selected body, audio, and cluster module.";
+            outL3   = "3. Programs matching VIN and verifies live readback.";
             outBtn  = "SYNC VINS >";
             break;
         case SD_CIM_SVC_SYNC_KEYS_T8:
-            outHead = "SYNC CIM TRANSPONDER KEYS TO TRIONIC 8";
-            outL1   = "1. Reads active Hitag2 transponder table from CIM.";
-            outL2   = "2. Unlocks Trionic 8 ($27) and resynchronizes immobilizer link.";
-            outL3   = "3. Resolves P1610 / P1614 after key or ECU service.";
-            outBtn  = "SYNC TO T8 >";
+            outHead = "SYNC PAIRED KEYS TO ENGINE COMPUTER";
+            outL1   = "1. Reads active paired key table from Steering Unit.";
+            outL2   = "2. Unlocks Engine Computer and resynchronizes immobilizer.";
+            outL3   = "3. Fixes no-crank immobilizer faults after key or ECU work.";
+            outBtn  = "SYNC KEYS >";
             break;
         case SD_CIM_SVC_ERASE_KEYS:
-            outHead = "ERASE ALL CIM TRANSPONDER KEYS ($3B 60)";
-            outL1   = "1. Saves 93LC66A NVM backup before key erase!";
-            outL2   = "2. Authenticates CIM Security PIN and clears key slots.";
-            outL3   = "3. Have valid Hitag2 key(s) ready to re-program afterward.";
+            outHead = "ERASE ALL PAIRED KEYS";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first!";
+            outL2   = "2. Verifies Security PIN and clears paired key slots.";
+            outL3   = "3. Have working key(s) ready in hand to re-program next.";
             outBtn  = "ERASE KEYS >";
             break;
         case SD_CIM_SVC_VERIFY_PIN:
-            outHead = "VERIFY CIM 4-BYTE SECURITY PIN ($3B 67)";
-            outL1   = "1. Unlocks CIM ($27) and submits entered 4-byte Security PIN.";
-            outL2   = "2. Non-destructive live check (zero NVM modification).";
-            outL3   = "3. Reports immediate CIM acceptance or NRC code.";
-            outBtn  = "VERIFY PIN >";
+            outHead = "TEST 4-BYTE SECURITY PIN";
+            outL1   = "1. Unlocks Steering Unit and checks entered Security PIN.";
+            outL2   = "2. Safe read-only check (does not alter stored keys).";
+            outL3   = "3. Reports immediately whether the PIN was accepted.";
+            outBtn  = "TEST PIN >";
             break;
         case SD_CIM_SVC_WRITE_PIN_EEP:
-            outHead = "WRITE 4-BYTE SECURITY PIN TO 93LC66A";
-            outL1   = "1. Reads live 93LC66A & saves safety backup first.";
-            outL2   = "2. Stages new 4-byte PIN across dual-bank MCRF4XX mirrors.";
-            outL3   = "3. Commits via g_cim_eeprom_write_loader & readback-verifies.";
-            outBtn  = "WRITE PIN >";
+            outHead = "SAVE NEW SECURITY PIN TO MEMORY";
+            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
+            outL2   = "2. Updates 4-byte Security PIN across redundant memory.";
+            outL3   = "3. Writes and verifies byte-for-byte on live readback.";
+            outBtn  = "SAVE PIN >";
             break;
         default:
             break;
@@ -1524,9 +1524,9 @@ void cimAdjustUiDrawWizard(StripCanvas& c, const VehicleStateSnapshot& st, uint3
                            : ((ws->curPage == 3U) ? "PATCH CONSOLE & 3-BANK MCRF4XX CRC"
                                                   : "MOD749 FLASH & TRANSIENT DTC CLEAR");
             } else if (ws->flow == CWIZ_LIVE_EEP_READ) {
-                panelTitle = "LIVE 93LC66A READ & 16-SLOT CRC HEALTH";
+                panelTitle = "LIVE KEY MEMORY READ & CHECKSUM HEALTH";
             } else if (ws->flow == CWIZ_LIVE_EEP_COMMIT) {
-                panelTitle = "WRITE 93LC66A & LIVE READBACK VERIFY";
+                panelTitle = "WRITE KEY MEMORY & VERIFY READBACK";
             } else if (ws->flow == CWIZ_SERVICE_3P) {
                 if (ws->svcKind == SD_CIM_SVC_SAS_CAL) {
                     panelTitle = (ws->curPage == 2U) ? "CENTER WHEELS & LIVE STEERING ANGLE"
@@ -1580,10 +1580,10 @@ void cimAdjustUiDrawWizard(StripCanvas& c, const VehicleStateSnapshot& st, uint3
                                    badge, bBg, bBd, bFg, &fonts::Font2, 4);
 
                 static const char* const kDefGateNames[4] = {
-                    "1. Wired USB-C & Battery",
-                    "2. Key in ISM / Bus Awake",
-                    "3. CIM VIN & $27 Security",
-                    "4. Fresh 93LC66A Safety Backup"
+                    "1. Dongle Link & 12V Battery",
+                    "2. Key in Ignition / Bus Awake",
+                    "3. Vehicle VIN & Security Vault",
+                    "4. Fresh Key & Immobilizer Backup"
                 };
                 const char* titleTxt = pw.pfStepLabel[g][0] ? pw.pfStepLabel[g] : kDefGateNames[g];
                 const char* subTxt   = pw.pfStepDetail[g][0] ? pw.pfStepDetail[g] : "Waiting...";
@@ -1624,7 +1624,7 @@ void cimAdjustUiDrawWizard(StripCanvas& c, const VehicleStateSnapshot& st, uint3
             if (hasSas) {
                 snprintf(angTxt, sizeof(angTxt), "%+.1f DEG", static_cast<double>(liveDeg));
             } else {
-                snprintf(angTxt, sizeof(angTxt), "READY (0x245)");
+                snprintf(angTxt, sizeof(angTxt), "READY");
             }
             c.setTextDatum(MR_DATUM);
             c.setTextColor(angCol);
@@ -1635,7 +1635,7 @@ void cimAdjustUiDrawWizard(StripCanvas& c, const VehicleStateSnapshot& st, uint3
             c.drawString("1. Park on level ground with front wheels straight ahead.", kCardX + 14, kCardY + 136, &fonts::Font2);
             c.drawString("2. Release steering wheel cleanly at center position.", kCardX + 14, kCardY + 160, &fonts::Font2);
             c.setTextColor(uiSubtleTextCol(p));
-            c.drawString("3. Tap [ CALIBRATE ] below to zero SAS via CIM $27 + $AE 04/05.", kCardX + 14, kCardY + 184, &fonts::Font2);
+            c.drawString("3. Tap [ CALIBRATE ] below to zero steering angle sensor.", kCardX + 14, kCardY + 184, &fonts::Font2);
             c.clearClipRect();
         }
         // ---- Row 6 Service Wizard Page 2: Guided Operator Action Card ----
@@ -1715,7 +1715,7 @@ void cimAdjustUiDrawWizard(StripCanvas& c, const VehicleStateSnapshot& st, uint3
                     c.setTextColor(COL_CYAN);
                     c.drawString(crcLine, kCardX + 14, kCardY + 72, &fonts::Font2);
                     c.setTextColor(uiSubtleTextCol(p));
-                    c.drawString("Target Offsets: 0x0E0578 (11 B) & 0x0E0A02 (7 B)", kCardX + 14, kCardY + 98, &fonts::Font2);
+                    c.drawString("Updates Steering Lock & Multi-Car Key Checksum Regions", kCardX + 14, kCardY + 98, &fonts::Font2);
                     c.drawString("Recalculates 3-bank MCRF4XX flash CRCs in PSRAM.", kCardX + 14, kCardY + 122, &fonts::Font2);
                     c.setTextColor(COL_AMBER);
                     c.drawString("Tap button below to patch PSRAM image and view byte diffs.", kCardX + 14, kCardY + 150, &fonts::Font2);
@@ -1729,11 +1729,11 @@ void cimAdjustUiDrawWizard(StripCanvas& c, const VehicleStateSnapshot& st, uint3
                     c.setTextColor(COL_CYAN);
                     c.drawString(crcLine, kCardX + 14, kCardY + 72, &fonts::Font2);
                     c.setTextColor(uiSubtleTextCol(p));
-                    c.drawString("Keep key in ISM (ON, engine OFF) and battery stable.", kCardX + 14, kCardY + 100, &fonts::Font2);
-                    c.drawString("Automatically resets CIM, clears $14 DTCs & frees PSRAM.", kCardX + 14, kCardY + 124, &fonts::Font2);
+                    c.drawString("Keep key in ignition (ON, engine OFF) and battery stable.", kCardX + 14, kCardY + 100, &fonts::Font2);
+                    c.drawString("Automatically restarts unit & clears temporary bus codes.", kCardX + 14, kCardY + 124, &fonts::Font2);
                 } else if (ws->flow == CWIZ_LIVE_EEP_COMMIT) {
                     c.setTextColor(p.bright);
-                    c.drawString("Write Staged 93LC66A EEPROM Configuration", kCardX + 14, kCardY + 42, &g_font24);
+                    c.drawString("Save Staged Key & Lock Memory Configuration", kCardX + 14, kCardY + 42, &g_font24);
                     char sLine[72];
                     snprintf(sLine, sizeof(sLine), "PIN %02X%02X%02X%02X  |  SCL:%s  |  Masks %02X/%02X/%02X",
                              pw.nvmEditPin4[0], pw.nvmEditPin4[1], pw.nvmEditPin4[2], pw.nvmEditPin4[3],

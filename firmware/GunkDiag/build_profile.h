@@ -1,5 +1,5 @@
 /*
- * GunkDiag(TM) v2.4.6 - Public DIY Build Profile Configuration
+ * GunkDiag(TM) v3.0.0 - Public DIY Build Profile Configuration
  * Copyright (c) 2026 John Benjamin Sanderson / Sanderson Tech LLC.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
@@ -10,6 +10,11 @@
 #pragma once
 #ifndef GUNKDIAG_BUILD_PROFILE_H_
 #define GUNKDIAG_BUILD_PROFILE_H_
+
+#define GUNKDIAG_FW_MAJOR       3
+#define GUNKDIAG_FW_MINOR       0
+#define GUNKDIAG_FW_PATCH       0
+#define GUNKDIAG_FW_VERSION_STR "3.0.0"
 
 #define GUNKDIAG_PRIVATE_REMAN 0
 #define GUNKDIAG_DUAL_OTA_GPL  1

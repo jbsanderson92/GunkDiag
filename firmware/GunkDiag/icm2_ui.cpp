@@ -5517,18 +5517,15 @@ int buildAppsMenuRowIds(AppMenuRowId* outIds, int maxIds) {
         }
     };
     push(APP_ROW_GUNK_MODULES_V25);
-    push(APP_ROW_OFFLINE_GUNKSPS_V25);
-    push(APP_ROW_EXTRA_FACTORY_V25);
     push(APP_ROW_SDM_AIRBAG_V25);
-    push(APP_ROW_SERVICE_WIZARDS);
-    push(APP_ROW_SAAB_DIAG);
-    push(APP_ROW_QDTC_DTC);
     push(APP_ROW_CIM_ADJUST);
+    push(APP_ROW_SERVICE_WIZARDS);
+    push(APP_ROW_QDTC_DTC);
+    push(APP_ROW_SAAB_DIAG);
     push(APP_ROW_TCM_ADJUST);
-    push(APP_ROW_MODULE_FLASHER);
-    push(APP_ROW_LIGHTING_MOD);
-    push(APP_ROW_SAAB_WIS);
     push(APP_ROW_ESPTECH32);
+    push(APP_ROW_SAAB_WIS);
+    push(APP_ROW_MODULE_FLASHER);
     push(APP_ROW_SECURITY_ACCESS);
     push(APP_ROW_SD_CARD);
     push(APP_ROW_USB_CAN);
@@ -5892,7 +5889,7 @@ int listStartY(ScreenId scr) {
     if (scr == SCR_SYS_OVERTEMP)                        return OVERTEMP_LIST_TOP_Y;
     if (scr == SCR_SECURITY_ACCESS || scr == SCR_SECURITY_NVS_SETUP ||
         scr == SCR_SYS_SETUP_EMU_ACCESS) return SAS_LIST_TOP_Y;
-    if (scr == SCR_BLINKERS_APP || scr == SCR_SYS_ERROR_LOG || scr == SCR_GUNK_MODULES_V25) return BLINKERS_LIST_TOP_Y;
+    if (scr == SCR_BLINKERS_APP || scr == SCR_SYS_ERROR_LOG || scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25) return BLINKERS_LIST_TOP_Y;
     return subBodyTopY(scr);
 }
 
@@ -6263,63 +6260,61 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("Service Wizards", "GUIDED", true);
                         break;
                     case APP_ROW_SECURITY_ACCESS:
-                        add("Security Access", s_secVaultStatus.vaultReady ? "VAULT" : "", true);
+                        add("Security Key Vault", s_secVaultStatus.vaultReady ? "READY" : "", true);
                         break;
                     case APP_ROW_ESPTECH32:
-                        add("Gunk68K Virtual Machine", "", true);
+                        add("Tech 2 (Gunk68K)", "", true);
                         break;
                     case APP_ROW_QDTC_DTC:
-                        add("Quick DTC Sweep", "", true);
+                        add("Full Car Fault Sweep", "", true);
                         break;
                     case APP_ROW_SD_CARD:
-                        add("SD Card", gdSdGetStats().mounted ? "READY" : "NO SD", true);
+                        add("Memory Card & Wi-Fi", gdSdGetStats().mounted ? "READY" : "NO CARD", true);
                         break;
                     case APP_ROW_SAAB_DIAG:
-                        add("Gunk Diagnostics", "", true);
+                        add("Live Module Diagnostics", "", true);
                         break;
                     case APP_ROW_CIM_ADJUST:
-                        add(CIM_UI_APP_TITLE, "", true);
+                        add("Steering Lock & Keys", "", true);
                         break;
                     case APP_ROW_MODULE_FLASHER:
-                        add("Module Flasher", "", true);
+                        add("Custom File Flasher", "", true);
                         break;
                     case APP_ROW_TCM_ADJUST:
-                        add("TCM Adjustments", "", true);
+                        add("Transmission Setup (TCM)", "", true);
                         break;
                     case APP_ROW_LIGHTING_MOD:
-                        add("LED Enabler", "", true);
+                        add("Exterior Bulb Options", "", true);
                         break;
                     case APP_ROW_ACC_START: {
                         AccAutoConfig accCfg{};
                         accAutoGetConfig(accCfg);
-                        add("ACC Start", (accCfg.masterEnable != 0U) ? "ON" : "", true);
+                        add("Warmup Climate Preset", (accCfg.masterEnable != 0U) ? "ON" : "", true);
                         break;
                     }
                     case APP_ROW_BLINKERS:
-                        add("Comfort & Extra Blinkers", "", true);
+                        add("Lane-Change Blinkers", "", true);
                         break;
                     case APP_ROW_SAAB_WIS:
-                        add("Workshop WIS", "", true);
+                        add("Saab Workshop Manual", "", true);
                         break;
                     case APP_ROW_USB_CAN:
-                        add("USB & CAN Tools", usbCanAct ? "ACTIVE" : "", true);
+                        add("USB & Bus Logger", usbCanAct ? "ACTIVE" : "", true);
                         break;
                     case APP_ROW_GUNK_MODULES_V25:
-                        add("Gunk Modules",
-                            g_dongle.isUsbConnected() ? "USB-C OK"
-                                                      : (gdBlkxStageFlashReady() ? "BLE STAGED" : "USB-C REQ"),
+                        add("Module Upgrades & Options",
+                            g_dongle.isUsbConnected() ? "USB READY"
+                                                      : (gdBlkxStageFlashReady() ? "WIRELESS OK" : "OPEN"),
                             true);
                         break;
                     case APP_ROW_OFFLINE_GUNKSPS_V25:
-                        add("GunkSPS (Standalone)",
-                            gdBlkxStageFlashReady() ? "BLKX READY" : "STOCK/ENH",
-                            true);
+                        add("Factory Software Restore", "AUTO", true);
                         break;
                     case APP_ROW_EXTRA_FACTORY_V25:
-                        add("Extra Factory Gunk", gunkV245HasUnsavedExtraChanges(-1) ? "UNSAVED*" : "5 MODULES", true);
+                        add("Module Settings", gunkV245HasUnsavedExtraChanges(-1) ? "UNSAVED*" : "OPEN", true);
                         break;
                     case APP_ROW_SDM_AIRBAG_V25:
-                        add("Airbag / SRS (SDM 0x250)", "OHMS/$14", true);
+                        add("Airbag & Seatbelt SRS", "SRS CHECK", true);
                         break;
                 }
             }
@@ -6371,12 +6366,18 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
         }
 
         case SCR_SDM_AIRBAG_V25: {
-            GunkV245MenuRowOut sdmRows[28]{};
-            const int sn = gunkV245BuildSdmAirbagRows(sdmRows, 28);
+            GunkV245MenuRowOut sdmRows[32]{};
+            const int sn = gunkV245BuildSdmAirbagRows(sdmRows, 32);
             const bool busyLock = gunkV245IsWorkerBusy();
             for (int i = 0; i < sn && n < maxRows; ++i) {
-                addK(sdmRows[i].label, sdmRows[i].value,
-                     busyLock ? ROW_INFO : (sdmRows[i].isAction ? ROW_ACTION : (sdmRows[i].isInfoOnly ? ROW_INFO : ROW_NORMAL)));
+                MenuRow& r = rows[n];
+                add(sdmRows[i].label, sdmRows[i].value, sdmRows[i].hasSubmenu, false);
+                r.swatch = sdmRows[i].swatchCol;
+                r.kind   = sdmRows[i].isSwatch   ? ROW_SWATCH
+                         : busyLock              ? ROW_INFO
+                         : sdmRows[i].isAction   ? ROW_ACTION
+                         : sdmRows[i].isInfoOnly ? ROW_INFO
+                                                 : ROW_NORMAL;
             }
             break;
         }
@@ -7324,12 +7325,12 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             addK("Dongle RGB LED", vbuf, ROW_SWATCH, ledRgb);
 
             if (conn) {
-                snprintf(vbuf, sizeof(vbuf), "P4 2.0 / C6 %u.%u.%u",
+                snprintf(vbuf, sizeof(vbuf), "P4 " GUNKDIAG_FW_VERSION_STR " / C6 %u.%u.%u",
                          static_cast<unsigned>(ls.fwMajor),
                          static_cast<unsigned>(ls.fwMinor),
                          static_cast<unsigned>(ls.fwPatch));
             } else {
-                snprintf(vbuf, sizeof(vbuf), "P4 2.0 / C6 --");
+                snprintf(vbuf, sizeof(vbuf), "P4 " GUNKDIAG_FW_VERSION_STR " / C6 --");
             }
             addK("FW Versions", vbuf, ROW_INFO);
 
@@ -7352,13 +7353,13 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             if (!(ls.bleConnected && !ls.usbAttached)) {
                 if (conn && (ls.hbFlags & GD_HB_FLG_RECOVERY_PENDING) != 0U) {
                     snprintf(vbuf, sizeof(vbuf),
-                             (ls.hbFlags & GD_HB_FLG_SESSION_HELD_ALIVE) ? "HELD ($3E LIVE)" : "RECOVERY PEND");
+                             (ls.hbFlags & GD_HB_FLG_SESSION_HELD_ALIVE) ? "SESSION HELD ALIVE" : "RECOVERY READY");
                 } else if (conn && (ls.hbFlags & GD_HB_FLG_JOB_ARMED) != 0U) {
-                    snprintf(vbuf, sizeof(vbuf), "ARMED (WAL+C6)");
+                    snprintf(vbuf, sizeof(vbuf), "ARMED ON DONGLE");
                 } else {
-                    snprintf(vbuf, sizeof(vbuf), "READY (WAL+C6)");
+                    snprintf(vbuf, sizeof(vbuf), "READY ON DONGLE");
                 }
-                addK("Power-Loss Engine", vbuf, ROW_INFO);
+                addK("Power-Loss Protection", vbuf, ROW_INFO);
             }
 
             if (!conn) {
@@ -7380,7 +7381,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             snprintf(vbuf, sizeof(vbuf), "SD:%s SPIFFS:%s",
                      boardHalSdMounted() ? "OK" : "NO",
                      backupStoreEnsureSpiffs() ? "OK" : "NO");
-            addK("SD_MMC & SPIFFS", vbuf, ROW_INFO);
+            addK("Memory Card & Vault", vbuf, ROW_INFO);
 
             SecNvsDiagInfo ndiag{};
             secVaultQueryNvsDiag(ndiag);
@@ -7389,7 +7390,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             } else {
                 snprintf(vbuf, sizeof(vbuf), "NOT CONFIGURED");
             }
-            addK("Internal sec_nvs", vbuf, ROW_INFO);
+            addK("Offline Security Keys", vbuf, ROW_INFO);
+            addK("Technical Hex View", gunkV245IsTechHexView() ? "ON" : "OFF", ROW_NORMAL);
             break;
         }
 
@@ -8250,17 +8252,29 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
         case SCR_WIZARD_RUN:
             break;
 
-        case SCR_GUNK_MODULES_V25:
+        case SCR_GUNK_MODULES_V25: {
             if (gunkV245IsWorkerBusy()) { showToast("OPERATION IN PROGRESS - PLEASE WAIT", 1200UL); break; }
-            gunkV245ActivateModulesRow(idx);
+            bool openModMenu = false;
+            (void)gunkV245ActivateModulesRow(idx, openModMenu);
+            if (openModMenu) {
+                pushScreen(SCR_EXTRA_FACTORY_V25);
+            }
+            g_ui.rowsNeedCheck = true;
+            markDirtyAll();
             break;
+        }
 
-        case SCR_EXTRA_FACTORY_V25:
-            if (idx >= 0 && idx < 5) {
-                gunkV245SetActiveExtraSubMod(idx);
+        case SCR_EXTRA_FACTORY_V25: {
+            if (gunkV245IsWorkerBusy()) { showToast("OPERATION IN PROGRESS - PLEASE WAIT", 1200UL); break; }
+            bool openSettings = false;
+            (void)gunkV245ActivateExtraHubRow(idx, openSettings);
+            if (openSettings) {
                 pushScreen(SCR_EXTRA_FACTORY_MOD);
             }
+            g_ui.rowsNeedCheck = true;
+            markDirtyAll();
             break;
+        }
 
         case SCR_EXTRA_FACTORY_MOD: {
             bool wantApplyModal = false;
@@ -8296,6 +8310,9 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                                              selApp == APP_ROW_SECURITY_ACCESS ||
                                              selApp == APP_ROW_SAAB_WIS ||
                                              selApp == APP_ROW_USB_CAN ||
+                                             selApp == APP_ROW_GUNK_MODULES_V25 ||
+                                             selApp == APP_ROW_SDM_AIRBAG_V25 ||
+                                             selApp == APP_ROW_CIM_ADJUST ||
                                              selApp == APP_ROW_OFFLINE_GUNKSPS_V25);
                 if (!allowedOffline && !g_dongle.isCarConnectedNow()) {
                     showToast("NOT CONNECTED TO CAR");
@@ -9654,19 +9671,18 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
 
         case SCR_SYS_INFO:
-            if (idx == 4) {
+            if (idx >= 0 && idx < kMaxMenuRows &&
+                strcmp(s_cachedRows[idx].label, "Technical Hex View") == 0) {
+                const bool on = gunkV245ToggleTechHexView();
+                g_ui.rowsNeedCheck = true;
+                markDirtyAll();
+                showToast(on ? "TECHNICAL HEX VIEW: ON" : "TECHNICAL HEX VIEW: OFF");
+            } else if (idx == 4) {
                 pushScreen(SCR_ERR_LOG);
             } else if (idx == 5) {
                 clearAllErrors();
                 markDirtyStatus();
                 showToast("ERRORS CLEARED");
-            } else if (idx == 12) {
-                pushScreen(SCR_SPECIAL_LOGGING);
-            } else if (idx == 13) {
-                UiOutboundCmd cmd{};
-                cmd.type = UI_CMD_LOG_FLUSH;
-                pushUiCommand(cmd);
-                showToast("SD FLUSHED");
             }
             break;
 
@@ -9804,10 +9820,10 @@ const char* screenTitle(ScreenId scr) {
         case SCR_EXTRA_THEME:         return "CUSTOM COLOR";
         case SCR_SPECIAL_EXTRA_BLINK: return "BLINK EXTRAS";
         case SCR_BLINKERS_APP:        return "BLINKERS";
-        case SCR_QDTC_DTC:           return "QUICK DTC SWEEP";
+        case SCR_QDTC_DTC:           return "FULL CAR FAULT SWEEP";
         case SCR_SPECIAL_LOGGING:     return "CAN LOGGER";
         case SCR_SPECIAL_PASSTHROUGH: return "USB PASSTHROUGH";
-        case SCR_SYS_INFO:            return "SYSTEM INFO";
+        case SCR_SYS_INFO:            return "SYSTEM & DONGLE INFO";
         case SCR_ERR_LOG:             return "ERROR LOG";
         case SCR_FLASHER_SETTINGS:    return "SETTINGS";
         case SCR_FLASHER_BROWSER:
@@ -9852,11 +9868,11 @@ const char* screenTitle(ScreenId scr) {
         case SCR_SYS_CABLE_BENCH:     return "TEST USB CABLE";
         case SCR_SYS_SETUP_EMU_ACCESS:return "SET-UP EMU & ACCESS";
         case SCR_SYS_ERROR_LOG:       return "ERROR & EVENT LOG";
-        case SCR_GUNK_MODULES_V25:    return "GUNK MODULES";
-        case SCR_EXTRA_FACTORY_V25:   return "EXTRA FACTORY GUNK";
+        case SCR_GUNK_MODULES_V25:    return "MODULE UPGRADES";
+        case SCR_EXTRA_FACTORY_V25:   return gunkV245SelectedModuleHeaderTitle();
         case SCR_EXTRA_FACTORY_MOD:   return gunkV245ExtraSubScreenTitle();
-        case SCR_SDM_AIRBAG_V25:      return "AIRBAG / SRS (0x250)";
-        case SCR_OFFLINE_GUNKSPS_V25: return "GUNKSPS (STANDALONE PROG)";
+        case SCR_SDM_AIRBAG_V25:      return "AIRBAG & SEATBELT SRS";
+        case SCR_OFFLINE_GUNKSPS_V25: return "FACTORY RESTORE";
         default:
             if (cimAdjustUiIsMenuScreen(scr) || cimAdjustUiIsWizardScreen(scr)) {
                 return cimAdjustUiScreenTitle(scr);
@@ -11033,7 +11049,7 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
                             saabDiagCimIsWriteTransmitting() || ledEnableInProcIsWriteActive() || isHandheldFlashOrUploadLocked(scr, st);
     const int  pillY      = subY + (subH - 21) / 2;
 
-    // Title right boundary so text never collides with right-hand bus / mode pills
+    // Dynamic title right boundary so header titles NEVER touch or overlap the top-right HUD
     int titleRight = ICM_LCD_WIDTH - 8;
     if (headerHasSettingsBtn(scr))                        titleRight = HDR_SET_X - 6;
     else if (headerHasLinkBadges(scr))                    titleRight = HDR_BADGE_P_X - 6;
@@ -11041,8 +11057,6 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
     else if (scr == SCR_DASH_CTRL || scr == SCR_WIN_CTRL) titleRight = ICM_LCD_WIDTH - 162;
     else if (scr == SCR_QDTC_DTC ||
              scr == SCR_WIZARD_RUN ||
-             cimAdjustUiIsWizardScreen(scr) ||
-             cimAdjustUiIsMenuScreen(scr) ||
              scr == SCR_TH_AUDIO ||
              scr == SCR_SPECIAL_LOGGING ||
              scr == SCR_CAN_LOGGER_FILTER || scr == SCR_SD_WIFI_KBD ||
@@ -11052,9 +11066,40 @@ void drawSubHeader(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st)
              scr == SCR_SECURITY_NVS_SETUP ||
              scr == SCR_SECURITY_RESTORE ||
              scr == SCR_TH_SID_CUSTOM ||
-             scr == SCR_SYS_ACC_START ||
-             scr == SCR_EXTRA_FACTORY_V25 ||
-             scr == SCR_EXTRA_FACTORY_MOD)                titleRight = ICM_LCD_WIDTH - 138;
+             scr == SCR_SYS_ACC_START)                    titleRight = ICM_LCD_WIDTH - 106;
+    else {
+        GunkDongLiveState lsClip{};
+        g_dongle.getLiveState(lsClip);
+        int hudLeftX = ICM_LCD_WIDTH - 6;
+        if (lsClip.usbAttached) {
+            hudLeftX -= 46;
+        } else if (lsClip.bleConnected || gunkdongBleClientIsConnecting() || gunkdongBleClientHandheldBleEnabled()) {
+            hudLeftX -= 42;
+        }
+        const uint32_t batPk = gdHalGetPackedBatteryStatus ? gdHalGetPackedBatteryStatus() : 0U;
+        if ((batPk & 1UL) != 0U) {
+            hudLeftX -= 43;
+        }
+        if (cimAdjustUiIsWizardScreen(scr) || cimAdjustUiIsMenuScreen(scr)) {
+            char cbTmp[20] = "";
+            uint32_t cbgT = 0U, cbdT = 0U, cfgT = 0U;
+            if (cimAdjustUiHeaderBadge(scr, cbTmp, sizeof(cbTmp), cbgT, cbdT, cfgT, p)) {
+                hudLeftX -= 86;
+            }
+        } else if (scr == SCR_EXTRA_FACTORY_V25 || scr == SCR_EXTRA_FACTORY_MOD) {
+            const bool uns = (scr == SCR_EXTRA_FACTORY_MOD)
+                                 ? gunkV245HasUnsavedExtraChanges(gunkV245GetActiveExtraSubMod())
+                                 : gunkV245HasUnsavedExtraChanges(-1);
+            if (uns) hudLeftX -= 84;
+        }
+        const uint32_t nowClipMs = millis();
+        const uint8_t pikMask = static_cast<uint8_t>(g_dongle.getTrafficFlashMask(nowClipMs) |
+                                                     g_dongle.getRxTrafficFlashMask(nowClipMs));
+        if ((pikMask & GD_ACT_PBUS) != 0U) hudLeftX -= 23;
+        if ((pikMask & GD_ACT_IBUS) != 0U) hudLeftX -= 23;
+        if ((pikMask & (GD_ACT_K1 | GD_ACT_K2)) != 0U) hudLeftX -= 23;
+        titleRight = (hudLeftX - 6 > HDR_TITLE_X + 96) ? (hudLeftX - 6) : (HDR_TITLE_X + 96);
+    }
 
     uiDrawIcmHeaderBar(c, subY, subH, ICM_LCD_WIDTH,
                        HDR_BACK_X, HDR_BACK_W,
@@ -15419,18 +15464,25 @@ void renderStripCallback(LGFX_Sprite& sp, int16_t stripY, int16_t stripH, void* 
                 drawErrorEventLogTopBar(c);
             } else if (scr == SCR_BLINKERS_APP) {
                 drawBlinkersTabBar(c);
-            } else if (scr == SCR_GUNK_MODULES_V25) {
+            } else if (scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25) {
                 const int by = UI_SUB_BODY_TOP + 2;
                 const int bh = 35;
                 if (c.intersectsY(by, bh + 2)) {
-                    c.fillRoundRect(8, by, ICM_LCD_WIDTH - 16, bh, 5, 0x2A1C06UL);
-                    c.drawRoundRect(8, by, ICM_LCD_WIDTH - 16, bh, 5, COL_AMBER);
-                    c.fillRoundRect(11, by + 4, 3, bh - 8, 1, COL_AMBER);
+                    const UiThemePalette& p = g_ui.pal;
+                    const bool busy = gunkV245IsWorkerBusy();
+                    const uint32_t bgCol = busy ? 0x241806UL : p.card;
+                    const uint32_t bdCol = busy ? COL_AMBER  : p.line;
+                    const uint32_t acCol = busy ? COL_AMBER  : p.primary;
+                    c.fillRoundRect(8, by, ICM_LCD_WIDTH - 16, bh, 5, bgCol);
+                    c.drawRoundRect(8, by, ICM_LCD_WIDTH - 16, bh, 5, bdCol);
+                    c.fillRoundRect(11, by + 4, 3, bh - 8, 1, acCol);
                     c.setTextDatum(ML_DATUM);
-                    c.setTextColor(COL_AMBER);
-                    c.drawString("PRE-CAR TEST BUILD", 20, by + 10, &fonts::Font2);
-                    c.setTextColor(COL_WHITE);
-                    c.drawString("Connect 12V battery maintainer & wired USB-C", 20, by + 25, &fonts::Font2);
+                    c.setTextColor(busy ? COL_AMBER : p.primary);
+                    c.drawString(busy ? "WORKING - DO NOT TURN KEY OFF"
+                                      : "12V Charger + Key ON (Engine Off) - USB or Wireless",
+                                 20, by + 10, &fonts::Font2);
+                    c.setTextColor(p.bright);
+                    c.drawString(gunkV245StatusLine(), 20, by + 25, &fonts::Font2);
                 }
             }
             drawScrollableList(c, scr, s_cachedRows, rctx->rowCount);
@@ -16123,7 +16175,18 @@ void updateUiDirtyState(const VehicleStateSnapshot& st, uint32_t nowMs, bool ove
             }
         }
 
-        if (scr == SCR_TH_SID_CUSTOM) {
+        if (scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25) {
+            static uint32_t s_prevModsBannerHash = 0U;
+            uint32_t mbh = 2166136261UL;
+            mbh = fnvHash(mbh, static_cast<uint32_t>(scr));
+            mbh = fnvHash(mbh, gunkV245IsWorkerBusy() ? 1U : 0U);
+            mbh = fnvHash(mbh, g_ui.themeSeq);
+            mbh = fnvHashStr(mbh, gunkV245StatusLine());
+            if (screenChanged || mbh != s_prevModsBannerHash) {
+                s_prevModsBannerHash = mbh;
+                markDirtyYRange(UI_SUB_BODY_TOP, BLINKERS_LIST_TOP_Y);
+            }
+        } else if (scr == SCR_TH_SID_CUSTOM) {
             static uint32_t s_lastCsidBannerMs = 0U;
             static uint32_t s_prevSidBannerHash = 0U;
             uint32_t bh = 2166136261UL;

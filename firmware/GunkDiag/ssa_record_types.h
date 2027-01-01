@@ -50,6 +50,7 @@ public:
                                            const uint8_t* tbl1,
                                            const uint8_t* tbl2) {
         if (!tbl0 || !tbl1 || !tbl2) return 0U;
+        if (algo == 0x03FCU) algo = 0x034FU;
         uint16_t val = seed;
         const uint8_t hiLo = static_cast<uint8_t>((algo >> 8) & 0x0FU);
         const uint8_t hiHi = static_cast<uint8_t>((algo >> 12) & 0x0FU);

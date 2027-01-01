@@ -1269,8 +1269,10 @@ bool GunkDongUsbHost::sendCobsPacket(uint8_t cmd, uint8_t seq, const void* paylo
     s_outXfer->device_handle    = dev;
     s_outXfer->bEndpointAddress = s_epOutAddr;
     s_outXfer->callback         = bulkOutTransferCb;
+    const bool isLastChunk = ((sent + chunk) >= wireLen);
+    const uint16_t mps = (s_epOutMps != 0U) ? s_epOutMps : 64U;
     s_outXfer->num_bytes        = static_cast<int>(chunk);
-    s_outXfer->flags            = 0;
+    s_outXfer->flags            = (isLastChunk && ((chunk % mps) == 0U)) ? USB_TRANSFER_FLAG_ZERO_PACK : 0U;
 
     (void)xSemaphoreTake(s_outDoneSem, 0);
     s_outBusy = true;

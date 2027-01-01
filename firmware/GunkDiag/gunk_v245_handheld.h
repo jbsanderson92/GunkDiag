@@ -32,11 +32,17 @@ bool        gunkV245IsFlashWriteActive();
 const char* gunkV245StatusLine();
 void        gunkV245SetBootResetStatus(const char* msg);
 
-// Gunk Modules (SCR_GUNK_MODULES_V25)
-int  gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows);
-void gunkV245ActivateModulesRow(int rowIdx);
+// Developer Technical Hex View toggle (Settings -> System & Dongle Info; default OFF)
+bool        gunkV245IsTechHexView();
+void        gunkV245SetTechHexView(bool enable);
+bool        gunkV245ToggleTechHexView();
 
-// Extra Factory Gunk (SCR_EXTRA_FACTORY_V25 root 5-module hub + SCR_EXTRA_FACTORY_MOD staged submenu)
+// Module Upgrades & Options (SCR_GUNK_MODULES_V25 root 7-module hub + SCR_EXTRA_FACTORY_V25 action sheet)
+int         gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows);
+bool        gunkV245ActivateModulesRow(int rowIdx, bool& outOpenModuleActionMenu);
+const char* gunkV245SelectedModuleHeaderTitle();
+
+// Per-Module Action Menu (SCR_EXTRA_FACTORY_V25) & Staged Settings (SCR_EXTRA_FACTORY_MOD)
 int         gunkV245GetActiveExtraSubMod();
 void        gunkV245SetActiveExtraSubMod(int modIdx);
 const char* gunkV245ExtraSubScreenTitle();
@@ -44,6 +50,7 @@ bool        gunkV245HasUnsavedExtraChanges(int modIdx = -1);
 bool        gunkV245IsExtraModStepperRow(int rowIdx);
 void        gunkV245StepExtraModRow(int rowIdx, int delta);
 int         gunkV245BuildExtraHubRows(GunkV245MenuRowOut* outRows, int maxRows);
+bool        gunkV245ActivateExtraHubRow(int rowIdx, bool& outOpenSettingsSubmenu);
 int         gunkV245BuildExtraModRows(GunkV245MenuRowOut* outRows, int maxRows);
 bool        gunkV245ActivateExtraModRow(int rowIdx, bool& outWantApplyConfirmModal);
 void        gunkV245FormatExtraApplyConfirm(char* outSubtitle, size_t subCap,

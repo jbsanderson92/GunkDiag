@@ -93,7 +93,7 @@ void setup() {
         return;
     }
 
-    Serial.printf("[ARCADE_BOOT_OK] part=ota_1 target=%u rom=%s freeInt=%lu freePsram=%lu\n",
+    Serial.printf("[ARCADE_BOOT_OK] ver=" GUNKARCADE_FW_VERSION_STR " part=ota_1 target=%u rom=%s freeInt=%lu freePsram=%lu\n",
                   static_cast<unsigned>(target),
                   icmHandoffCurrent().gameRomName[0] ? icmHandoffCurrent().gameRomName : "(none)",
                   static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),

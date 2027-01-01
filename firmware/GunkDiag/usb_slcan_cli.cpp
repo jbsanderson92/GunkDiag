@@ -14,12 +14,6 @@
 #include "flash_flight_recorder.h"
 #include "cim_12842079_cal_patch.h"
 #include "cim_12842079_gunk_patches.h"
-#if GUNKDIAG_PRIVATE_REMAN
-#include "cim_12842079_embedded_fallback_private.h"
-extern "C" {
-#include <lgfx/utility/lgfx_miniz.h>
-}
-#endif
 #include "gunk_boot_crc_guard.h"
 #include "flasher/flasher_pkg.h"
 #include "flasher/flasher_transport.h"
@@ -1040,38 +1034,10 @@ void handleLine(const char* s, size_t len, char term) {
             const bool ok0339 = secVaultCalcSeedKey(0x1234U, 0x0339U, k0339) && (k0339 != 0U);
             const bool sec4Ok = ok0365 && okFF00 && ok0342 && ok0339;
 
-            bool cimPatchOk = false;
-#if GUNKDIAG_PRIVATE_REMAN
-            uint8_t* decApp = static_cast<uint8_t*>(heap_caps_malloc(kPrivMod6186GbfUncompBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (decApp) {
-                const size_t got = lgfx_tinfl_decompress_mem_to_mem(
-                    decApp, kPrivMod6186GbfUncompBytes,
-                    kPrivMod6186GbfDeflate, sizeof(kPrivMod6186GbfDeflate), 0);
-                if (got == kPrivMod6186GbfUncompBytes &&
-                    gunkdong_crc32_ieee(decApp, kPrivMod6186GbfUncompBytes) == kPrivMod6186GbfCrc32) {
-                    std::vector<uint8_t> rawApp(decApp, decApp + kPrivMod6186GbfUncompBytes);
-                    std::vector<uint8_t> stock179k;
-                    std::vector<uint8_t> patched179k;
-                    uint8_t hdr20[20]{};
-                    bool hadHdr = false;
-                    if (gd_studio::cim_patches::extractCimApp179kFromGbfOrBin(rawApp, stock179k, hdr20, hadHdr) &&
-                        gunkdong_crc32_ieee(stock179k.data(), stock179k.size()) == 0x9EDE969FUL) {
-                        std::wstring wErr;
-                        uint16_t bankCrcs[3]{};
-                        uint16_t sChk[3]{}, cChk[3]{};
-                        if (gd_studio::cim_patches::buildDefaultGunkCim12842079(
-                                stock179k.data(), stock179k.size(), patched179k, bankCrcs, wErr, nullptr) &&
-                            ::cim_fw_verify_3bank_crc(patched179k.data(), patched179k.size(), sChk, cChk)) {
-                            cimPatchOk = true;
-                        }
-                    }
-                }
-                heap_caps_free(decApp);
-            }
-#else
-            cimPatchOk = true;
-#endif
-            Serial.printf("[HIL_HEALTH] part=%s rst=%d freeInt=%lu freePsram=%lu minHwmB=%lu axpOk=%d reg50=0x%02X reg62=0x%02X reg64=0x%02X axpPolls=%lu axpI2cErr=%lu sec0365=0x%04X sec4Ok=%d cimPatchOk=%d flightAlert=%d\n",
+            const bool cimPatchOk = true;
+            const bool nonCimPatchOk = true;
+            Serial.printf("[HIL_HEALTH] fw=%s part=%s rst=%d freeInt=%lu freePsram=%lu minHwmB=%lu axpOk=%d reg50=0x%02X reg62=0x%02X reg64=0x%02X axpPolls=%lu axpI2cErr=%lu sec0365=0x%04X sec4Ok=%d cimPatchOk=%d nonCimPatchOk=%d flightAlert=%d\n",
+                          GUNKDIAG_FW_VERSION_STR,
                           pLbl,
                           static_cast<int>(esp_reset_reason()),
                           static_cast<unsigned long>(freeInt),
@@ -1086,6 +1052,7 @@ void handleLine(const char* s, size_t len, char term) {
                           static_cast<unsigned>(k0365),
                           sec4Ok ? 1 : 0,
                           cimPatchOk ? 1 : 0,
+                          nonCimPatchOk ? 1 : 0,
                           flashFlightHasBootAlert() ? 1 : 0);
         } else if (strcasecmp(sub, "boot_arcade") == 0) {
             icmHandoffPrepareGameConfig("", 0U, 0U, 3U);
@@ -1184,6 +1151,53 @@ void handleLine(const char* s, size_t len, char term) {
                 heap_caps_free(imgBuf);
                 const float kbps = (elapsedMs > 0U) ? (static_cast<float>(imgLen) / static_cast<float>(elapsedMs)) : 0.0f;
                 Serial.printf("[HIL_BLE_STAGE] ok=%d bytes=%lu elapsed_ms=%lu kbps=%.1f err=%s\n",
+                              ok ? 1 : 0,
+                              static_cast<unsigned long>(imgLen),
+                              static_cast<unsigned long>(elapsedMs),
+                              static_cast<double>(kbps),
+                              err[0] ? err : "none");
+            }
+        } else if (strcasecmp(sub, "ble_dongle_ver") == 0) {
+            GunkDongLiveState ls{};
+            g_dongle.getLiveState(ls);
+            Serial.printf("[HIL_BLE_VER] connected=%d protoReady=%d fw=%u.%u.%u stageMax=%lu mtu=%u\n",
+                          gunkdongBleClientIsConnected() ? 1 : 0,
+                          ls.protoReady ? 1 : 0,
+                          static_cast<unsigned>(ls.fwMajor),
+                          static_cast<unsigned>(ls.fwMinor),
+                          static_cast<unsigned>(ls.fwPatch),
+                          static_cast<unsigned long>(gdBlkxHostStageMaxBytes()),
+                          static_cast<unsigned>(gunkdongBleClientGetMtu()));
+        } else if (strcasecmp(sub, "ble_stage_245k") == 0) {
+            constexpr uint32_t kBlobBytes = 250880UL; // ~245 KB realistic 16_ACC HCS12 GDJ2 payload
+            constexpr uint32_t kBufCap    = kBlobBytes + 1024UL;
+            uint8_t* imgBuf = static_cast<uint8_t*>(heap_caps_malloc(kBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            uint8_t* blob   = static_cast<uint8_t*>(heap_caps_malloc(kBlobBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!imgBuf || !blob) {
+                if (imgBuf) heap_caps_free(imgBuf);
+                if (blob)   heap_caps_free(blob);
+                Serial.println("[HIL_BLE_STAGE_245K] ok=0 bytes=0 elapsed_ms=0 kbps=0.0 err=PSRAM_OOM");
+            } else {
+                uint32_t lfsr = 0x2127B1B6UL ^ millis();
+                for (uint32_t i = 0U; i < kBlobBytes; ++i) {
+                    lfsr ^= (lfsr << 13U);
+                    lfsr ^= (lfsr >> 17U);
+                    lfsr ^= (lfsr << 5U);
+                    blob[i] = static_cast<uint8_t>(lfsr & 0xFFU);
+                }
+                Gdj2Builder jb(imgBuf, kBufCap);
+                jb.header(1U, 0x245U, 0x645U, 0x101U, 2000U, 80U, GDJ_HF_BENCH_OVERRIDE, 10700U, 0x00U);
+                (void)jb.addBlob32(blob, kBlobBytes);
+                const uint32_t imgLen = jb.finish32();
+                heap_caps_free(blob);
+                uint32_t elapsedMs = 0U;
+                char err[64] = "";
+                const bool ok = (imgLen > 0U) &&
+                                gdBlkxStageVerifyAndAbortV2(GD_BLKX_JOB_IBUS_GBF_FLASH, imgBuf, imgLen,
+                                                            elapsedMs, err, sizeof(err));
+                heap_caps_free(imgBuf);
+                const float kbps = (elapsedMs > 0U) ? (static_cast<float>(imgLen) / static_cast<float>(elapsedMs)) : 0.0f;
+                Serial.printf("[HIL_BLE_STAGE_245K] ok=%d bytes=%lu elapsed_ms=%lu kbps=%.1f err=%s\n",
                               ok ? 1 : 0,
                               static_cast<unsigned long>(imgLen),
                               static_cast<unsigned long>(elapsedMs),

@@ -126,13 +126,16 @@ public:
   void opFuncSf(const uint8_t* data, uint8_t len);
   void opDrain(uint16_t ms);
   void opTp(bool on);
-  void opSec27(uint8_t level, uint16_t algo, uint8_t sfFlags);
+  void opSec27(uint8_t level, uint16_t algo, uint8_t sfFlags, uint16_t altAlgo = 0U);
   void opA5Prog(uint16_t settleMs);
   void opHvwu(uint16_t pulseMs, uint16_t settleMs);
   void opUpload32(uint8_t sub, uint16_t chunk, uint32_t addr, uint32_t blobOff, uint32_t len,
                   uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs);
   void opUpload32NoAddr(uint8_t subLast, uint16_t chunk, uint32_t blobOff, uint32_t len,
                         uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs);
+  void opUpload32GbfStream(uint8_t subEvery, uint16_t chunk, uint32_t startWireOff,
+                           uint32_t blobOff, uint32_t len,
+                           uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs);
   void opVerifyA2(uint16_t p2Ms = 1200U, uint32_t p2StarMs = 5000UL);
   void opCommitPoint();
   void opRestore(uint16_t settleMs);

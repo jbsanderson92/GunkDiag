@@ -804,10 +804,17 @@ void Gdj2Builder::opTp(bool on) {
   op(GDJ_OP_TP, &a, 1U);
 }
 
-void Gdj2Builder::opSec27(uint8_t level, uint16_t algo, uint8_t sfFlags) {
-  uint8_t a[4] = { level, 0, 0, sfFlags };
-  put16(&a[1], algo);
-  op(GDJ_OP_SEC27, a, 4U);
+void Gdj2Builder::opSec27(uint8_t level, uint16_t algo, uint8_t sfFlags, uint16_t altAlgo) {
+  if (altAlgo != 0U && altAlgo != algo) {
+    uint8_t a[6] = { level, 0, 0, sfFlags, 0, 0 };
+    put16(&a[1], algo);
+    put16(&a[4], altAlgo);
+    op(GDJ_OP_SEC27, a, 6U);
+  } else {
+    uint8_t a[4] = { level, 0, 0, sfFlags };
+    put16(&a[1], algo);
+    op(GDJ_OP_SEC27, a, 4U);
+  }
 }
 
 void Gdj2Builder::opA5Prog(uint16_t settleMs) {
@@ -848,6 +855,21 @@ void Gdj2Builder::opUpload32NoAddr(uint8_t subLast, uint16_t chunk, uint32_t blo
   put16(&a[12], p2Ms);
   put32(&a[14], p2StarMs);
   op(GDJ_OP_UPLOAD32_NOADDR, a, sizeof(a));
+}
+
+void Gdj2Builder::opUpload32GbfStream(uint8_t subEvery, uint16_t chunk, uint32_t startWireOff,
+                                      uint32_t blobOff, uint32_t len,
+                                      uint8_t expectSid, uint16_t p2Ms, uint32_t p2StarMs) {
+  uint8_t a[22];
+  a[0] = subEvery;
+  put16(&a[1], chunk);
+  put32(&a[3], startWireOff);
+  put32(&a[7], blobOff);
+  put32(&a[11], len);
+  a[15] = expectSid;
+  put16(&a[16], p2Ms);
+  put32(&a[18], p2StarMs);
+  op(GDJ_OP_UPLOAD32_GBF_STREAM, a, sizeof(a));
 }
 
 void Gdj2Builder::opVerifyA2(uint16_t p2Ms, uint32_t p2StarMs) {
