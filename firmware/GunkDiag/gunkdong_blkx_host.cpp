@@ -1095,6 +1095,8 @@ bool gdBlkxRunJob(uint8_t kind, const uint8_t* img, uint16_t imgLen,
 // =================================================================================================
 // 32-bit GDJ2 NOR blkx_stage runner (up to 2.0 MB, 8-chunk BLE window, CRC32 + SHA256 before CAN)
 // =================================================================================================
+static bool s_stageCommitOnlyAbortMode = false;
+
 bool gdBlkxRunStageJobV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
                          bool benchOverride, uint16_t minVbatMv,
                          GdBlkxSeedKeyFn seedKey, void* seedCtx, uint32_t timeoutMs,
@@ -1265,6 +1267,17 @@ bool gdBlkxRunStageJobV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
   heap_caps_free(pkt);
   if (!staged) return false;
 
+  if (s_stageCommitOnlyAbortMode) {
+    out.status    = GD_BLKX_OK;
+    out.state     = GD_BLKX_JS_VERIFIED;
+    out.elapsedMs = millis() - t0;
+    GdBlkxJobCtlReq ab = { jobId, 0U };
+    GdBlkxJobRsp    ar = {};
+    (void)rpc(GD_CMD_BLKX_JOB_ABORT, &ab, sizeof(ab), GD_RSP_BLKX_JOB, &ar, sizeof(ar),
+              GD_BLKX_JOB_RSP_V1_LEN, 1500UL);
+    return true;
+  }
+
   // ---- 2. Execute on C6 (full blkx_stage CRC-32 + SHA-256 verified BEFORE any CAN TX) -----------
   GdBlkxJobCtlReq c = {};
   c.job_id = jobId;
@@ -1394,6 +1407,19 @@ bool gdBlkxRunStageJobV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
     return false;
   }
   return true;
+}
+
+bool gdBlkxStageVerifyAndAbortV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
+                                 uint32_t& outElapsedMs, char* err, size_t errCap) {
+  outElapsedMs = 0U;
+  GdBlkxJobResult jr = {};
+  s_stageCommitOnlyAbortMode = true;
+  const bool ok = gdBlkxRunStageJobV2(kind, img, imgLen, true, 10700U,
+                                      nullptr, nullptr, 45000UL, jr,
+                                      nullptr, nullptr, err, errCap);
+  s_stageCommitOnlyAbortMode = false;
+  outElapsedMs = jr.elapsedMs;
+  return ok && jr.status == GD_BLKX_OK;
 }
 
 // =================================================================================================

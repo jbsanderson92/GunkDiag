@@ -24,6 +24,9 @@
 #include "sd_logger.h"
 #include "display_hw.h"
 
+extern void icm2UiPostNonFaultToast(const char* msg) __attribute__((weak));
+extern void flashFlightNoteIntentionalReboot() __attribute__((weak));
+
 RTC_NOINIT_ATTR static IcmBootHandoff g_icmBootHandoff;
 static IcmBootHandoff s_bootCopy{};
 
@@ -105,13 +108,14 @@ void handoffSaveNvs(const IcmBootHandoff& src) {
 
 bool handoffValid() {
     if (esp_reset_reason() != ESP_RST_SW) return false;
-    if (handoffStructValid(g_icmBootHandoff)) return true;
+    // Always prioritize NVS ("gd_handoff") so cross-partition ota_0 <-> ota_1 hops
+    // are immune to per-binary .rtc_noinit linker address differences!
     IcmBootHandoff nvsCopy{};
     if (handoffLoadNvs(nvsCopy)) {
         g_icmBootHandoff = nvsCopy;
         return true;
     }
-    return false;
+    return handoffStructValid(g_icmBootHandoff);
 }
 
 void handoffSeal() {
@@ -213,8 +217,9 @@ bool isValidExternalOta1Arcade() {
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
     if (hdr.chip_id != ESP_CHIP_ID_ESP32P4) return false;
   #if defined(CONFIG_ESP32P4_REV_MIN_FULL) && (CONFIG_ESP32P4_REV_MIN_FULL >= 300)
-    // Reject prev3 (rev < 3.0) ota_1 images on postv3 ESP32-P4 silicon
-    if (hdr.min_chip_rev_full < 300U) return false;
+    // Reject prev3-only (max_chip_rev_full < 300) ota_1 images on postv3 ESP32-P4 silicon;
+    // Arduino ESP32 postv3 elf2image stamps min_chip_rev_full=0, max_chip_rev_full=0xFFFF.
+    if (hdr.max_chip_rev_full != 0U && hdr.max_chip_rev_full < 300U) return false;
   #endif
 #endif
     return true;
@@ -315,22 +320,39 @@ void icmHandoffPreserveForTech2Boot() {
 }
 
 void icmHandoffColdBootSanitize() {
+    // Cancel bootloader OTA rollback immediately so neither ota_0 nor ota_1 can ever enter ESP_OTA_IMG_ABORTED
+    esp_ota_mark_app_valid_cancel_rollback();
+
+    const esp_partition_t* runPart = esp_ota_get_running_partition();
+    const bool runningOta1 = (runPart != nullptr && runPart->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1);
     const esp_reset_reason_t reason = esp_reset_reason();
+
     if (reason != ESP_RST_SW) {
-        // ESP_RST_POWERON, ESP_RST_PANIC, ESP_RST_INT_WDT, ESP_RST_TASK_WDT,
-        // ESP_RST_WDT, ESP_RST_BROWNOUT, ESP_RST_EXT, ESP_RST_UNKNOWN:
-        // Immediately zero and disarm RTC_NOINIT + NVS handoff before reading it!
+        // Cold power-on / brownout / panic / watchdog: disarm NVS + RTC_NOINIT immediately.
+        // If we booted in ota_1 (GunkArcade_GPL), bounce straight back to ota_0 (GunkDiag).
         handoffZeroDisarmBoth();
+        if (runningOta1 && switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_0)) {
+            esp_restart();
+        }
         return;
     }
-    // Even on ESP_RST_SW, reject & wipe any struct failing magic + magicInv + CRC32
-    if (!handoffStructValid(g_icmBootHandoff)) {
-        IcmBootHandoff nvsH{};
-        if (handoffLoadNvs(nvsH)) {
-            g_icmBootHandoff = nvsH;
-        } else {
-            handoffZeroDisarmBoth();
+
+    // Authoritative NVS snapshot FIRST (eliminates cross-binary .rtc_noinit linker offset drift!)
+    IcmBootHandoff nvsH{};
+    if (handoffLoadNvs(nvsH)) {
+        g_icmBootHandoff = nvsH;
+        return;
+    }
+    if (runningOta1) {
+        // Software reset into ota_1 with no valid NVS handoff -> return immediately to ota_0
+        handoffZeroDisarmBoth();
+        if (switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_0)) {
+            esp_restart();
         }
+        return;
+    }
+    if (!handoffStructValid(g_icmBootHandoff)) {
+        handoffZeroDisarmBoth();
     }
 }
 
@@ -340,22 +362,23 @@ uint8_t icmHandoffConsumeStandaloneTarget() {
         handoffZeroDisarmBoth();
         return ICM_BOOT_NORMAL;
     }
-    // Load from NVS first so cross-partition OTA hops (ota_1 <-> ota_0) always match layout
-    IcmBootHandoff nvsH{};
-    if (handoffLoadNvs(nvsH)) {
-        g_icmBootHandoff = nvsH;
+    // Snapshot & validate NVS into a local stack copy FIRST (authoritative across app0 <-> app1)
+    IcmBootHandoff localSnap{};
+    if (!handoffLoadNvs(localSnap)) {
+        if (!handoffStructValid(g_icmBootHandoff)) {
+            handoffZeroDisarmBoth();
+            return ICM_BOOT_NORMAL;
+        }
+        localSnap = g_icmBootHandoff;
     }
-    if (!handoffStructValid(g_icmBootHandoff)) {
-        handoffZeroDisarmBoth();
-        return ICM_BOOT_NORMAL;
-    }
-    s_bootCopy = g_icmBootHandoff;
-    const uint8_t target = g_icmBootHandoff.targetMode;
+    s_bootCopy       = localSnap;
+    g_icmBootHandoff = localSnap;
+    const uint8_t target = localSnap.targetMode;
     if (target == ICM_BOOT_NORMAL || target > ICM_BOOT_TARGET_MAX) {
         return ICM_BOOT_NORMAL;
     }
-    // Disarm targetMode in BOTH RTC_NOINIT and NVS BEFORE launching the standalone mode
-    // so an unexpected reset/brownout inside a standalone app can never boot-loop!
+    // Immediately disarm targetMode in BOTH NVS and RTC_NOINIT BEFORE launching the game/app
+    // so a crash inside a game can NEVER boot-loop!
     g_icmBootHandoff.targetMode              = ICM_BOOT_NORMAL;
     g_icmBootHandoff.returningFromStandalone = 1U;
     handoffSeal();
@@ -418,6 +441,31 @@ bool icmHandoffApplySavedTime() {
 void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYear, const char* wisDocId) {
     if (target == ICM_BOOT_NORMAL || target > ICM_BOOT_TARGET_MAX) return;
 
+#if GUNKDIAG_DUAL_OTA_GPL
+    const bool preIsAnyArcadeGame =
+        (target == ICM_BOOT_GAME_CUBEBOY) ||
+        (target == ICM_BOOT_GAME_DOOM) ||
+        (target == ICM_BOOT_GAME_OPENLARA) ||
+        (target == ICM_BOOT_GAME_MICROTHEFT);
+    const bool preBuiltInRunner =
+        (target == ICM_BOOT_GAME_CUBEBOY    && (ICM_ENABLE_CUBEBOY != 0)) ||
+        (target == ICM_BOOT_GAME_DOOM       && (ICM_ENABLE_DOOM != 0)) ||
+        (target == ICM_BOOT_GAME_OPENLARA   && (ICM_ENABLE_OPENLARA != 0)) ||
+        (target == ICM_BOOT_GAME_MICROTHEFT && (ICM_ENABLE_MICROTHEFT != 0));
+    if (!preBuiltInRunner && preIsAnyArcadeGame) {
+        if (!isValidExternalOta1Arcade() || !switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_1)) {
+            handoffZeroDisarmBoth();
+            const esp_partition_t* curPart = esp_ota_get_running_partition();
+            if (curPart) (void)esp_ota_set_boot_partition(curPart);
+            Serial.println("[BOOT_ERR] ARCADE APP1 NOT FLASHED AT 0x650000");
+            if (icm2UiPostNonFaultToast) {
+                icm2UiPostNonFaultToast("ARCADE APP1 NOT FLASHED AT 0x650000");
+            }
+            return;
+        }
+    }
+#endif
+
     VehicleStateSnapshot st{};
     readSnapshot(st);
     const bool carAwake = (st.powerMode != ICM_PWR_SLEEP_OFF) || (st.ign060Word != 0U);
@@ -469,6 +517,9 @@ void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYe
         g_icmBootHandoff.laraCheatMask = s_laraCheatMask;
     }
     handoffSeal();
+    if (flashFlightNoteIntentionalReboot) {
+        flashFlightNoteIntentionalReboot();
+    }
 
 #if GUNKDIAG_DUAL_OTA_GPL
     bool isAnyArcadeGame =
@@ -481,8 +532,13 @@ void icmLaunchStandalone(uint8_t target, const char* wisModel, const char* wisYe
         (target == ICM_BOOT_GAME_DOOM       && (ICM_ENABLE_DOOM != 0)) ||
         (target == ICM_BOOT_GAME_OPENLARA   && (ICM_ENABLE_OPENLARA != 0)) ||
         (target == ICM_BOOT_GAME_MICROTHEFT && (ICM_ENABLE_MICROTHEFT != 0));
-    if (!builtInRunner && isAnyArcadeGame && isValidExternalOta1Arcade()) {
-        (void)switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_1);
+    if (!builtInRunner && isAnyArcadeGame) {
+        if (!isValidExternalOta1Arcade() || !switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_1)) {
+            handoffZeroDisarmBoth();
+            const esp_partition_t* curPart = esp_ota_get_running_partition();
+            if (curPart) (void)esp_ota_set_boot_partition(curPart);
+            return;
+        }
     } else {
         const esp_partition_t* curPart = esp_ota_get_running_partition();
         if (curPart) (void)esp_ota_set_boot_partition(curPart);
@@ -528,9 +584,13 @@ void icmExitStandaloneToIcm67() {
 #endif
     boardHalUnmountSd();
     if (!handoffValid()) {
-        memset(&g_icmBootHandoff, 0, sizeof(g_icmBootHandoff));
-        g_icmBootHandoff.savedWasCarAwake = s_bootCopy.savedWasCarAwake;
-        g_icmBootHandoff.savedPowerMode   = s_bootCopy.savedPowerMode;
+        if (s_bootCopy.magic == ICM_BOOT_HANDOFF_MAGIC) {
+            g_icmBootHandoff = s_bootCopy;
+        } else {
+            memset(&g_icmBootHandoff, 0, sizeof(g_icmBootHandoff));
+            g_icmBootHandoff.savedWasCarAwake = s_bootCopy.savedWasCarAwake;
+            g_icmBootHandoff.savedPowerMode   = s_bootCopy.savedPowerMode;
+        }
     }
     g_icmBootHandoff.targetMode              = ICM_BOOT_NORMAL;
     g_icmBootHandoff.returningFromStandalone = 1U;
@@ -542,6 +602,9 @@ void icmExitStandaloneToIcm67() {
         g_icmBootHandoff.laraCheatMask = s_laraCheatMask;
     }
     handoffSeal();
+    if (flashFlightNoteIntentionalReboot) {
+        flashFlightNoteIntentionalReboot();
+    }
 #if GUNKDIAG_DUAL_OTA_GPL
     (void)switchBootPartitionTo(ESP_PARTITION_SUBTYPE_APP_OTA_0);
 #endif

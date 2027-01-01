@@ -189,6 +189,12 @@ bool gdBlkxRunStageJobV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
                          GdBlkxStageProgressFn progFn, void* progCtx,
                          char* err, size_t errCap);
 
+// Stages a GDJ2 image over USB-C or BLE 5.0 (8-chunk sliding window) into C6 blkx_stage NOR flash,
+// verifies on-chip IEEE CRC-32 + SHA-256 commit == GD_BLKX_OK, and immediately disarms via JOB_ABORT
+// with zero CAN traffic (used for live wireless BLE 5.0 endurance & staging self-tests).
+bool gdBlkxStageVerifyAndAbortV2(uint8_t kind, const uint8_t* img, uint32_t imgLen,
+                                 uint32_t& outElapsedMs, char* err, size_t errCap);
+
 // ---- Windowed $36 stream with hold-alive resume ------------------------------------------------
 struct GdBlkxStreamParams {
   uint8_t  bus           = 0;

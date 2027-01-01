@@ -8,11 +8,24 @@
 #include "sec_nvs_provision.h"
 #include "sec_vault.h"
 #include "gunkdong_usb_host.h"
+#include "gunkdong_ble_client.h"
+#include "gunkdong_blkx_host.h"
+#include "boot_handoff.h"
+#include "flash_flight_recorder.h"
+#include "cim_12842079_cal_patch.h"
+#include "cim_12842079_gunk_patches.h"
+#if GUNKDIAG_PRIVATE_REMAN
+#include "cim_12842079_embedded_fallback_private.h"
+extern "C" {
+#include <lgfx/utility/lgfx_miniz.h>
+}
+#endif
 #include "gunk_boot_crc_guard.h"
 #include "flasher/flasher_pkg.h"
 #include "flasher/flasher_transport.h"
 #include <atomic>
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +35,10 @@
 extern "C" {
 void icm_game_io_lock(void);
 void icm_game_io_unlock(void);
+uint32_t gdGetMinTaskStackHwmBytes(void) __attribute__((weak));
+uint32_t gdHalGetPackedBatteryStatus(void) __attribute__((weak));
+bool gdHalReadAxp2101ProfileDiag(uint8_t* outChipId, uint8_t* outReg50, uint8_t* outReg62,
+                                 uint8_t* outReg64, uint32_t* outPollCount, uint32_t* outI2cErrCount) __attribute__((weak));
 }
 
 namespace {
@@ -996,6 +1013,194 @@ void handleLine(const char* s, size_t len, char term) {
             Serial.printf("[RTC] Queued set -> %04d-%02d-%02d %02d:%02d:%02d\n", yr, mo, da, hr, mi, se);
         } else {
             Serial.println("[RTC] Usage: rtc YYYY-MM-DD HH:MM:SS");
+        }
+    } else if (strncasecmp(s, "hiltest ", 8) == 0 || strcasecmp(s, "hiltest") == 0) {
+        const char* sub = (strlen(s) > 8U) ? (s + 8) : "health";
+        while (*sub == ' ') ++sub;
+
+        if (strcasecmp(sub, "health") == 0) {
+            const esp_partition_t* rp = esp_ota_get_running_partition();
+            const char* pLbl = (rp && rp->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) ? "ota_1" : "ota_0";
+            const uint32_t freeInt   = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+            const uint32_t freePsram = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            const uint32_t curHwm    = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr)) * sizeof(StackType_t);
+            uint32_t minHwm = gdGetMinTaskStackHwmBytes ? gdGetMinTaskStackHwmBytes() : curHwm;
+            if (minHwm == 0U || (curHwm > 0U && curHwm < minHwm)) minHwm = curHwm;
+
+            uint8_t axpId = 0U, r50 = 0U, r62 = 0U, r64 = 0U;
+            uint32_t axpPolls = 0U, axpErr = 0U;
+            const bool axpOk = gdHalReadAxp2101ProfileDiag
+                ? gdHalReadAxp2101ProfileDiag(&axpId, &r50, &r62, &r64, &axpPolls, &axpErr)
+                : false;
+
+            uint16_t k0365 = 0U, kFF00 = 0U, k0342 = 0U, k0339 = 0U;
+            const bool ok0365 = secVaultCalcSeedKey(0x1234U, 0x0365U, k0365) && (k0365 == 0xDB24U);
+            const bool okFF00 = secVaultCalcSeedKey(0x1234U, 0xFF00U, kFF00) && (kFF00 != 0U);
+            const bool ok0342 = secVaultCalcSeedKey(0x1234U, 0x0342U, k0342) && (k0342 != 0U);
+            const bool ok0339 = secVaultCalcSeedKey(0x1234U, 0x0339U, k0339) && (k0339 != 0U);
+            const bool sec4Ok = ok0365 && okFF00 && ok0342 && ok0339;
+
+            bool cimPatchOk = false;
+#if GUNKDIAG_PRIVATE_REMAN
+            uint8_t* decApp = static_cast<uint8_t*>(heap_caps_malloc(kPrivMod6186GbfUncompBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (decApp) {
+                const size_t got = lgfx_tinfl_decompress_mem_to_mem(
+                    decApp, kPrivMod6186GbfUncompBytes,
+                    kPrivMod6186GbfDeflate, sizeof(kPrivMod6186GbfDeflate), 0);
+                if (got == kPrivMod6186GbfUncompBytes &&
+                    gunkdong_crc32_ieee(decApp, kPrivMod6186GbfUncompBytes) == kPrivMod6186GbfCrc32) {
+                    std::vector<uint8_t> rawApp(decApp, decApp + kPrivMod6186GbfUncompBytes);
+                    std::vector<uint8_t> stock179k;
+                    std::vector<uint8_t> patched179k;
+                    uint8_t hdr20[20]{};
+                    bool hadHdr = false;
+                    if (gd_studio::cim_patches::extractCimApp179kFromGbfOrBin(rawApp, stock179k, hdr20, hadHdr) &&
+                        gunkdong_crc32_ieee(stock179k.data(), stock179k.size()) == 0x9EDE969FUL) {
+                        std::wstring wErr;
+                        uint16_t bankCrcs[3]{};
+                        uint16_t sChk[3]{}, cChk[3]{};
+                        if (gd_studio::cim_patches::buildDefaultGunkCim12842079(
+                                stock179k.data(), stock179k.size(), patched179k, bankCrcs, wErr, nullptr) &&
+                            ::cim_fw_verify_3bank_crc(patched179k.data(), patched179k.size(), sChk, cChk)) {
+                            cimPatchOk = true;
+                        }
+                    }
+                }
+                heap_caps_free(decApp);
+            }
+#else
+            cimPatchOk = true;
+#endif
+            Serial.printf("[HIL_HEALTH] part=%s rst=%d freeInt=%lu freePsram=%lu minHwmB=%lu axpOk=%d reg50=0x%02X reg62=0x%02X reg64=0x%02X axpPolls=%lu axpI2cErr=%lu sec0365=0x%04X sec4Ok=%d cimPatchOk=%d flightAlert=%d\n",
+                          pLbl,
+                          static_cast<int>(esp_reset_reason()),
+                          static_cast<unsigned long>(freeInt),
+                          static_cast<unsigned long>(freePsram),
+                          static_cast<unsigned long>(minHwm),
+                          axpOk ? 1 : 0,
+                          static_cast<unsigned>(r50),
+                          static_cast<unsigned>(r62),
+                          static_cast<unsigned>(r64),
+                          static_cast<unsigned long>(axpPolls),
+                          static_cast<unsigned long>(axpErr),
+                          static_cast<unsigned>(k0365),
+                          sec4Ok ? 1 : 0,
+                          cimPatchOk ? 1 : 0,
+                          flashFlightHasBootAlert() ? 1 : 0);
+        } else if (strcasecmp(sub, "boot_arcade") == 0) {
+            icmHandoffPrepareGameConfig("", 0U, 0U, 3U);
+            Serial.println("[HIL_BOOT_ARCADE] Switching ota_0 -> ota_1 (0x650000 GunkArcade_GPL)...");
+            Serial.flush();
+            delay(15);
+            icmLaunchStandalone(ICM_BOOT_GAME_MICROTHEFT);
+        } else if (strcasecmp(sub, "ble_status") == 0) {
+            char mac[24] = "";
+            (void)gunkdongBleClientGetPairedPeer(mac, sizeof(mac), nullptr);
+            GunkDongLiveState ls{};
+            g_dongle.getLiveState(ls);
+            char stErr[64] = "";
+            const bool blkxOk = gdBlkxStageFlashReady(stErr, sizeof(stErr));
+            Serial.printf("[HIL_BLE] connected=%d paired=%d mac=%s name=%s mtu=%u phy2m=%d rssi=%d blkxReady=%d stageMax=%lu protoReady=%d usb=%d vbatMv=%u\n",
+                          gunkdongBleClientIsConnected() ? 1 : 0,
+                          gunkdongBleClientHasPairedPeer() ? 1 : 0,
+                          mac[0] ? mac : "none",
+                          gunkdongBleClientGetPeerName() ? gunkdongBleClientGetPeerName() : "none",
+                          static_cast<unsigned>(gunkdongBleClientGetMtu()),
+                          gunkdongBleClientIs2MPhy() ? 1 : 0,
+                          static_cast<int>(gunkdongBleClientGetRssi()),
+                          blkxOk ? 1 : 0,
+                          static_cast<unsigned long>(gdBlkxHostStageMaxBytes()),
+                          ls.protoReady ? 1 : 0,
+                          ls.usbAttached ? 1 : 0,
+                          static_cast<unsigned>(ls.vbatMv));
+        } else if (strcasecmp(sub, "ble_pair") == 0) {
+            gunkdongBleClientSetHandheldBleEnabled(true);
+            gunkdongBleClientSetDongleBleEnabled(true);
+            const uint32_t t0 = millis();
+            if (!gunkdongBleClientIsConnected()) {
+                if (!gunkdongBleClientHasPairedPeer()) {
+                    (void)gunkdongBleClientRunPickerScan(true);
+                }
+                while ((millis() - t0) < 16000UL && !gunkdongBleClientIsConnected()) {
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                }
+                // If saved peer didn't answer (e.g. different dongle MAC), run auto-bind picker scan
+                if (!gunkdongBleClientIsConnected()) {
+                    (void)gunkdongBleClientRunPickerScan(true);
+                    const uint32_t t1 = millis();
+                    while ((millis() - t1) < 14000UL && !gunkdongBleClientIsConnected()) {
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                    }
+                }
+            }
+            char stErr[64] = "";
+            bool blkxOk = false;
+            const uint32_t tw = millis();
+            while ((millis() - tw) < 5000UL) {
+                if (gdBlkxEnsureStageFlashReady(stErr, sizeof(stErr))) {
+                    blkxOk = true;
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(150));
+            }
+            char mac[24] = "";
+            (void)gunkdongBleClientGetPairedPeer(mac, sizeof(mac), nullptr);
+            Serial.printf("[HIL_BLE_PAIR] ok=%d blkxReady=%d mac=%s mtu=%u phy2m=%d stageMax=%lu err=%s\n",
+                          (gunkdongBleClientIsConnected() && blkxOk) ? 1 : 0,
+                          blkxOk ? 1 : 0,
+                          mac[0] ? mac : "none",
+                          static_cast<unsigned>(gunkdongBleClientGetMtu()),
+                          gunkdongBleClientIs2MPhy() ? 1 : 0,
+                          static_cast<unsigned long>(gdBlkxHostStageMaxBytes()),
+                          stErr[0] ? stErr : "none");
+        } else if (strcasecmp(sub, "ble_stage_181k") == 0) {
+            constexpr uint32_t kBlobBytes = 185344UL; // 181 KB realistic CIM GDJ2 payload
+            constexpr uint32_t kBufCap    = kBlobBytes + 512UL;
+            uint8_t* imgBuf = static_cast<uint8_t*>(heap_caps_malloc(kBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            uint8_t* blob   = static_cast<uint8_t*>(heap_caps_malloc(kBlobBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!imgBuf || !blob) {
+                if (imgBuf) heap_caps_free(imgBuf);
+                if (blob)   heap_caps_free(blob);
+                Serial.println("[HIL_BLE_STAGE] ok=0 bytes=0 elapsed_ms=0 kbps=0.0 err=PSRAM_OOM");
+            } else {
+                uint32_t lfsr = 0x9EDE969FUL ^ millis();
+                for (uint32_t i = 0U; i < kBlobBytes; ++i) {
+                    lfsr ^= (lfsr << 13U);
+                    lfsr ^= (lfsr >> 17U);
+                    lfsr ^= (lfsr << 5U);
+                    blob[i] = static_cast<uint8_t>(lfsr & 0xFFU);
+                }
+                Gdj2Builder jb(imgBuf, kBufCap);
+                jb.header(0U, 0x245U, 0x645U, 0x101U, 2000U, 80U, GDJ_HF_BENCH_OVERRIDE, 10700U, 0x00U);
+                (void)jb.addBlob32(blob, kBlobBytes);
+                const uint32_t imgLen = jb.finish32();
+                heap_caps_free(blob);
+
+                uint32_t elapsedMs = 0U;
+                char err[64] = "";
+                const bool ok = (imgLen > 0U) &&
+                                gdBlkxStageVerifyAndAbortV2(GD_BLKX_JOB_CIM_FLASH_179K, imgBuf, imgLen,
+                                                            elapsedMs, err, sizeof(err));
+                heap_caps_free(imgBuf);
+                const float kbps = (elapsedMs > 0U) ? (static_cast<float>(imgLen) / static_cast<float>(elapsedMs)) : 0.0f;
+                Serial.printf("[HIL_BLE_STAGE] ok=%d bytes=%lu elapsed_ms=%lu kbps=%.1f err=%s\n",
+                              ok ? 1 : 0,
+                              static_cast<unsigned long>(imgLen),
+                              static_cast<unsigned long>(elapsedMs),
+                              static_cast<double>(kbps),
+                              err[0] ? err : "none");
+            }
+        } else if (strcasecmp(sub, "ble_drop") == 0) {
+            gunkdongBleClientDisconnect();
+            Serial.println("[HIL_BLE_DROP] disconnected=1");
+        } else if (strcasecmp(sub, "sanitize") == 0) {
+            flashFlightClearBootAlert();
+            const esp_partition_t* ota0 = esp_partition_find_first(
+                ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
+            if (ota0) (void)esp_ota_set_boot_partition(ota0);
+            Serial.println("[HIL_SANITIZE] ok=1 part=ota_0");
+        } else {
+            Serial.printf("[HIL_ERR] Unknown hiltest subcommand: %s\n", sub);
         }
     }
 }

@@ -47,5 +47,7 @@ void        flashFlightEndJob(bool ok, const char* detail = nullptr);
 
 bool        flashFlightHasBootAlert();
 const char* flashFlightBootStatusLine();
+void        flashFlightNoteIntentionalReboot();
+void        flashFlightClearBootAlert();
 
 #endif // GUNKDIAG_FLASH_FLIGHT_RECORDER_H_

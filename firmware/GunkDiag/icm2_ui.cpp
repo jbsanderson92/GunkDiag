@@ -6311,7 +6311,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                             true);
                         break;
                     case APP_ROW_OFFLINE_GUNKSPS_V25:
-                        add("Offline GunkSPS",
+                        add("GunkSPS (Standalone)",
                             gdBlkxStageFlashReady() ? "BLKX READY" : "STOCK/ENH",
                             true);
                         break;
@@ -9856,7 +9856,7 @@ const char* screenTitle(ScreenId scr) {
         case SCR_EXTRA_FACTORY_V25:   return "EXTRA FACTORY GUNK";
         case SCR_EXTRA_FACTORY_MOD:   return gunkV245ExtraSubScreenTitle();
         case SCR_SDM_AIRBAG_V25:      return "AIRBAG / SRS (0x250)";
-        case SCR_OFFLINE_GUNKSPS_V25: return "OFFLINE GUNKSPS";
+        case SCR_OFFLINE_GUNKSPS_V25: return "GUNKSPS (STANDALONE PROG)";
         default:
             if (cimAdjustUiIsMenuScreen(scr) || cimAdjustUiIsWizardScreen(scr)) {
                 return cimAdjustUiScreenTitle(scr);
@@ -17835,7 +17835,8 @@ void executePendingAction(uint8_t targetBl) {
             retScr = (curFrame().screen == SCR_CAT_GAMES) ? static_cast<uint16_t>(SCR_CAT_GAMES)
                                                           : static_cast<uint16_t>(SCR_GAME_MICROTHEFT);
             if (curFrame().screen == SCR_CAT_GAMES) retSel = static_cast<int16_t>(GAME_ID_MICROTHEFT);
-        } else        icmHandoffPrepareReturnMenu(retScr,
+        }
+        icmHandoffPrepareReturnMenu(retScr,
                                     static_cast<int16_t>(lroundf(curFrame().scrollPx)),
                                     retSel);
     }
@@ -18368,6 +18369,7 @@ void taskUiRender(void* param) {
 
         readSnapshot(s_uiSnap);
         gdServiceBleUiEvents();
+        uiServiceHudTelemetryAndDirty(nowMs);
         const VehicleStateSnapshot& rawSt = s_uiSnap;
         const bool testMode = isGaugeTestMode();
         if (testMode != prevTestMode) {

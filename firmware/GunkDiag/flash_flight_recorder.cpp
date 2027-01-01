@@ -173,8 +173,11 @@ void flashFlightCaptureBootReset() {
 }
 
 void flashFlightProcessBootReport() {
-  const bool abnormal    = isAbnormalReset(s_bootResetReason);
-  const bool interrupted = s_capturedValid && (s_bootCrumb.inProgress != 0U);
+  const bool abnormal = isAbnormalReset(s_bootResetReason);
+  const bool appSw    = (s_bootResetReason == ESP_RST_SW) &&
+                        s_capturedValid &&
+                        (strcmp(s_bootCrumb.stepTag, "APP_SWITCH") == 0);
+  const bool interrupted = !appSw && s_capturedValid && (s_bootCrumb.inProgress != 0U);
   if (!abnormal && !interrupted) {
     return;
   }
@@ -326,4 +329,29 @@ bool flashFlightHasBootAlert() {
 
 const char* flashFlightBootStatusLine() {
   return s_bootStatus;
+}
+
+void flashFlightNoteIntentionalReboot() {
+  FlashFlightBreadcrumb tmp = {};
+  portENTER_CRITICAL(&s_flightMux);
+  tmp = s_rtcCrumb;
+  tmp.inProgress = 0U;
+  memset(tmp.stepTag, 0, sizeof(tmp.stepTag));
+  strncpy(tmp.stepTag, "APP_SWITCH", sizeof(tmp.stepTag) - 1U);
+  commitRtcCrumbLocked(tmp);
+  portEXIT_CRITICAL(&s_flightMux);
+}
+
+void flashFlightClearBootAlert() {
+  s_hasBootAlert   = false;
+  s_bootStatus[0]  = '\0';
+  gunkV245SetBootResetStatus("");
+  FlashFlightBreadcrumb fresh = {};
+  fresh.resetReason = static_cast<uint8_t>(ESP_RST_SW);
+  fresh.inProgress  = 0U;
+  fresh.jobId       = s_jobCounter;
+  strncpy(fresh.stepTag, "IDLE", sizeof(fresh.stepTag) - 1U);
+  portENTER_CRITICAL(&s_flightMux);
+  commitRtcCrumbLocked(fresh);
+  portEXIT_CRITICAL(&s_flightMux);
 }

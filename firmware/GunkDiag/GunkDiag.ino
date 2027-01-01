@@ -2102,7 +2102,7 @@ void setup() {
     writeSnapshot(g_core0Snap);
 
     xTaskCreatePinnedToCore(taskUartRxTx,    "Task_UartRxTx",   10240, nullptr, 22, &g_taskHandleUart,  0);
-    xTaskCreatePinnedToCore(taskUsbSlcanCli, "Task_UsbSlcanCli", 8192, nullptr, 14, &g_taskHandleUsb,   0);
+    xTaskCreatePinnedToCore(taskUsbSlcanCli, "Task_UsbSlcanCli",16384, nullptr, 14, &g_taskHandleUsb,   0);
     xTaskCreatePinnedToCore(taskSdLogger,    "Task_SdLogger",   10240, nullptr,  8, &g_taskHandleSd,    0);
 
     const BaseType_t okTouch = xTaskCreatePinnedToCore(taskInputTouch, "Task_InputTouch", 8192, nullptr, 16, &g_taskHandleTouch, 1);
@@ -2141,4 +2141,21 @@ void gdEnqueueHandheldCustom310(uint8_t unitCfg, uint8_t lockMask, uint8_t acMod
     if (!s_gdCarCtrlQ) return;
     GdDashBtnEvt ev{ 2U, unitCfg, lockMask, acMode, tempUnitF, 0U };
     (void)xQueueSend(s_gdCarCtrlQ, &ev, 0);
+}
+
+extern "C" uint32_t gdGetMinTaskStackHwmBytes() {
+    const TaskHandle_t handles[] = {
+        g_taskHandleUi,
+        g_taskHandleTouch,
+        g_taskHandleUart,
+        g_taskHandleUsb,
+        g_taskHandleSd
+    };
+    uint32_t minB = 0xFFFFFFFFUL;
+    for (TaskHandle_t h : handles) {
+        if (h == nullptr) continue;
+        const uint32_t b = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(h)) * sizeof(StackType_t);
+        if (b < minB) minB = b;
+    }
+    return (minB == 0xFFFFFFFFUL) ? 0UL : minB;
 }

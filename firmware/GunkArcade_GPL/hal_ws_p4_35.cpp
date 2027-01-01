@@ -337,6 +337,9 @@ extern "C" uint32_t gdHalGetPackedBatteryStatus() {
     return s_gdAxpBatPacked.load(std::memory_order_relaxed);
 }
 
+static std::atomic<uint32_t> s_axpPollCount{0U};
+static std::atomic<uint32_t> s_axpI2cErrCount{0U};
+
 extern "C" void gdHalStorePackedBatteryStatus(uint32_t packed) {
     s_gdAxpBatPacked.store(packed, std::memory_order_relaxed);
 }
@@ -369,6 +372,7 @@ extern "C" bool gdHalPollBatteryStatusIfDue(uint32_t nowMs) {
         i2cReadReg8(s_axpDev, 0x01U, &st1, 1U) &&
         i2cReadReg8(s_axpDev, 0x34U, &vbH, 1U) &&
         i2cReadReg8(s_axpDev, 0x35U, &vbL, 1U)) {
+        s_axpPollCount.fetch_add(1U, std::memory_order_relaxed);
         (void)i2cReadReg8(s_axpDev, 0xA4U, &soc, 1U);
         const uint32_t pk = gdPackAxp2101BatteryState(st0, st1, vbH, vbL, soc);
         gdHalStorePackedBatteryStatus(pk);
@@ -379,7 +383,36 @@ extern "C" bool gdHalPollBatteryStatusIfDue(uint32_t nowMs) {
             (void)axpUpdateBits(0x18U, 0x02U, pres ? 0x02U : 0x00U);
             (void)axpUpdateBits(0x69U, 0x37U, pres ? 0x01U : 0x00U);
         }
+    } else {
+        s_axpI2cErrCount.fetch_add(1U, std::memory_order_relaxed);
     }
+    return true;
+}
+
+extern "C" bool gdHalReadAxp2101ProfileDiag(uint8_t* outChipId,
+                                            uint8_t* outReg50,
+                                            uint8_t* outReg62,
+                                            uint8_t* outReg64,
+                                            uint32_t* outPollCount,
+                                            uint32_t* outI2cErrCount) {
+    if (outPollCount)   *outPollCount   = s_axpPollCount.load(std::memory_order_relaxed);
+    if (outI2cErrCount) *outI2cErrCount = s_axpI2cErrCount.load(std::memory_order_relaxed);
+    I2cLockGuard lock(pdMS_TO_TICKS(25));
+    if (!lock.ok) return false;
+    if (s_axpDev == nullptr && !i2cAddDevLocked(kAxp2101Addr, s_axpDev)) return false;
+    uint8_t cid = 0U, r50 = 0U, r62 = 0U, r64 = 0U;
+    const bool ok = i2cReadReg8(s_axpDev, 0x03U, &cid, 1U) &&
+                    i2cReadReg8(s_axpDev, 0x50U, &r50, 1U) &&
+                    i2cReadReg8(s_axpDev, 0x62U, &r62, 1U) &&
+                    i2cReadReg8(s_axpDev, 0x64U, &r64, 1U);
+    if (!ok) {
+        s_axpI2cErrCount.fetch_add(1U, std::memory_order_relaxed);
+        return false;
+    }
+    if (outChipId) *outChipId = cid;
+    if (outReg50)  *outReg50  = r50;
+    if (outReg62)  *outReg62  = r62;
+    if (outReg64)  *outReg64  = r64;
     return true;
 }
 
