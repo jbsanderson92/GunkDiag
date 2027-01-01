@@ -7693,8 +7693,10 @@ void triggerStandaloneHandoffNow(UiPendingAction act) {
 }
 
 void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
+    // Note: UI_ACT_LAUNCH_TECH2 (Gunk68K Card Emulator) is exempt from carReqAct so users can
+    // couch-boot and browse the 32 MB card offline (with Virtual Bus Co-Processor active and
+    // live USB-C / BLE hot-attach whenever GunkDong connects).
     const bool carReqAct = (act == UI_ACT_LAUNCH_SAAB_DIAG ||
-                            act == UI_ACT_LAUNCH_TECH2 ||
                             act == UI_ACT_LAUNCH_FLASHER ||
                             act == UI_ACT_LAUNCH_TCM_MOD ||
                             act == UI_ACT_LAUNCH_HCD ||

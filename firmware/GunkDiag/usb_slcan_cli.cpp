@@ -781,7 +781,8 @@ void handleGdSyncCommand(const char* args) {
         const uint32_t calcCrc = rdOk ? gd_studio::boot_guard::computeCrc32IeeeInd(blob, blobLen) : 0U;
         bool savedOk = false;
         if (rdOk && calcCrc == static_cast<uint32_t>(expCrc)) {
-            savedOk = secNvsWriteVaultBlob(blob, blobLen);
+            char impNote[96] = "";
+            savedOk = secVaultImportBufferToNvs(blob, blobLen, impNote, sizeof(impNote));
         }
         memset(blob, 0, blobLen);
         free(blob);
