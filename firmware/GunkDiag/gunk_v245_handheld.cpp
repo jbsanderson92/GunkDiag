@@ -13,9 +13,12 @@
 #include "garage_auto_cache.h"
 #include "gunk_boot_crc_guard.h"
 #include "gunk_fw_patches.h"
+#include "gunk_gpack.h"
 #include "gunk_virtual_tis.h"
+#include "gunkdong_ble_client.h"
 #include "gunkdong_blkx_host.h"
 #include "gunkdong_usb_host.h"
+#include <SPIFFS.h>
 #include "icm2_ui.h"
 #include "isk_vault_store.h"
 #include "saab_diag/cim_93lc66_codec.h"
@@ -61,6 +64,8 @@ struct CimExtraOpts {
     bool    comfortOn    = true;
     uint8_t comfortFlash = 3U;   // 3, 4, or 5
     bool    noIcm        = false;
+    bool    pushStartOn  = true; // CIM-Native Push-to-Start ([ Start Engine ] when Key == ON & 0 RPM)
+    bool    fob4thStartOn= true; // 5s 4th-Button Fob Hold Crank (while Key == ON & 0 RPM, mutes Panic)
 
     bool operator==(const CimExtraOpts& o) const {
         return sclDelete == o.sclDelete &&
@@ -71,7 +76,9 @@ struct CimExtraOpts {
                tcmChime == o.tcmChime &&
                comfortOn == o.comfortOn &&
                comfortFlash == o.comfortFlash &&
-               noIcm == o.noIcm;
+               noIcm == o.noIcm &&
+               pushStartOn == o.pushStartOn &&
+               fob4thStartOn == o.fob4thStartOn;
     }
     bool operator!=(const CimExtraOpts& o) const { return !(*this == o); }
 };
@@ -124,11 +131,18 @@ struct BcmExtraOpts {
 };
 
 struct MiuExtraOpts {
-    uint8_t speedWarnIdx = 0U; // 0=OFF, 1=75 mph (120 km/h), 2=85 mph (137 km/h)
-    bool    shiftLight   = true;
+    uint8_t speedWarnIdx    = 0U;   // 0=OFF, 1=75 mph (120 km/h), 2=85 mph (137 km/h)
+    bool    shiftLight      = true;
+    bool    turboBoostGauge = true; // 2007-2011 & BLS Facelift IPC Turbo Boost Gauge unlock
+    bool    clusterHudOn    = false;// Active SW-CAN Cluster Info HUD (wheel CLR/SET/thumbwheel pages)
+    uint8_t clusterHudPage  = 0U;   // GdClusterHudPage (0..4)
 
     bool operator==(const MiuExtraOpts& o) const {
-        return speedWarnIdx == o.speedWarnIdx && shiftLight == o.shiftLight;
+        return speedWarnIdx == o.speedWarnIdx &&
+               shiftLight == o.shiftLight &&
+               turboBoostGauge == o.turboBoostGauge &&
+               clusterHudOn == o.clusterHudOn &&
+               clusterHudPage == o.clusterHudPage;
     }
     bool operator!=(const MiuExtraOpts& o) const { return !(*this == o); }
 };
@@ -156,8 +170,24 @@ struct GunkV245State {
         "12842079AA", "12772126AE", "12783250BE", "12758248CA",
         "12779986AA", "12777211AA", "12763132AA"
     };
-    char          status[64] = "Ready - Connect Dongle & Turn Key ON";
+    char          status[64] = "Ready - Connect to Vehicle OBD & Tap Read Car";
     bool          tenderConfirmed = false;
+
+    // Active Live-Session READ CAR Profile (clears automatically when unplugged / 0V desk)
+    bool          carProfileLoaded = false;
+    char          carVin[18]       = "";
+    uint16_t      carModelYear     = 0U;
+    uint8_t       carPlatformCode  = 0U; // 1=9440 Saab 9-3, 2=9460 Cadillac BLS
+    uint8_t       carCimEra        = 0U; // 1=Era A (03-05), 2=Era B (06-09), 3=Era C (10-11/BLS)
+    uint32_t      lastScanUs       = 0U;
+
+    // Guided Key Wizards A & B State (Zero Manual Hex Codes!)
+    bool                  blankKeySwapReady  = false;
+    bool                  shareTargetReady   = false;
+    bool                  savedDonorLoaded   = false;
+    bool                  savedDonorValid    = false;
+    SavedSharedKeyProfile savedDonorKey{};
+    char                  keyWizBanner[64]   = "Connect to Car, Turn Working Key ON & Choose Step";
 
     // Staged vs Baseline Module Settings state (ZERO auto-writes on row tap!)
     CimExtraOpts    cimBase{}, cimStaged{};
@@ -212,7 +242,82 @@ struct GunkV245State {
     gunk_vtis::SdmLoopState sdmLoopSt[10] = {};
     char                   sdmBuckleTxt[44] = "Driver: --  |  Pass: --";
     char                   sdmResetNote[64] = "";
+
+    // Onboard Multi-Year .gpack Readiness (2003-2011 9440 & 2006-2010 9460)
+    GdFastCarScanRsp                    lastFastScan{};
+    gunk_gpack::GpackCarReadinessReport gpackReport{};
 } s_v25;
+
+gunk_gpack::GpackReader s_onboardGpack;
+fs::File                s_spiffsGpackFile;
+uint32_t                s_spiffsGpackPos = 0UL;
+bool                    s_onboardGpackTried = false;
+char                    s_onboardGpackSource[24] = "NONE";
+
+bool ensureOnboardGpackOpen() {
+    if (s_onboardGpack.isOpen()) return true;
+    if (s_onboardGpackTried) return false;
+    s_onboardGpackTried = true;
+    strcpy(s_onboardGpackSource, "NONE");
+
+    // 1. Internal 3.31 MB SPIFFS vault (/gunk_my03_11.gpack) — SD-card-free for Public & Private!
+    if (backupStoreEnsureSpiffs() && SPIFFS.exists("/gunk_my03_11.gpack")) {
+        if (s_spiffsGpackFile) s_spiffsGpackFile.close();
+        s_spiffsGpackFile = SPIFFS.open("/gunk_my03_11.gpack", FILE_READ);
+        const uint32_t sz = s_spiffsGpackFile ? static_cast<uint32_t>(s_spiffsGpackFile.size()) : 0UL;
+        s_spiffsGpackPos  = 0UL;
+        if (sz >= sizeof(gunk_gpack::GpackHeader)) {
+            auto spiffsRead = [](uint32_t off, uint8_t* dst, size_t len) -> bool {
+                if (!s_spiffsGpackFile) return false;
+                if (off != s_spiffsGpackPos) {
+                    if (!s_spiffsGpackFile.seek(off)) return false;
+                    s_spiffsGpackPos = off;
+                }
+                const size_t got = s_spiffsGpackFile.read(dst, len);
+                s_spiffsGpackPos += static_cast<uint32_t>(got);
+                return got == len;
+            };
+            if (s_onboardGpack.openCustom(sz, spiffsRead, "SPIFFS", false)) {
+                strcpy(s_onboardGpackSource, "SPIFFS");
+                return true;
+            }
+        }
+        if (s_spiffsGpackFile) s_spiffsGpackFile.close();
+    }
+
+    // 2. Private_Shop XIP internal flash hook (0 bytes in Public Clean-Room GunkDiag)
+    // [GPACK_PRIVATE_XIP_HOOK]
+
+    // 3. Optional microSD expansion slot (/GUNKYstuff/FLASHER/gunk_my03_11.gpack)
+    if ((boardHalSdMounted() || boardHalReprobeSdNow()) && SD_MMC.cardType() != CARD_NONE) {
+        static constexpr const char* kSdGpackPaths[2] = {
+            "/GUNKYstuff/FLASHER/gunk_my03_11.gpack",
+            "/FLASHER/gunk_my03_11.gpack"
+        };
+        for (const char* sp : kSdGpackPaths) {
+            if (!SD_MMC.exists(sp)) continue;
+            fs::File f = SD_MMC.open(sp, FILE_READ);
+            const uint32_t sz = f ? static_cast<uint32_t>(f.size()) : 0UL;
+            if (f) f.close();
+            if (sz >= sizeof(gunk_gpack::GpackHeader)) {
+                const std::string spStr(sp);
+                auto sdRead = [spStr](uint32_t off, uint8_t* dst, size_t len) -> bool {
+                    fs::File rf = SD_MMC.open(spStr.c_str(), FILE_READ);
+                    if (!rf) return false;
+                    if (!rf.seek(off)) { rf.close(); return false; }
+                    const size_t got = rf.read(dst, len);
+                    rf.close();
+                    return got == len;
+                };
+                if (s_onboardGpack.openCustom(sz, sdRead, "SD_CARD", false)) {
+                    strcpy(s_onboardGpackSource, "SD_CARD");
+                    return true;
+                }
+            }
+        }
+    }
+    return s_onboardGpack.isOpen();
+}
 
 bool s_inited5IskDefaults = false;
 
@@ -1263,13 +1368,52 @@ bool readLive5IskSlotsFromCim(Cim5IskSlot outSlots4[4]) {
 }
 
 bool loadCimLoaderAndStockAppFromSd(std::vector<uint8_t>& outLoader867,
-                                    std::vector<uint8_t>& outStock179k) {
+                                    std::vector<uint8_t>& outStock179k,
+                                    uint32_t wantTargetPn = 12842079UL) {
     outLoader867.clear();
     outStock179k.clear();
 
+    // 0. Primary SD-card-free onboard .gpack lookup (SPIFFS / Internal Flash / SD .gpack)
+    if (ensureOnboardGpackOpen()) {
+        for (size_t i = 0U; i < s_onboardGpack.cals().size(); ++i) {
+            const gunk_gpack::GpackCalEntry& ce = s_onboardGpack.cals()[i];
+            if (ce.fmod_idx != GD_FMOD_CIM || ce.target_sw_pn != wantTargetPn) continue;
+            std::vector<uint8_t> rawLdr, rawApp;
+            if (s_onboardGpack.extractBlob(ce.loader_blob_idx, rawLdr) &&
+                s_onboardGpack.extractBlob(ce.app_blob_idx, rawApp)) {
+                uint8_t hdr20[20]{};
+                bool hadHdr = false;
+                if (cim_patches::extractCimMod749Loader867(rawLdr, outLoader867) &&
+                    cim_patches::extractCimApp179kFromGbfOrBin(rawApp, outStock179k, hdr20, hadHdr) &&
+                    outLoader867.size() == CIM_MOD749_LOADER_SIZE_BYTES &&
+                    outStock179k.size() == CIM_APP_FLASH_SIZE_BYTES) {
+                    return true;
+                }
+                outLoader867.clear();
+                outStock179k.clear();
+            }
+        }
+    }
+
+    const char* appFilePrimary = "/GUNKYstuff/FLASHER/01_MOD6186_12842079AA.gbf";
+    const char* zipMatchSub    = "12842079";
+    if (wantTargetPn == 12805099UL) {
+        appFilePrimary = "/GUNKYstuff/FLASHER/01_MOD5893_12805099AD.gbf";
+        zipMatchSub    = "12805099";
+    } else if (wantTargetPn == 12804200UL) {
+        appFilePrimary = "/GUNKYstuff/FLASHER/01_MOD3842_12804200AA.gbf";
+        zipMatchSub    = "12804200";
+    } else if (wantTargetPn == 12805566UL) {
+        appFilePrimary = "/GUNKYstuff/FLASHER/01_MOD3766_12805566AB.gbf";
+        zipMatchSub    = "12805566";
+    } else if (wantTargetPn == 12821667UL) {
+        appFilePrimary = "/GUNKYstuff/FLASHER/01_MOD4586_12821667BA.gbf";
+        zipMatchSub    = "12821667";
+    }
+
     // 1. Case-insensitive search across /GUNKYstuff/FLASHER/ and /FLASHER/ for raw .gbf files
     std::vector<uint8_t> rawApp, rawLdr;
-    if (readRawSdFile("/GUNKYstuff/FLASHER/01_MOD6186_12842079AA.gbf", rawApp)) {
+    if (readRawSdFile(appFilePrimary, rawApp)) {
         uint8_t hdr20[20]{};
         bool hadHdr = false;
         (void)cim_patches::extractCimApp179kFromGbfOrBin(rawApp, outStock179k, hdr20, hadHdr);
@@ -1278,15 +1422,18 @@ bool loadCimLoaderAndStockAppFromSd(std::vector<uint8_t>& outLoader867,
         (void)cim_patches::extractCimMod749Loader867(rawLdr, outLoader867);
     }
 
-    // 2. Case-insensitive fallback to SAAB_CIM_ECU6187_12842079_2006-2011.zip in /GUNKYstuff/FLASHER/ or /FLASHER/
+    // 2. Case-insensitive fallback to CIM .zip bundles in /GUNKYstuff/FLASHER/ or /FLASHER/
     if (outStock179k.empty() &&
-        extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip", "01_MOD6186", rawApp)) {
+        (extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_MULTI_2003-2011.zip", zipMatchSub, rawApp) ||
+         (wantTargetPn == 12842079UL &&
+          extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip", "01_MOD6186", rawApp)))) {
         uint8_t hdr20[20]{};
         bool hadHdr = false;
         (void)cim_patches::extractCimApp179kFromGbfOrBin(rawApp, outStock179k, hdr20, hadHdr);
     }
     if (outLoader867.empty() &&
-        (extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip", "02_MOD749", rawLdr) ||
+        (extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_MULTI_2003-2011.zip", "02_MOD749", rawLdr) ||
+         extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip", "02_MOD749", rawLdr) ||
          extractZipEntryFromSd("/GUNKYstuff/FLASHER/SAAB_CIM_ECU6187_12842079_2006-2011.zip", "MOD867", rawLdr))) {
         (void)cim_patches::extractCimMod749Loader867(rawLdr, outLoader867);
     }
@@ -1294,10 +1441,47 @@ bool loadCimLoaderAndStockAppFromSd(std::vector<uint8_t>& outLoader867,
            (outStock179k.size() == CIM_APP_FLASH_SIZE_BYTES);
 }
 
-bool loadIbusModuleGbfsFromSd(int gunkIdx, std::vector<uint8_t>& outDrv, std::vector<uint8_t>& outApp) {
+bool loadIbusModuleGbfsFromSd(int gunkIdx, std::vector<uint8_t>& outDrv, std::vector<uint8_t>& outApp,
+                              uint32_t* outMatchedSwPn = nullptr) {
     outDrv.clear();
     outApp.clear();
-    if (gunkIdx == 1) { // 05_REC
+    if (outMatchedSwPn) *outMatchedSwPn = 0UL;
+
+    // 0. Primary SD-card-free onboard .gpack lookup across 2003-2011 (9440) & 2006-2010 (9460)
+    if (ensureOnboardGpackOpen() && gunkIdx >= 1 && gunkIdx <= 6) {
+        static constexpr uint8_t kGunkToFmod[7] = {
+            GD_FMOD_CIM, GD_FMOD_REC, GD_FMOD_UEC, GD_FMOD_ACC, GD_FMOD_BCM, GD_FMOD_DDM, GD_FMOD_MIU
+        };
+        const uint8_t fm   = kGunkToFmod[gunkIdx];
+        const uint8_t plat = (s_v25.carPlatformCode == 2U) ? 2U : 1U;
+        const bool isConv  = (strlen(s_v25.carVin) >= 6U && s_v25.carVin[5] == '6');
+        const uint32_t liveHw = s_v25.lastFastScan.mods[fm].hw_pn;
+        const uint32_t liveSw = s_v25.lastFastScan.mods[fm].sw_pn;
+        int calIdx = s_v25.gpackReport.mods[fm].onboard_cal_found
+                         ? s_v25.gpackReport.mods[fm].matched_cal_idx
+                         : -1;
+        if (calIdx < 0) {
+            calIdx = s_onboardGpack.findMatchingCalForModule(
+                fm, plat, s_v25.carModelYear ? s_v25.carModelYear : 2006U,
+                isConv, liveHw, liveSw, 0U);
+        }
+        if (calIdx >= 0 && static_cast<size_t>(calIdx) < s_onboardGpack.cals().size()) {
+            const gunk_gpack::GpackCalEntry& ce = s_onboardGpack.cals()[static_cast<size_t>(calIdx)];
+            if (s_onboardGpack.extractBlob(ce.loader_blob_idx, outDrv) &&
+                s_onboardGpack.extractBlob(ce.app_blob_idx, outApp)) {
+                if (outMatchedSwPn) *outMatchedSwPn = ce.target_sw_pn;
+                return true;
+            }
+            outDrv.clear();
+            outApp.clear();
+        }
+    }
+    if (gunkIdx == 1) { // 05_REC (9440 Saab 9-3 12772126AE or 9460 Cadillac BLS 12764433AD)
+        if (s_v25.carPlatformCode == 2U &&
+            readRawSdFile("/GUNKYstuff/FLASHER/02_MOD1887_12802267IB.gbf", outDrv) &&
+            readRawSdFile("/GUNKYstuff/FLASHER/01_MOD5929_12764433AD.gbf", outApp)) {
+            return true;
+        }
         if ((readRawSdFile("/GUNKYstuff/FLASHER/02_MOD1887_12802267IB.gbf", outDrv) &&
              (readRawSdFile("/GUNKYstuff/FLASHER/01_MOD4758_12772126AE.GBF", outApp) ||
               readRawSdFile("/GUNKYstuff/FLASHER/01_MOD4758_12772126AE.gbf", outApp))) ||
@@ -1418,10 +1602,48 @@ bool ensureCim512BackupAndKeyGateHandheld(char outVin[18]) {
     return true;
 }
 
+static bool verifyLiveCimMultiYearPnGateHandheld(uint32_t& outTargetCalPn) {
+    outTargetCalPn = 0UL;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    auto isotpCb = [](uint8_t bus, uint16_t txId, uint16_t rxId,
+                      const uint8_t* txPdu, uint16_t txLen,
+                      std::vector<uint8_t>& rxOut, uint8_t* outNrc, uint32_t timeoutMs) -> bool {
+        rxOut.clear();
+        uint8_t rxBuf[128]{};
+        uint16_t rxLen = 0U;
+        if (!handheldIsotpTransceive(bus, txId, rxId, txPdu, txLen, rxBuf, sizeof(rxBuf), rxLen, timeoutMs, outNrc)) {
+            return false;
+        }
+        rxOut.assign(rxBuf, rxBuf + rxLen);
+        return true;
+    };
+    const gunk_vtis::SpsTargetDef cimTarget{"03_CIM", "Steering Lock & Keys (CIM)", 0U, 0x245U, 0x645U, 0x0365U};
+    gunk_vtis::LiveEcuSpsInfo live{};
+    if (!gunk_vtis::gatherLiveEcuSpsInfo(cimTarget, isotpCb, live)) {
+        toastMsg("CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
+        return false;
+    }
+    uint32_t canonPn = 0UL;
+    const uint8_t era = gunk_vtis::classifyCimHardwareEra(live, &canonPn);
+    if (era == 0U || canonPn == 0UL) {
+        toastMsg("BLOCKED: Unrecognized Steering Unit Part Number");
+        return false;
+    }
+    const gunk_vtis::CrossFlashVerdict verd = gunk_vtis::evaluateMultiYearCimCrossFlashShield(live, canonPn);
+    if (!verd.allowed) {
+        toastMsg(verd.reason.c_str());
+        return false;
+    }
+    outTargetCalPn   = canonPn;
+    s_v25.carCimEra  = era;
+    return true;
+}
+
 bool flashOnePassCimHandheld() {
     setStatusMsg("Checking Key & Part Number...");
-    flashFlightStep("1/6_VERIFY_PN", 0U, "checking_12842079_did");
-    if (!verifyLiveCim12842079PnGateHandheld()) {
+    flashFlightStep("1/6_VERIFY_PN", 0U, "checking_multi_era_cim");
+    uint32_t targetCalPn = 12842079UL;
+    if (!verifyLiveCimMultiYearPnGateHandheld(targetCalPn)) {
         return false;
     }
     flashFlightStep("1/6_CIM_OK", 0U, "pn_verified");
@@ -1432,12 +1654,11 @@ bool flashOnePassCimHandheld() {
     }
 
     std::vector<uint8_t> loader867, stock179k, patched179k;
-    if (!loadCimLoaderAndStockAppFromSd(loader867, stock179k)) {
-        toastMsg("MISSING 12842079AA / MOD749 IN /GUNKYstuff/FLASHER");
+    if (!loadCimLoaderAndStockAppFromSd(loader867, stock179k, targetCalPn)) {
+        toastMsg("MISSING MATCHING STEERING PACKAGE ON MEMORY CARD");
         return false;
     }
 
-    // Verify cold-boot 0x0365 security table availability & deterministic self-test BEFORE building/staging!
     {
         char vErr[64] = {};
         if (!secVaultSelfTest0365(vErr, sizeof(vErr))) {
@@ -1446,7 +1667,6 @@ bool flashOnePassCimHandheld() {
         }
     }
 
-    // Preserve existing secondary 5-ISK slots if CIM is already Gunked with populated slots
     Cim5IskSlot liveSlots[4]{};
     bool hasPopulatedLive5Isk = false;
     if (readLive5IskSlotsFromCim(liveSlots)) {
@@ -1460,12 +1680,16 @@ bool flashOnePassCimHandheld() {
 
     std::wstring wErr;
     uint16_t crcs[3]{};
-    if (!cim_patches::buildDefaultGunkCim12842079(
+    uint32_t detPn = 0UL;
+    uint8_t  detEra = 0U;
+    if (!cim_patches::buildMultiEraGunkCim179k(
             stock179k.data(), stock179k.size(),
-            patched179k, crcs, wErr,
-            hasPopulatedLive5Isk ? liveSlots : nullptr)) {
+            /*restoreStock=*/false, nullptr,
+            hasPopulatedLive5Isk ? liveSlots : nullptr,
+            patched179k, &detPn, &detEra, crcs, wErr) ||
+        detPn != targetCalPn) {
         memset(liveSlots, 0, sizeof(liveSlots));
-        toastMsg("CIM 3-STAGE CRC / PATCH BUILD FAILED");
+        toastMsg("STEERING UPGRADE CHECKSUM / ERA VERIFICATION FAILED");
         return false;
     }
     memset(liveSlots, 0, sizeof(liveSlots));
@@ -1485,7 +1709,8 @@ bool flashOnePassCimHandheld() {
         }
     }
 
-    if (!verifyLiveCim12842079PnGateHandheld()) {
+    uint32_t recheckPn = 0UL;
+    if (!verifyLiveCimMultiYearPnGateHandheld(recheckPn) || recheckPn != targetCalPn) {
         return false;
     }
 
@@ -1757,8 +1982,117 @@ bool flashOnePassCimHandheld() {
     return true;
 }
 
+// ---- Centralized Live-Vehicle Connection Gate & Exclusive Bus Silence -------
+struct ScopedHandheldExclusiveWriteLock {
+    ScopedHandheldExclusiveWriteLock() {
+        (void)g_dongle.setDiagLock(true, true);
+    }
+    ~ScopedHandheldExclusiveWriteLock() {
+        (void)g_dongle.setDiagLock(false, false);
+    }
+};
+
+gunk_vtis::IsotpTransceiveFn makeHandheldVtisIsotpCb() {
+    return [](uint8_t bus, uint16_t txId, uint16_t rxId,
+              const uint8_t* txPdu, uint16_t txLen,
+              std::vector<uint8_t>& rxOut, uint8_t* outNrc, uint32_t timeoutMs) -> bool {
+        rxOut.clear();
+        if (outNrc) *outNrc = 0U;
+        uint8_t rxBuf[128]{};
+        uint16_t rxLen = 0U;
+        if (!handheldIsotpTransceive(bus, txId, rxId, txPdu, txLen, rxBuf, sizeof(rxBuf), rxLen, timeoutMs, outNrc)) {
+            return false;
+        }
+        rxOut.assign(rxBuf, rxBuf + rxLen);
+        return true;
+    };
+}
+
+gunk_vtis::SeedKeySolverFn makeHandheldVtisKeySolverCb() {
+    return [](uint16_t algo, uint16_t seed, uint16_t& outKey) -> bool {
+        char err[32]{};
+        return secVaultCalcSeedKey(seed, algo, outKey, err, sizeof(err)) && (seed == 0U || outKey != 0U);
+    };
+}
+
+gunk_vtis::SleepMsFn makeHandheldVtisSleepCb() {
+    return [](uint32_t ms) {
+        if (ms > 0U) vTaskDelay(pdMS_TO_TICKS(ms));
+    };
+}
+
+gunk_vtis::LiveVehicleGateState captureHandheldLiveGateState() {
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool linkLive = (ls.usbAttached || ls.bleConnected) && ls.protoReady;
+    if (!linkLive || ls.vbatMv < 6000U) {
+        s_v25.carProfileLoaded = false;
+    } else if (!s_v25.carProfileLoaded && strlen(ls.snoopedVin) == 17U && (ls.pbusOnline || ls.ibusOnline)) {
+        strncpy(s_v25.carVin, ls.snoopedVin, 17U);
+        s_v25.carVin[17]       = '\0';
+        s_v25.carPlatformCode  = gunk_vtis::classifyVehiclePlatformFromVin(s_v25.carVin);
+        s_v25.carProfileLoaded = true;
+    }
+
+    gunk_vtis::LiveVehicleGateState st{};
+    st.link_active        = linkLive;
+    st.live_vbat_mv       = ls.vbatMv;
+    st.ign_on_hint        = ls.ignKeyOn || (ls.ign060Word != 0U);
+    st.live_rpm           = ls.liveRpm;
+    st.live_speed_kph10   = ls.liveSpeedKph10;
+    st.car_profile_loaded = s_v25.carProfileLoaded;
+    strncpy(st.profile_vin, s_v25.carVin, 17U);
+    st.profile_vin[17] = '\0';
+    return st;
+}
+
+void syncPostWriteRegistryF8() {
+    if (!s_v25.carProfileLoaded) return;
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    if (ls.vbatMv < 10200U || ls.liveRpm > 0U) return;
+    (void)gunk_vtis::gunkFastReadCarAndManifest(
+        nullptr, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(),
+        makeHandheldVtisSleepCb(), ls.vbatMv, /*runStage2LiveVerify=*/true, /*autoSyncBackToCimF8=*/true);
+}
+
+void ensureSavedDonorKeyLoaded() {
+    if (s_v25.savedDonorLoaded) return;
+    s_v25.savedDonorLoaded = true;
+    s_v25.savedDonorValid  = false;
+    Preferences p;
+    if (p.begin("gd_shkey", true)) {
+        SavedSharedKeyProfile tmp{};
+        if (p.getBytes("donor", &tmp, sizeof(tmp)) == sizeof(tmp) &&
+            tmp.magic == 0x4B53U && tmp.version == 1U &&
+            tmp.crc16 == computeRegCrc16Ccitt(reinterpret_cast<const uint8_t*>(&tmp), 32U)) {
+            s_v25.savedDonorKey   = tmp;
+            s_v25.savedDonorValid = true;
+        }
+        p.end();
+    }
+}
+
+void persistSavedDonorKey(const SavedSharedKeyProfile& prof) {
+    s_v25.savedDonorKey    = prof;
+    s_v25.savedDonorValid  = true;
+    s_v25.savedDonorLoaded = true;
+    Preferences p;
+    if (p.begin("gd_shkey", false)) {
+        p.putBytes("donor", &prof, sizeof(prof));
+        p.end();
+    }
+}
+
 bool flashOnePassModuleByIndex(int modIdx) {
-    if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return false; }
+    const uint8_t reqBus = (modIdx == 0) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
+    static constexpr uint16_t kGateTxs[7] = {0x245U, 0x249U, 0x24FU, 0x245U, 0x242U, 0x243U, 0x246U};
+    const uint16_t reqTx = (modIdx >= 0 && modIdx < 7) ? kGateTxs[modIdx] : 0x245U;
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(reqBus, reqTx, reqTx + 0x400U, true, true, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return false;
+    }
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     char linkErr[64] = {};
@@ -1774,8 +2108,7 @@ bool flashOnePassModuleByIndex(int modIdx) {
         toastMsg("ENGINE MUST BE OFF (RPM == 0)");
         return false;
     }
-    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
-    if (!explicitBench && ls.vbatMv < 10700U) {
+    if (ls.vbatMv < 10700U) {
         toastMsg("CONNECT 12V MAINTAINER (VBAT >= 10.7V)");
         return false;
     }
@@ -1819,7 +2152,7 @@ bool flashOnePassModuleByIndex(int modIdx) {
         std::vector<uint8_t> drv, rawApp, modApp;
         std::wstring wErr;
         if (loadIbusModuleGbfsFromSd(1, drv, rawApp) &&
-            gunk_fw::buildPatchedRec12772126Ae(rawApp, false, buildRecBlkFromStaged(s_v25.recStaged), modApp, wErr)) {
+            gunk_fw::buildPatchedAnyRecGbf(rawApp, false, buildRecBlkFromStaged(s_v25.recStaged), modApp, wErr)) {
             char gErr[160]{};
             const uint32_t addr = boot_guard::rdBe32Ind(modApp.data() + 12);
             const uint32_t slen = boot_guard::rdBe32Ind(modApp.data() + 16);
@@ -1879,8 +2212,9 @@ bool flashOnePassModuleByIndex(int modIdx) {
 
     if (ok) {
         if (modIdx >= 0 && modIdx < 7) s_v25.gunked[modIdx] = true;
-        setStatusMsg("Clearing Neighbor Fault Codes & Finishing...");
+        setStatusMsg("Clearing Neighbor Fault Codes & Syncing Car Registry...");
         gunkV245SweepPostFlashTransientUCodes(1500U);
+        syncPostWriteRegistryF8();
         setStatusMsg("Custom Upgrade Complete - Neighbor Faults Cleared");
         toastMsg(modIdx == 0 ? "STEERING UNIT UPGRADED (LOCK DELETE ACTIVE)"
                              : "CUSTOM UPGRADE COMPLETE & FAULTS CLEARED");
@@ -1888,11 +2222,28 @@ bool flashOnePassModuleByIndex(int modIdx) {
     return ok;
 }
 
-// Background GunkSPS Restore Factory Stock Software (03_CIM + I-Bus UEC/REC/ACC/BCM/Doors/MIU)
+// Background Background Calibrator Restore Factory Stock Software (03_CIM + I-Bus UEC/REC/ACC/BCM/Doors/MIU)
 void jobOfflineSpsProgramCim(int);
 
 void jobRestoreFactoryStockBySubMod(int subMod) {
-    if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return; }
+    uint8_t gateBus = GD_BUS_PBUS_500K;
+    uint16_t gateTx = 0x245U;
+    int gateGIdx    = 0;
+    extern void getSubModBusAndTx(int, uint8_t&, uint16_t&, int&);
+    if (subMod == 0)      { gateBus = GD_BUS_PBUS_500K;  gateTx = 0x245U; gateGIdx = 0; }
+    else if (subMod == 1) { gateBus = GD_BUS_IBUS_SWCAN; gateTx = 0x24FU; gateGIdx = 2; }
+    else if (subMod == 2) { gateBus = GD_BUS_IBUS_SWCAN; gateTx = 0x249U; gateGIdx = 1; }
+    else if (subMod == 3) { gateBus = GD_BUS_IBUS_SWCAN; gateTx = 0x245U; gateGIdx = 3; }
+    else if (subMod == 4) { gateBus = GD_BUS_IBUS_SWCAN; gateTx = 0x242U; gateGIdx = 4; }
+    else if (subMod == 5) { gateBus = GD_BUS_IBUS_SWCAN; gateTx = 0x243U; gateGIdx = 5; }
+    else                  { gateBus = GD_BUS_IBUS_SWCAN; gateTx = 0x246U; gateGIdx = 6; }
+    (void)gateGIdx;
+
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(gateBus, gateTx, gateTx + 0x400U, true, true, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
     if (!s_v25.tenderConfirmed) { toastMsg("CONFIRM 12V BATTERY CHARGER FIRST"); return; }
 
     GunkDongLiveState ls{};
@@ -1901,14 +2252,13 @@ void jobRestoreFactoryStockBySubMod(int subMod) {
         toastMsg("STOP ENGINE (0 RPM) BEFORE RESTORING SOFTWARE");
         return;
     }
-    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
-    if (!explicitBench && ls.vbatMv < 10700U) {
+    if (ls.vbatMv < 10700U) {
         toastMsg("CONNECT 12V BATTERY CHARGER (>= 10.7V)");
         return;
     }
 
     if (subMod == 0) {
-        // Restore stock 12842079AA via background GunkSPS + Cross-Flash Shield + Key Backup + blkx_stage
+        // Restore stock 12842079AA via background Background Calibrator + Cross-Flash Shield + Key Backup + blkx_stage
         jobOfflineSpsProgramCim(1);
         return;
     }
@@ -1923,16 +2273,18 @@ void jobRestoreFactoryStockBySubMod(int subMod) {
 
     if (gIdx < 1 || gIdx >= 7) return;
     std::vector<uint8_t> drv, stockApp;
-    if (!loadIbusModuleGbfsFromSd(gIdx, drv, stockApp)) {
-        // For BCM / Doors, fall back to restoring saved stock coding backup if no full GBF package is on SD
+    uint32_t matchedTargetPn = 0UL;
+    if (!loadIbusModuleGbfsFromSd(gIdx, drv, stockApp, &matchedTargetPn)) {
+        // For BCM / Doors, fall back to restoring saved stock coding backup if no full GBF package is onboard/SD
         if (subMod == 4 || subMod == 5) {
             extern void jobRestoreStockBcmSettings(int);
             jobRestoreStockBcmSettings(0);
             return;
         }
-        toastMsg("FACTORY STOCK PACKAGE NOT FOUND ON MEMORY CARD");
+        toastMsg("FACTORY STOCK PACKAGE NOT FOUND ONBOARD OR ON SD");
         return;
     }
+    const uint32_t shieldTargetPn = (matchedTargetPn != 0UL) ? matchedTargetPn : kStockPns[gIdx];
 
     setStatusMsg("Checking Key & Part Number...");
     (void)g_dongle.pulseHvwu(160U);
@@ -1957,7 +2309,7 @@ void jobRestoreFactoryStockBySubMod(int subMod) {
             toastMsg("MODULE NOT RESPONDING - CHECK KEY IS ON");
             return;
         }
-        const gunk_vtis::CrossFlashVerdict shield = gunk_vtis::evaluateIbusModuleCrossFlashShield(kSpsTags[gIdx], kStockPns[gIdx], live);
+        const gunk_vtis::CrossFlashVerdict shield = gunk_vtis::evaluateIbusModuleCrossFlashShield(kSpsTags[gIdx], shieldTargetPn, live);
         if (!shield.allowed) {
             toastMsg(shield.reason.c_str());
             return;
@@ -1977,8 +2329,9 @@ void jobRestoreFactoryStockBySubMod(int subMod) {
 
     if (ok) {
         s_v25.gunked[gIdx] = false;
-        setStatusMsg("Clearing Neighbor Fault Codes & Finishing...");
+        setStatusMsg("Clearing Neighbor Fault Codes & Syncing Car Registry...");
         gunkV245SweepPostFlashTransientUCodes(1500U);
+        syncPostWriteRegistryF8();
         setStatusMsg("Factory Stock Software Restored");
         toastMsg("FACTORY STOCK SOFTWARE RESTORED");
     }
@@ -2004,46 +2357,97 @@ void runAsyncJob(void (*fn)(int), int arg) {
         "Task_GunkV245", 40960, ctx, 4, nullptr, 0);
 }
 
+// Sub-250ms Two-Stage READ CAR + On-CIM DID 0xF8 Gunked Sweep & Auto-Heal
 void jobCheckCarModules(int) {
-    if (!g_dongle.isCarConnectedNow()) {
-        toastMsg("NOT CONNECTED TO CAR");
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    if (!((ls.usbAttached || ls.bleConnected) && ls.protoReady) || ls.vbatMv < 8000U) {
+        s_v25.carProfileLoaded = false;
+        setStatusMsg(gunk_vtis::kLiveCarGateBlockMsg);
+        toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
-    setStatusMsg("Checking Connected Vehicle Modules...");
-    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
-    (void)g_dongle.pulseHvwu(160U);
-    (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, !g_dongle.isBleLinkActive());
 
-    const uint8_t  buses[7] = {GD_BUS_PBUS_500K, GD_BUS_IBUS_SWCAN, GD_BUS_IBUS_SWCAN, GD_BUS_IBUS_SWCAN,
-                               GD_BUS_IBUS_SWCAN, GD_BUS_IBUS_SWCAN, GD_BUS_IBUS_SWCAN};
-    const uint16_t txs[7]   = {0x245U, 0x249U, 0x24FU, 0x245U, 0x242U, 0x243U, 0x246U};
-    const uint8_t  reqF7[2] = {0x1AU, kGunkOptDid};
-    uint8_t rx[32]{};
-    uint16_t rxLen = 0;
+    setStatusMsg("Reading Car & Module Status...");
+    ScopedHandheldExclusiveWriteLock busSilence;
+
+    auto cobsFastRpc = [](uint8_t cmd, const void* pay, uint16_t payLen,
+                          uint8_t& outRspCmd, std::vector<uint8_t>& outRsp, uint32_t timeoutMs) -> bool {
+        uint8_t rbuf[256]{};
+        uint16_t got = 0U;
+        if (!g_dongle.rpc(cmd, pay, payLen, GD_RSP_FAST_CAR_SCAN, rbuf, sizeof(rbuf), got, timeoutMs)) {
+            return false;
+        }
+        outRspCmd = GD_RSP_FAST_CAR_SCAN;
+        outRsp.assign(rbuf, rbuf + got);
+        return true;
+    };
+
+    const gunk_vtis::FastCarManifestResult fast = gunk_vtis::gunkFastReadCarAndManifest(
+        cobsFastRpc, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(),
+        makeHandheldVtisSleepCb(), ls.vbatMv, /*runStage2LiveVerify=*/true, /*autoSyncBackToCimF8=*/true);
+
+    if (!fast.ok || fast.scan.cim_online == 0U) {
+        s_v25.carProfileLoaded = false;
+        setStatusMsg(gunk_vtis::kLiveCarGateBlockMsg);
+        toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
+
+    s_v25.carProfileLoaded = true;
+    s_v25.lastFastScan     = fast.scan;
+    strncpy(s_v25.carVin, fast.scan.vin, 17U);
+    s_v25.carVin[17]      = '\0';
+    s_v25.carModelYear    = fast.scan.model_year;
+    s_v25.carPlatformCode = fast.scan.platform_code;
+    s_v25.carCimEra       = fast.scan.cim_era;
+    s_v25.lastScanUs      = fast.scan.stage1_us + fast.scan.stage2_us;
+
+    if (ensureOnboardGpackOpen()) {
+        s_v25.gpackReport = gunk_gpack::evaluateCarAgainstGpack(s_onboardGpack, fast.scan);
+    } else {
+        s_v25.gpackReport = {};
+    }
+
+    if (strlen(s_v25.carVin) == 17U) {
+        (void)handheldGarageRecordDetectedVin(s_v25.carVin, WIZ_PLAT_9440,
+                                              s_v25.carModelYear ? s_v25.carModelYear : 2006U);
+    }
+
+    // Map GD_FMOD_* (0=CIM, 1=UEC, 2=REC, 3=ACC, 4=BCM, 5=MIU, 6=DDM) -> s_v25 gunkIdx (0=CIM, 1=REC, 2=UEC, 3=ACC, 4=BCM, 5=Doors, 6=MIU)
+    static constexpr uint8_t kFmodToGunkIdx[7] = {0U, 2U, 1U, 3U, 4U, 6U, 5U};
     int onlineCnt = 0;
     int customCnt = 0;
+    for (uint8_t fm = 0U; fm < 7U; ++fm) {
+        const uint8_t gi      = kFmodToGunkIdx[fm];
+        const bool    isOn    = (fast.scan.live_online_mask16 & (1U << fm)) != 0U;
+        const bool    isGunk  = (fast.scan.live_gunked_mask16 & (1U << fm)) != 0U;
+        s_v25.probed[gi]      = true;
+        s_v25.online[gi]      = isOn;
+        s_v25.gunked[gi]      = isGunk;
+        const uint32_t swPn   = fast.scan.mods[fm].sw_pn ? fast.scan.mods[fm].sw_pn : fast.scan.mods[fm].hw_pn;
+        if (swPn != 0UL) {
+            snprintf(s_v25.oemSw[gi], sizeof(s_v25.oemSw[gi]), "%lu", static_cast<unsigned long>(swPn));
+        }
+        if (isOn)   onlineCnt++;
+        if (isGunk) customCnt++;
+    }
 
-    for (int i = 0; i < 7; ++i) {
-        char pn[18]{};
-        const bool gotPn = readAsciiDid(buses[i], txs[i], 0xC1U, pn, sizeof(pn)) ||
-                           readAsciiDid(buses[i], txs[i], 0xCBU, pn, sizeof(pn));
-        GunkModOptionBlock blk{};
-        const bool hasF7 = (i < 4) &&
-                           handheldIsotpTransceive(buses[i], txs[i], txs[i] + 0x400U,
-                                                   reqF7, 2U, rx, sizeof(rx), rxLen, 600U) &&
-                           rxLen >= 18U && rx[0] == 0x5AU && rx[1] == kGunkOptDid &&
-                           validateGunkOptionBlock(&rx[2], 16U, &blk);
-        s_v25.probed[i] = true;
-        s_v25.online[i] = gotPn || hasF7;
-        s_v25.gunked[i] = hasF7;
-        if (gotPn) strncpy(s_v25.oemSw[i], pn, sizeof(s_v25.oemSw[i]) - 1U);
-        if (s_v25.online[i]) onlineCnt++;
-        if (hasF7) customCnt++;
+    // Also pull current Cluster Info HUD config from GunkDong
+    {
+        GdClusterHudCfg hcfg{};
+        uint16_t got = 0U;
+        if (g_dongle.rpc(GD_CMD_CLUSTER_HUD_GET, nullptr, 0U, GD_RSP_CLUSTER_HUD_CFG, &hcfg, sizeof(hcfg), got, 200U) &&
+            got >= 4U) {
+            s_v25.miuBase.clusterHudOn     = (hcfg.hud_enable != 0U);
+            s_v25.miuBase.clusterHudPage   = static_cast<uint8_t>(hcfg.active_page % GD_CHUD_PAGE_COUNT);
+            s_v25.miuStaged.clusterHudOn   = s_v25.miuBase.clusterHudOn;
+            s_v25.miuStaged.clusterHudPage = s_v25.miuBase.clusterHudPage;
+        }
     }
 
     // Background Auto-SAS on working /tech2/gunk_tech2_work.bin whenever live VIN is read with key ON!
-    char liveVin[18]{};
-    if (readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0x90U, liveVin, sizeof(liveVin)) && strlen(liveVin) == 17U) {
+    if (fast.scan.ign_on != 0U && strlen(s_v25.carVin) == 17U) {
         if ((boardHalSdMounted() || boardHalReprobeSdNow())) {
             Spi2Guard guard(true);
             char workCard[64] = "";
@@ -2052,11 +2456,7 @@ void jobCheckCarModules(int) {
                 if (sasReadSsaNoLock(workCard, ssa714)) {
                     gunk_vtis::SasGrantSummary sasSum{};
                     if (gunk_vtis::authorizeOfflineSsa714(
-                            ssa714, liveVin,
-                            [](uint16_t algo, uint16_t seed, uint16_t& outKey) -> bool {
-                                char err[32]{};
-                                return secVaultCalcSeedKey(seed, algo, outKey, err, sizeof(err)) && (seed == 0U || outKey != 0U);
-                            },
+                            ssa714, s_v25.carVin, makeHandheldVtisKeySolverCb(),
                             nullptr, true, sasSum)) {
                         File wf = SD.open(workCard, "r+");
                         if (wf && wf.size() >= (gunk_vtis::kTech2SsaOffset + sizeof(ssa714))) {
@@ -2071,8 +2471,25 @@ void jobCheckCarModules(int) {
         }
     }
 
-    char msg[60];
-    snprintf(msg, sizeof(msg), "Scan Complete: %d/7 Online, %d Custom", onlineCnt, customCnt);
+    if (s_v25.gpackReport.pack_loaded &&
+        (s_v25.gpackReport.stock_updates_ready_cnt > 0U || s_v25.gpackReport.gunk_upgrades_ready_cnt > 0U)) {
+        setStatusMsg(s_v25.gpackReport.headline.c_str());
+    } else {
+        setStatusMsg(fast.summary.c_str());
+    }
+    char msg[64];
+    if (s_v25.gpackReport.pack_loaded && s_v25.gpackReport.stock_updates_ready_cnt > 0U) {
+        snprintf(msg, sizeof(msg), "%u %s (%u Stock Update%s Ready)",
+                 static_cast<unsigned>(s_v25.carModelYear ? s_v25.carModelYear : 2006U),
+                 (s_v25.carPlatformCode == 2U) ? "BLS" : "9-3",
+                 static_cast<unsigned>(s_v25.gpackReport.stock_updates_ready_cnt),
+                 (s_v25.gpackReport.stock_updates_ready_cnt == 1U) ? "" : "s");
+    } else {
+        snprintf(msg, sizeof(msg), "%u %s (%d Online, %d Custom)",
+                 static_cast<unsigned>(s_v25.carModelYear ? s_v25.carModelYear : 2006U),
+                 (s_v25.carPlatformCode == 2U) ? "9460" : "9440",
+                 onlineCnt, customCnt);
+    }
     toastMsg(msg);
 }
 
@@ -2336,10 +2753,12 @@ struct BcmStockBackupBlob {
 static constexpr const char* kBcmStockBakPath = "/GUNKYstuff/BACKUPS/BCM_DOORS_STOCK.bin";
 
 void jobRestoreStockBcmSettings(int) {
-    if (!g_dongle.isCarConnectedNow()) {
-        toastMsg("NOT CONNECTED TO CAR");
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_IBUS_SWCAN, 0x242U, 0x642U, true, false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
+    ScopedHandheldExclusiveWriteLock busSilence;
     std::vector<uint8_t> raw;
     if (!readRawSdFile(kBcmStockBakPath, raw) || raw.size() != sizeof(BcmStockBackupBlob)) {
         toastMsg("NO SAVED FACTORY SETTINGS BACKUP FOUND");
@@ -2393,15 +2812,18 @@ void jobRestoreStockBcmSettings(int) {
 }
 
 void jobApplyConfirmedExtraModSettings(int subMod) {
-    if (!g_dongle.isCarConnectedNow()) {
-        toastMsg("NOT CONNECTED TO CAR");
-        return;
-    }
     uint8_t bus = GD_BUS_PBUS_500K;
     uint16_t tx = 0x245U;
     int gIdx = 0;
     getSubModBusAndTx(subMod, bus, tx, gIdx);
     const uint16_t rxId = tx + 0x400U;
+
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(bus, tx, rxId, true, false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
+    ScopedHandheldExclusiveWriteLock busSilence;
 
     setStatusMsg("Saving Module Settings - Keep Key ON...");
     if (bus == GD_BUS_PBUS_500K) {
@@ -2529,6 +2951,33 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
     }
 
     if (subMod == 6) {
+        // 1. Update GunkDong SW-CAN Cluster Info HUD (2007-2011 9440 & 9460 IPC)
+        {
+            GdClusterHudCfg hcfg{};
+            hcfg.hud_enable     = s_v25.miuStaged.clusterHudOn ? 1U : 0U;
+            hcfg.active_page    = static_cast<uint8_t>(s_v25.miuStaged.clusterHudPage % GD_CHUD_PAGE_COUNT);
+            hcfg.comfort_blinks = 3U;
+            hcfg.units_flags    = isHandheldTempUnitFahrenheit()
+                                      ? static_cast<uint8_t>(GD_CHUD_UNIT_FAHRENHEIT | GD_CHUD_UNIT_PSI | GD_CHUD_UNIT_HP_LBFT)
+                                      : 0U;
+            GdClusterHudCfg hack{};
+            uint16_t got = 0U;
+            (void)g_dongle.rpc(GD_CMD_CLUSTER_HUD_CFG, &hcfg, sizeof(hcfg), GD_RSP_CLUSTER_HUD_CFG, &hack, sizeof(hack), got, 250U);
+        }
+
+        // 2. Apply Facelift IPC / MIU $3B 0x41 options with strict odometer EEPROM write-protection
+        const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+        std::string ipcMsg;
+        if (gunk_vtis::executeFaceliftIpcFeatureUnlock(
+                gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb(),
+                s_v25.miuStaged.turboBoostGauge, s_v25.miuStaged.shiftLight,
+                s_v25.miuStaged.speedWarnIdx, ipcMsg)) {
+            s_v25.miuBase = s_v25.miuStaged;
+            syncPostWriteRegistryF8();
+            toastMsg("SAVED GAUGE CLUSTER & HUD SETTINGS");
+            return;
+        }
+
         static constexpr uint8_t kMiuAlertDid = 0x41U;
         if (!gunk_vtis::isAllowedMiuWriteDid3B(kMiuAlertDid)) {
             toastMsg("PROTECTED GAUGE CLUSTER MEMORY BLOCKED");
@@ -2552,7 +3001,8 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
         if (handheldIsotpTransceive(bus, 0x246U, 0x646U, pdu, 3U, rx, sizeof(rx), rxLen, 900U) &&
             rxLen >= 1U && rx[0] == 0x7BU) {
             s_v25.miuBase = s_v25.miuStaged;
-            toastMsg("SAVED GAUGE CLUSTER SETTINGS");
+            syncPostWriteRegistryF8();
+            toastMsg("SAVED GAUGE CLUSTER & HUD SETTINGS");
         } else {
             toastMsg("GAUGE CLUSTER SETTINGS REJECTED");
         }
@@ -2575,6 +3025,10 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
                                         effUp, effDn, effMute,
                                         c.noIcm, false, c.tcmTrigger, c.tcmChime,
                                         c.sclDelete);
+        blk.param8 = static_cast<uint8_t>((c.pushStartOn ? kCimOptP8PushStartEn : 0U) |
+                                          (c.fob4thStartOn ? kCimOptP8Fob4thStartEn : 0U) |
+                                          (5U << 4U));
+        finalizeGunkOptionBlock(blk, kGunkModIdCim, c.comfortOn);
     } else if (subMod == 1) {
         const UecExtraOpts& u = s_v25.uecStaged;
         const uint8_t vreg = (u.drlVoltIdx >= 4U) ? GUNK_VREG_DC_100_LOCK
@@ -2621,6 +3075,7 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
         else if (subMod == 1) { s_v25.uecBase = s_v25.uecStaged; }
         else if (subMod == 2) { s_v25.recBase = s_v25.recStaged; }
         else if (subMod == 3) { s_v25.accBase = s_v25.accStaged; }
+        syncPostWriteRegistryF8();
 
         char ok[60];
         snprintf(ok, sizeof(ok), "SETTINGS SAVED (%lu ms)",
@@ -2804,19 +3259,21 @@ void jobReadKeyInIgnition(int) {
         toastMsg("MATCHED SAVED CAR VAULT - TAP SAVE TO CAR");
     } else {
         snprintf(s_v25.probeSummary, sizeof(s_v25.probeSummary),
-                 "OTHER SAAB KEY -> PICK CAR FOR #%u",
+                 "DONOR CAR KEY -> PICK CAR FOR #%u",
                  static_cast<unsigned>(s_v25.targetSlot2To5));
-        toastMsg("OTHER SAAB KEY - SELECT DONOR CAR & STAGE");
+        toastMsg("DONOR CAR KEY - SELECT DONOR CAR & STAGE");
     }
 }
 
 // Card 2 Worker: Save Shared Multi-Car Key Slots #2..#5 ONLY after confirmation!
 void jobApplyConfirmed5IskSlots(int) {
     ensure5IskDefaults();
-    if (!g_dongle.isCarConnectedNow()) {
-        toastMsg("NOT CONNECTED TO CAR");
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_PBUS_500K, 0x245U, 0x645U, true, false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
+    ScopedHandheldExclusiveWriteLock busSilence;
     setStatusMsg("Saving Shared Multi-Car Keys #2..#5...");
     s_v25.flashWriteActive = true;
     flashFlightBeginJob("CIM_5ISK_WRITE", GD_BUS_PBUS_500K, 0x245U, "write_f8_f9");
@@ -2880,10 +3337,12 @@ void jobApplyConfirmed5IskSlots(int) {
 
 // Card 4 Worker: [Clear Old Steering Lock Faults]
 void jobClearOldSclFaults(int) {
-    if (!g_dongle.isCarConnectedNow()) {
-        toastMsg("NOT CONNECTED TO CAR");
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_PBUS_500K, 0x245U, 0x645U, true, false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
+    ScopedHandheldExclusiveWriteLock busSilence;
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     if (ls.liveRpm > 0U) {
@@ -2956,10 +3415,17 @@ void parseSdmUudt550Frame(const uint8_t* data, uint8_t dlc) {
 }
 
 void jobSdmAirbagReadOrClear(int doClear) {
-    if (!g_dongle.isCarConnectedNow()) {
-        toastMsg("NOT CONNECTED TO CAR");
+    if (doClear) {
+        char gateErr[64]{};
+        if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_IBUS_SWCAN, 0x250U, 0x650U, true, false, gateErr, sizeof(gateErr))) {
+            toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+            return;
+        }
+    } else if (!g_dongle.isCarConnectedNow()) {
+        toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
+    ScopedHandheldExclusiveWriteLock busSilence;
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     if (doClear) {
@@ -2969,10 +3435,6 @@ void jobSdmAirbagReadOrClear(int doClear) {
         }
         if (ls.liveRpm > 0U) {
             toastMsg("STOP ENGINE BEFORE RESETTING AIRBAG LIGHT");
-            return;
-        }
-        if (!ls.ignKeyOn && !g_dongle.isBenchOverrideEnabled()) {
-            toastMsg("TURN IGNITION KEY ON (ENGINE OFF)");
             return;
         }
     }
@@ -3199,7 +3661,210 @@ void pushRow(GunkV245MenuRowOut* outRows, int& n, int maxRows,
     n++;
 }
 
+// CIM-Native Push-to-Start & Zero-Hex-Code Guided Key Wizard Workers
+void jobStartEnginePushNow(int) {
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+    const gunk_vtis::CimPushStartResult r = gunk_vtis::executeCimStartEngineCommand(
+        gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb());
+    setStatusMsg(r.message.c_str());
+    toastMsg(r.message.c_str());
+}
+
+void jobGuidedAddBlankKeyStep1(int) {
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+    const auto saveBakCb = [](const uint8_t raw512[512], const char* vin17, std::string& outNote) -> bool {
+        char path[128]{};
+        const bool ok = backupStoreSaveUniqueCimEeprom(vin17, raw512, nullptr, path, sizeof(path), nullptr);
+        outNote = path;
+        return ok;
+    };
+    const gunk_vtis::GuidedKeyWizardResult r = gunk_vtis::executeAddBlankKeyStep1PrepareSwap(
+        gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb(), saveBakCb);
+    s_v25.blankKeySwapReady = r.ok;
+    const char* msg = r.ok ? r.ui_prompt.c_str() : r.error.c_str();
+    strncpy(s_v25.keyWizBanner, msg, sizeof(s_v25.keyWizBanner) - 1U);
+    setStatusMsg(msg);
+    toastMsg(msg);
+}
+
+void jobGuidedAddBlankKeyStep2(int) {
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+    const gunk_vtis::GuidedKeyWizardResult r = gunk_vtis::executeAddBlankKeyStep2ProgramNewKey(
+        gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb(), nullptr, false);
+    if (r.ok) s_v25.blankKeySwapReady = false;
+    const char* msg = r.ok ? r.ui_prompt.c_str() : r.error.c_str();
+    strncpy(s_v25.keyWizBanner, msg, sizeof(s_v25.keyWizBanner) - 1U);
+    setStatusMsg(msg);
+    toastMsg(msg);
+}
+
+void jobGuidedShareKeyStep1CopyDonor(int) {
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+    const gunk_vtis::GuidedKeyWizardResult r = gunk_vtis::executeShareKeyStep1CopyFromDonorCar(
+        gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb());
+    if (r.ok) {
+        persistSavedDonorKey(r.saved_donor);
+    }
+    const char* msg = r.ok ? r.ui_prompt.c_str() : r.error.c_str();
+    strncpy(s_v25.keyWizBanner, msg, sizeof(s_v25.keyWizBanner) - 1U);
+    setStatusMsg(msg);
+    toastMsg(msg);
+}
+
+void jobGuidedShareKeyStep2PrepTarget(int) {
+    ensureSavedDonorKeyLoaded();
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+    const auto saveBakCb = [](const uint8_t raw512[512], const char* vin17, std::string& outNote) -> bool {
+        char path[128]{};
+        const bool ok = backupStoreSaveUniqueCimEeprom(vin17, raw512, nullptr, path, sizeof(path), nullptr);
+        outNote = path;
+        return ok;
+    };
+    const gunk_vtis::GuidedKeyWizardResult r = gunk_vtis::executeShareKeyStep2PrepareTargetSwap(
+        gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb(),
+        saveBakCb, s_v25.savedDonorKey);
+    s_v25.shareTargetReady = r.ok;
+    const char* msg = r.ok ? r.ui_prompt.c_str() : r.error.c_str();
+    strncpy(s_v25.keyWizBanner, msg, sizeof(s_v25.keyWizBanner) - 1U);
+    setStatusMsg(msg);
+    toastMsg(msg);
+}
+
+void jobGuidedShareKeyStep3PairTarget(int) {
+    ensureSavedDonorKeyLoaded();
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const gunk_vtis::LiveVehicleGateState gst = captureHandheldLiveGateState();
+    const gunk_vtis::GuidedKeyWizardResult r = gunk_vtis::executeShareKeyStep3CommitSwappedDonorKey(
+        gst, makeHandheldVtisIsotpCb(), makeHandheldVtisKeySolverCb(), makeHandheldVtisSleepCb(),
+        s_v25.savedDonorKey, s_v25.targetSlot2To5);
+    if (r.ok) {
+        s_v25.shareTargetReady = false;
+        Cim5IskSlot live5[4]{};
+        if (readLive5IskSlotsFromCim(live5)) {
+            memcpy(s_v25.base5Isk, live5, sizeof(live5));
+            memcpy(s_v25.staged5Isk, live5, sizeof(live5));
+            s_v25.slots5IskRead = true;
+        }
+    }
+    const char* msg = r.ok ? r.ui_prompt.c_str() : r.error.c_str();
+    strncpy(s_v25.keyWizBanner, msg, sizeof(s_v25.keyWizBanner) - 1U);
+    setStatusMsg(msg);
+    toastMsg(msg);
+}
+
 } // namespace
+
+bool gunkV245HasLoadedCarProfile() {
+    (void)captureHandheldLiveGateState();
+    return s_v25.carProfileLoaded;
+}
+
+const char* gunkV245LoadedCarVin() {
+    return s_v25.carVin;
+}
+
+void gunkV245NotifyCarProfileLoaded(const char* vin17, uint16_t modelYear, uint8_t platformCode) {
+    if (!vin17 || strlen(vin17) < 17U) return;
+    strncpy(s_v25.carVin, vin17, 17U);
+    s_v25.carVin[17]       = '\0';
+    if (modelYear != 0U)    s_v25.carModelYear    = modelYear;
+    if (platformCode != 0U) s_v25.carPlatformCode = platformCode;
+    else                    s_v25.carPlatformCode = gunk_vtis::classifyVehiclePlatformFromVin(s_v25.carVin);
+    s_v25.carProfileLoaded = true;
+}
+
+void gunkV245PollAutoReadCarTick(uint32_t nowMs) {
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool linkUp = g_dongle.isUsbConnected() || ls.bleConnected;
+    if (!linkUp || ls.vbatMv < 6000U) {
+        if (s_v25.carProfileLoaded) {
+            s_v25.carProfileLoaded = false;
+            s_v25.carVin[0]        = '\0';
+            icm2UiMarkAllDirty();
+        }
+        return;
+    }
+    static uint32_t s_lastAutoTryMs = 0U;
+    if (!s_v25.carProfileLoaded && !s_v25.busy && !s_v25.flashWriteActive &&
+        ls.vbatMv >= 11000U && (ls.ignKeyOn || ls.pbusOnline || ls.ibusOnline) &&
+        (s_lastAutoTryMs == 0U || (nowMs - s_lastAutoTryMs) >= 7500UL)) {
+        s_lastAutoTryMs = nowMs ? nowMs : 1U;
+        runAsyncJob(jobCheckCarModules, 0);
+    }
+}
+
+bool gunkV245CheckLiveCarUiPreGate(bool isFlashOp, char* outReason, size_t reasonCap) {
+    const gunk_vtis::LiveVehicleGateState st = captureHandheldLiveGateState();
+    const uint16_t minMv = isFlashOp ? 10700U : 10500U;
+    if (!st.link_active || st.live_vbat_mv < 6000U) {
+        if (outReason && reasonCap) snprintf(outReason, reasonCap, "%s", gunk_vtis::kLiveCarGateBlockMsg);
+        return false;
+    }
+    if (st.live_speed_kph10 > 0U) {
+        if (outReason && reasonCap) snprintf(outReason, reasonCap, "VEHICLE MUST BE PARKED (0 KM/H)");
+        return false;
+    }
+    if (st.live_vbat_mv < minMv) {
+        if (outReason && reasonCap) {
+            snprintf(outReason, reasonCap, "LOW VEHICLE BATTERY (%.2f V < %.2f V)",
+                     static_cast<double>(st.live_vbat_mv) / 1000.0,
+                     static_cast<double>(minMv) / 1000.0);
+        }
+        return false;
+    }
+    if (!st.car_profile_loaded) {
+        if (outReason && reasonCap) {
+            snprintf(outReason, reasonCap, "%s - TAP READ CAR FIRST", gunk_vtis::kLiveCarGateBlockMsg);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool gunkV245RequireLiveVehicleReadyWorker(uint8_t bus, uint16_t txId, uint16_t rxId,
+                                           bool requireIgnOn, bool isFlashOp,
+                                           char* outReason, size_t reasonCap) {
+    if (bus == GD_BUS_PBUS_500K) {
+        (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    } else {
+        (void)g_dongle.pulseHvwu(160U);
+        (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, !g_dongle.isBleLinkActive());
+    }
+    gunk_vtis::LiveVehicleGateReq req{};
+    req.target_bus       = bus;
+    req.target_tx_id     = txId;
+    req.target_rx_id     = rxId;
+    req.require_ign_on   = requireIgnOn;
+    req.require_car_read = true;
+    req.is_flash_op      = isFlashOp;
+    const gunk_vtis::LiveVehicleGateState st = captureHandheldLiveGateState();
+    const gunk_vtis::LiveVehicleGateVerdict v = gunk_vtis::evaluateLiveVehicleReady(req, st, makeHandheldVtisIsotpCb());
+    if (!v.ok && outReason && reasonCap) {
+        snprintf(outReason, reasonCap, "%s", v.ui_message.c_str());
+    }
+    return v.ok;
+}
+
+void gunkV245TriggerStartEngineNow() {
+    char gateErr[64]{};
+    if (!gunkV245CheckLiveCarUiPreGate(false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
+    runAsyncJob(jobStartEnginePushNow, 0);
+}
 
 void gunkV245SweepPostFlashTransientUCodes(uint32_t settleMs) {
     if (!g_dongle.isConnected()) return;
@@ -3323,13 +3988,51 @@ int gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows) {
     pushRow(outRows, n, maxRows, "Dongle Connection & Battery", linkVal, false, true, false, false, true,
             (usbOk || bleStageOk) ? kColGreenSwatch : kColAmberSwatch);
     pushRow(outRows, n, maxRows, "12V Battery Charger Connected", s_v25.tenderConfirmed ? "CONFIRMED" : "TAP CONFIRM", true);
-    pushRow(outRows, n, maxRows, "Scan Connected Car Modules", s_v25.busy ? "WORKING..." : "SCAN CAR", true);
+
+    const bool carOk = gunkV245HasLoadedCarProfile();
+    if (carOk) {
+        const uint16_t my = (s_v25.carModelYear >= 1998U && s_v25.carModelYear <= 2015U) ? s_v25.carModelYear : 2006U;
+        const char* plat  = (s_v25.carPlatformCode == 2U) ? "9460" : "9440";
+        const char* eng   = "2.0T";
+        if (strlen(s_v25.carVin) >= 8U) {
+            switch (toupper(static_cast<unsigned char>(s_v25.carVin[7]))) {
+                case 'F': eng = "1.8t"; break;
+                case 'N': eng = "2.0t"; break;
+                case 'Y': eng = "2.0T"; break;
+                case 'U':
+                case 'R': eng = "2.8T"; break;
+                case 'W':
+                case 'V':
+                case 'Z':
+                case 'P': eng = "1.9D"; break;
+                default:  eng = "2.0T"; break;
+            }
+        }
+        const char* tail = (strlen(s_v25.carVin) >= 17U) ? (s_v25.carVin + 13) : "LIVE";
+        char carBan[44];
+        snprintf(carBan, sizeof(carBan), "%u %s %s \xC2\xB7 VIN ...%s",
+                 static_cast<unsigned>(my), plat, eng, tail);
+        pushRow(outRows, n, maxRows, carBan, s_v25.busy ? "WORKING..." : "RE-SCAN",
+                true, false, false, false, true, kColGreenSwatch);
+    } else {
+        pushRow(outRows, n, maxRows, "Vehicle Locked - Tap Read Car",
+                s_v25.busy ? "WORKING..." : "READ CAR",
+                true, false, false, false, true, kColAmberSwatch);
+    }
 
     static constexpr int kSubToGunkIdx[7] = {0, 2, 1, 3, 4, 5, 6};
+    static constexpr uint8_t kSubToFmod[7] = {
+        GD_FMOD_CIM, GD_FMOD_UEC, GD_FMOD_REC, GD_FMOD_ACC, GD_FMOD_BCM, GD_FMOD_DDM, GD_FMOD_MIU
+    };
     static constexpr const char* kSubHexTags[7] = {"0x245", "0x24F", "0x249", "0x245", "0x242", "0x243", "0x246"};
+    (void)ensureOnboardGpackOpen();
     for (int sub = 0; sub < 7; ++sub) {
         const int gi = kSubToGunkIdx[sub];
+        const uint8_t fm = kSubToFmod[sub];
         const bool dirty = gunkV245HasUnsavedExtraChanges(sub);
+        const auto& gm = s_v25.gpackReport.mods[fm];
+        const bool isGunk = ((sub <= 3) && s_v25.gunked[gi]) ||
+                            (carOk && ((s_v25.lastFastScan.live_gunked_mask16 & (1U << fm)) != 0U));
         char lbl[44];
         if (hexOn) {
             snprintf(lbl, sizeof(lbl), "%s [%s]", kModMechanicName[sub], kSubHexTags[sub]);
@@ -3337,14 +4040,27 @@ int gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows) {
             strncpy(lbl, kModMechanicName[sub], sizeof(lbl) - 1U);
             lbl[sizeof(lbl) - 1U] = '\0';
         }
-        const char* badge = dirty                  ? "UNSAVED"
-                          : (sub <= 3 && s_v25.gunked[gi]) ? "CUSTOM"
-                          : s_v25.online[gi]       ? ((sub <= 3) ? "STOCK" : "READY")
-                                                   : "OPEN";
-        pushRow(outRows, n, maxRows, lbl, badge, false, false, true);
+        const char* badge = "LOCKED";
+        if (!carOk) {
+            badge = "LOCKED";
+        } else if (dirty) {
+            badge = "UNSAVED*";
+        } else if (isGunk) {
+            badge = "GUNKED (v3)";
+        } else if (s_v25.gpackReport.pack_loaded && gm.online && gm.onboard_cal_found) {
+            if (gm.stock_update_available)      badge = "STOCK - UPDATE";
+            else if (gm.gunk_upgrade_available) badge = "UPGRADE READY";
+            else                                badge = "LATEST STOCK";
+        } else if (s_v25.online[gi]) {
+            badge = (sub <= 3) ? "UPGRADE READY" : "LATEST STOCK";
+        } else {
+            badge = "OFFLINE";
+        }
+        pushRow(outRows, n, maxRows, lbl, badge, false, !carOk, carOk);
     }
 
-    pushRow(outRows, n, maxRows, "Install All Custom Upgrades", "1-TAP ALL", true);
+    pushRow(outRows, n, maxRows, "Install All Custom Upgrades",
+            carOk ? "1-TAP ALL" : "READ CAR 1ST", carOk, !carOk);
     return n;
 }
 
@@ -3358,6 +4074,10 @@ bool gunkV245ActivateModulesRow(int rowIdx, bool& outOpenModuleActionMenu) {
     if (rowIdx == 2) {
         runAsyncJob(jobCheckCarModules, 0);
         return true;
+    }
+    if (!gunkV245HasLoadedCarProfile()) {
+        toastMsg("CONNECT TO CAR, KEY ON & TAP READ CAR");
+        return false;
     }
     if (rowIdx >= 3 && rowIdx <= 9) {
         s_v25.activeSub         = rowIdx - 3;
@@ -3444,14 +4164,20 @@ int gunkV245BuildExtraHubRows(GunkV245MenuRowOut* outRows, int maxRows) {
     int n = 0;
     const int sub = (s_v25.activeSub >= 0 && s_v25.activeSub < 7) ? s_v25.activeSub : 0;
     static constexpr int kSubToGunkIdx[7] = {0, 2, 1, 3, 4, 5, 6};
+    static constexpr uint8_t kSubToFmod[7] = {
+        GD_FMOD_CIM, GD_FMOD_UEC, GD_FMOD_REC, GD_FMOD_ACC, GD_FMOD_BCM, GD_FMOD_DDM, GD_FMOD_MIU
+    };
     const int gi = kSubToGunkIdx[sub];
+    const uint8_t fm = kSubToFmod[sub];
     const bool dirty = gunkV245HasUnsavedExtraChanges(sub);
     const bool isCustom = (sub <= 3) && s_v25.gunked[gi];
+    const auto& gm = s_v25.gpackReport.mods[fm];
+    const bool hasStockUpd = s_v25.gpackReport.pack_loaded && gm.online && gm.stock_update_available && !isCustom;
 
     char swVal[28];
     snprintf(swVal, sizeof(swVal), "%s %s",
              s_v25.oemSw[gi],
-             isCustom ? "[CUSTOM]" : "[STOCK]");
+             isCustom ? "[CUSTOM]" : (hasStockUpd ? "[UPDATE]" : "[STOCK]"));
 
     pushRow(outRows, n, maxRows, "Current Software & Part No.", swVal, false, true, false, false, true,
             isCustom ? kColGreenSwatch : kColAmberSwatch);
@@ -3468,7 +4194,9 @@ int gunkV245BuildExtraHubRows(GunkV245MenuRowOut* outRows, int maxRows) {
 
     pushRow(outRows, n, maxRows, "Change Module Settings",
             dirty ? "UNSAVED*" : "CONFIGURE", false, false, true);
-    pushRow(outRows, n, maxRows, "Restore Factory Stock Software", "RESTORE", true);
+    pushRow(outRows, n, maxRows,
+            hasStockUpd ? "Update to Latest Factory Software" : "Restore Factory Stock Software",
+            hasStockUpd ? "UPDATE READY" : "RESTORE", true);
     return n;
 }
 
@@ -3528,6 +4256,9 @@ int gunkV245BuildExtraModRows(GunkV245MenuRowOut* outRows, int maxRows) {
         else              snprintf(blVal, sizeof(blVal), "%ux", static_cast<unsigned>(c.comfortFlash));
         pushRow(outRows, n, maxRows, "Lane-Change Tap Blinkers", blVal);
         pushRow(outRows, n, maxRows, "Aftermarket Radio (No Factory Screen)", c.noIcm ? "ON" : "OFF");
+        pushRow(outRows, n, maxRows, "Push-to-Start ([ Start Engine ] Btn)", c.pushStartOn ? "ON" : "OFF");
+        pushRow(outRows, n, maxRows, "Key Fob 4th-Button Hold Start (5s)", c.fob4thStartOn ? "ON" : "OFF");
+        pushRow(outRows, n, maxRows, "Start Engine Now (Key Must Be ON)", "START", true);
         pushRow(outRows, n, maxRows, "Save Settings to Steering Unit", dirty ? "SAVE*" : "SAVE", true);
         return n;
     }
@@ -3627,8 +4358,18 @@ int gunkV245BuildExtraModRows(GunkV245MenuRowOut* outRows, int maxRows) {
         pushRow(outRows, n, maxRows, "Undo to Saved Factory Coding", "RESTORE", true);
         pushRow(outRows, n, maxRows, "Save Settings to Door Modules", dirty ? "SAVE*" : "SAVE", true);
     } else if (sub == 6) {
+        static constexpr const char* kChudPageNames[5] = {
+            "Boost / Vacuum",
+            "Coolant & Out Temp",
+            "Battery Volts & RPM",
+            "Torque & Horsepower",
+            "Ethanol % / DPF Load"
+        };
         const MiuExtraOpts& m = s_v25.miuStaged;
         pushRow(outRows, n, maxRows, "Read Current Cluster Settings", s_v25.busy ? "WAIT" : "READ", true);
+        pushRow(outRows, n, maxRows, "Cluster Info HUD (07-11 / BLS)", m.clusterHudOn ? "ON (Wheel CLR/SET)" : "OFF");
+        pushRow(outRows, n, maxRows, "Cluster Info HUD Page", kChudPageNames[m.clusterHudPage % 5U]);
+        pushRow(outRows, n, maxRows, "Facelift Turbo Boost Gauge", m.turboBoostGauge ? "ON" : "OFF");
         pushRow(outRows, n, maxRows, "Speed Warning Chime", kMiuSpeedWarnNames[m.speedWarnIdx % 3U]);
         pushRow(outRows, n, maxRows, "Gear Shift Up Indicator", m.shiftLight ? "ON" : "OFF");
         pushRow(outRows, n, maxRows, "Odometer Memory Protection", "LOCKED [SAFE]", false, true);
@@ -3686,6 +4427,13 @@ bool gunkV245ActivateExtraModRow(int rowIdx, bool& outWantApplyConfirmModal) {
         } else if (rowIdx == 10) {
             c.noIcm = !c.noIcm;
         } else if (rowIdx == 11) {
+            c.pushStartOn = !c.pushStartOn;
+        } else if (rowIdx == 12) {
+            c.fob4thStartOn = !c.fob4thStartOn;
+        } else if (rowIdx == 13) {
+            gunkV245TriggerStartEngineNow();
+            return true;
+        } else if (rowIdx == 14) {
             outWantApplyConfirmModal = true;
             return true;
         }
@@ -3772,9 +4520,12 @@ bool gunkV245ActivateExtraModRow(int rowIdx, bool& outWantApplyConfirmModal) {
         else if (rowIdx == 5) { outWantApplyConfirmModal = true; return true; }
     } else if (sub == 6) {
         MiuExtraOpts& m = s_v25.miuStaged;
-        if (rowIdx == 2)      m.speedWarnIdx = static_cast<uint8_t>((m.speedWarnIdx + 1U) % 3U);
-        else if (rowIdx == 3) m.shiftLight   = !m.shiftLight;
-        else if (rowIdx == 5) { outWantApplyConfirmModal = true; return true; }
+        if (rowIdx == 2)      m.clusterHudOn    = !m.clusterHudOn;
+        else if (rowIdx == 3) m.clusterHudPage  = static_cast<uint8_t>((m.clusterHudPage + 1U) % 5U);
+        else if (rowIdx == 4) m.turboBoostGauge = !m.turboBoostGauge;
+        else if (rowIdx == 5) m.speedWarnIdx    = static_cast<uint8_t>((m.speedWarnIdx + 1U) % 3U);
+        else if (rowIdx == 6) m.shiftLight      = !m.shiftLight;
+        else if (rowIdx == 8) { outWantApplyConfirmModal = true; return true; }
     }
     icm2UiMarkAllDirty();
     return true;
@@ -3860,7 +4611,7 @@ void gunkV245FormatExtraApplyConfirm(char* outSubtitle, size_t subCap,
             snprintf(outDetail, detCap, "Auto-saves original coding backup | Door Safety:%s",
                      b.doorAntiPinch ? "ON" : "OFF");
         } else {
-            snprintf(outSubtitle, subCap, "SAVE OLDER SAAB BODY SETTINGS?");
+            snprintf(outSubtitle, subCap, "SAVE PRE-2007 BODY SETTINGS?");
             snprintf(outQuestion, qCap, "Auto Speed-Lock:%s | Chirp:%s",
                      b.pin8TwiceLock ? "ON" : "OFF", kPin8DiceNames[b.pin8DiceMode % 3U]);
             snprintf(outDetail, detCap, "1998-2002 9-3 / 1998-2010 9-5 Body & Locks");
@@ -3941,6 +4692,11 @@ int gunkV245BuildCimKeyViewerRows(GunkV245MenuRowOut* outRows, int maxRows) {
 
 void gunkV245ActivateCimKeyViewerRow(int rowIdx, bool& outOpenMasterBackupWiz) {
     outOpenMasterBackupWiz = false;
+    char gateErr[64]{};
+    if (!gunkV245CheckLiveCarUiPreGate(false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : "CONNECT TO CAR, KEY ON & TAP READ CAR");
+        return;
+    }
     if (rowIdx == 0) {
         runAsyncJob(jobReadCim93Lc66Viewer, 0);
     } else if (rowIdx == 12) {
@@ -3949,75 +4705,69 @@ void gunkV245ActivateCimKeyViewerRow(int rowIdx, bool& outOpenMasterBackupWiz) {
 }
 
 // =============================================================================
-// 4. STEERING LOCK & KEYS: 5-CAR KEY SHARING & [READ KEY IN IGNITION]
+// 4. STEERING LOCK & KEYS: ZERO-HEX-CODE GUIDED KEY WIZARDS (Add Blank Key + Share Across 2-5 Cars)
 // =============================================================================
 bool gunkV245HasUnsaved5IskChanges() {
     ensure5IskDefaults();
     return memcmp(s_v25.staged5Isk, s_v25.base5Isk, sizeof(s_v25.base5Isk)) != 0;
 }
 
-bool isManual5IskSourceSelected() {
-    return (s_v25.vaultCount == 0U) || (s_v25.iskSourceIdx >= static_cast<int>(s_v25.vaultCount));
-}
-
-bool gunkV245IsCim5IskStepperRow(int rowIdx) {
-    if (!isManual5IskSourceSelected()) return false;
-    return (rowIdx >= 6 && rowIdx <= 11);
+bool gunkV245IsCim5IskStepperRow(int) {
+    return false; // Zero manual hex-code entry rows!
 }
 
 int gunkV245BuildCim5IskRows(GunkV245MenuRowOut* outRows, int maxRows) {
     ensure5IskDefaults();
+    ensureSavedDonorKeyLoaded();
     int n = 0;
+    const bool hexOn = gunkV245IsTechHexView();
     const bool dirty = gunkV245HasUnsaved5IskChanges();
 
-    pushRow(outRows, n, maxRows, "Read Key in Ignition", s_v25.busy ? "READING..." : "READ KEY", true);
+    pushRow(outRows, n, maxRows, "Read Key Currently in Ignition", s_v25.busy ? "WORKING..." : "READ KEY", true);
 
     char ideVal[28];
     if (s_v25.probeKind == IGN_KEY_NONE) {
-        strcpy(ideVal, "INSERT KEY");
+        strcpy(ideVal, "KEY ON");
     } else if (s_v25.probeKind == IGN_KEY_NO_TRANSP) {
-        strcpy(ideVal, "NO CHIP");
-    } else {
-        snprintf(ideVal, sizeof(ideVal), "%02X %02X %02X %02X",
+        strcpy(ideVal, "NO KEY");
+    } else if (hexOn) {
+        snprintf(ideVal, sizeof(ideVal), "%02X%02X%02X%02X",
                  s_v25.probeIde[0], s_v25.probeIde[1], s_v25.probeIde[2], s_v25.probeIde[3]);
+    } else {
+        strcpy(ideVal, (s_v25.probeKind == IGN_KEY_VIRGIN) ? "BLANK KEY" : "DETECTED");
     }
     pushRow(outRows, n, maxRows, s_v25.probeSummary, ideVal, false, true, false, false, true,
             (s_v25.probeKind == IGN_KEY_VIRGIN || s_v25.probeKind == IGN_KEY_NATIVE_CAR) ? kColGreenSwatch : kColAmberSwatch);
 
-    pushRow(outRows, n, maxRows, "Program New Blank Key Wizard",
-            (s_v25.probeKind == IGN_KEY_VIRGIN) ? "READY!" : "NEW KEY", false, false, true);
+    // Wizard A: Add New Blank Key (Zero Hex Codes)
+    pushRow(outRows, n, maxRows, "Add Blank Key 1/2: Backup & Unlock Swap",
+            s_v25.blankKeySwapReady ? "SWAP NOW" : "STEP 1", true);
+    pushRow(outRows, n, maxRows, "Add Blank Key 2/2: Pair New Key #2",
+            s_v25.blankKeySwapReady ? "READY!" : "STEP 2", true);
 
-    pushRow(outRows, n, maxRows, "Key #1 (This Car Master)", "PROTECTED", false, true);
+    // Wizard B: Share Existing Key Across 2-5 Cars (Zero Hex Codes)
+    pushRow(outRows, n, maxRows, "Share Key 1/3: Copy Key From Donor Car", "COPY KEY", true);
+
+    char donorVal[28];
+    if (s_v25.savedDonorValid && strlen(s_v25.savedDonorKey.donorVin) >= 17U) {
+        snprintf(donorVal, sizeof(donorVal), "VIN ...%s", s_v25.savedDonorKey.donorVin + 13);
+    } else {
+        strcpy(donorVal, "NONE SAVED");
+    }
+    pushRow(outRows, n, maxRows, "Saved Donor Car Key", donorVal, false, true, false, false, true,
+            s_v25.savedDonorValid ? kColGreenSwatch : kColAmberSwatch);
 
     char slotVal[20];
-    snprintf(slotVal, sizeof(slotVal), "Slot #%u", static_cast<unsigned>(s_v25.targetSlot2To5));
+    snprintf(slotVal, sizeof(slotVal), "Slot #%u (Key #1 Safe)", static_cast<unsigned>(s_v25.targetSlot2To5));
     pushRow(outRows, n, maxRows, "Target Shared Key Slot", slotVal);
 
-    char srcVal[28];
-    if (isManual5IskSourceSelected()) {
-        strcpy(srcVal, "MANUAL CODE");
-    } else {
-        const char* v = s_v25.vaultEntries[s_v25.iskSourceIdx].vin;
-        const size_t vl = strlen(v);
-        snprintf(srcVal, sizeof(srcVal), "VIN *%s", (vl > 8U) ? (v + vl - 8U) : v);
-    }
-    pushRow(outRows, n, maxRows, "Other Car Key Source", srcVal);
-
-    if (isManual5IskSourceSelected()) {
-        for (int b = 0; b < 6; ++b) {
-            char bl[32], bv[16];
-            snprintf(bl, sizeof(bl), "Key Secret Code %d", b + 1);
-            snprintf(bv, sizeof(bv), "%02X", static_cast<unsigned>(s_v25.manualIsk6[b]));
-            pushRow(outRows, n, maxRows, bl, bv, false, false, false, true);
-        }
-    }
-
-    char stgLbl[40];
-    snprintf(stgLbl, sizeof(stgLbl), "Assign Key -> Shared Slot #%u", static_cast<unsigned>(s_v25.targetSlot2To5));
-    pushRow(outRows, n, maxRows, stgLbl, "STAGE", true);
+    pushRow(outRows, n, maxRows, "Share Key 2/3: Unlock Target Car Swap",
+            s_v25.shareTargetReady ? "SWAP NOW" : "STEP 2", true);
+    pushRow(outRows, n, maxRows, "Share Key 3/3: Pair Swapped Donor Key",
+            s_v25.shareTargetReady ? "PAIR KEY!" : "STEP 3", true);
 
     char clrLbl[40];
-    snprintf(clrLbl, sizeof(clrLbl), "Clear Shared Slot #%u", static_cast<unsigned>(s_v25.targetSlot2To5));
+    snprintf(clrLbl, sizeof(clrLbl), "Remove Shared Key From Slot #%u", static_cast<unsigned>(s_v25.targetSlot2To5));
     pushRow(outRows, n, maxRows, clrLbl, "CLEAR", true);
 
     for (uint8_t i = 0U; i < 4U; ++i) {
@@ -4026,106 +4776,82 @@ int gunkV245BuildCim5IskRows(GunkV245MenuRowOut* outRows, int maxRows) {
         const bool pop = isCim5IskSlotPopulated(s_v25.staged5Isk[i]);
         const bool chg = (memcmp(&s_v25.staged5Isk[i], &s_v25.base5Isk[i], sizeof(Cim5IskSlot)) != 0);
         if (pop) {
-            snprintf(sv, sizeof(sv), "%02X%02X%02X%02X%s",
-                     s_v25.staged5Isk[i].ide[0], s_v25.staged5Isk[i].ide[1],
-                     s_v25.staged5Isk[i].ide[2], s_v25.staged5Isk[i].ide[3],
-                     chg ? "*" : "");
+            if (hexOn) {
+                snprintf(sv, sizeof(sv), "%02X%02X%02X%02X%s",
+                         s_v25.staged5Isk[i].ide[0], s_v25.staged5Isk[i].ide[1],
+                         s_v25.staged5Isk[i].ide[2], s_v25.staged5Isk[i].ide[3],
+                         chg ? "*" : "");
+            } else {
+                snprintf(sv, sizeof(sv), "%s", chg ? "PAIRED*" : "PAIRED");
+            }
         } else {
             snprintf(sv, sizeof(sv), "%s", chg ? "EMPTY*" : "EMPTY");
         }
         pushRow(outRows, n, maxRows, sl, sv, false, true);
     }
 
-    pushRow(outRows, n, maxRows, "Save Shared Keys to Car", dirty ? "SAVE*" : "SAVE", true);
+    if (dirty) {
+        pushRow(outRows, n, maxRows, "Save Slot Removal to Car", "SAVE*", true);
+    }
     return n;
 }
 
-void gunkV245StepCim5IskRow(int rowIdx, int delta) {
-    if (!gunkV245IsCim5IskStepperRow(rowIdx)) return;
-    const int b = rowIdx - 6;
-    if (b >= 0 && b < 6) {
-        s_v25.manualIsk6[b] = static_cast<uint8_t>((static_cast<int>(s_v25.manualIsk6[b]) + delta) & 0xFF);
-        icm2UiMarkAllDirty();
-    }
-}
+void gunkV245StepCim5IskRow(int, int) {}
 
 void gunkV245ActivateCim5IskRow(int rowIdx, bool& outWantApply5IskModal, bool& outOpenVirginKeyWiz) {
     ensure5IskDefaults();
+    ensureSavedDonorKeyLoaded();
     outWantApply5IskModal = false;
     outOpenVirginKeyWiz   = false;
 
+    auto checkPreGate = [&]() -> bool {
+        char gateErr[64]{};
+        if (!gunkV245CheckLiveCarUiPreGate(false, gateErr, sizeof(gateErr))) {
+            toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+            return false;
+        }
+        return true;
+    };
+
     if (rowIdx == 0) {
-        runAsyncJob(jobReadKeyInIgnition, 0);
+        if (checkPreGate()) runAsyncJob(jobReadKeyInIgnition, 0);
         return;
     }
     if (rowIdx == 2) {
-        outOpenVirginKeyWiz = true;
+        if (checkPreGate()) runAsyncJob(jobGuidedAddBlankKeyStep1, 0);
+        return;
+    }
+    if (rowIdx == 3) {
+        if (checkPreGate()) runAsyncJob(jobGuidedAddBlankKeyStep2, 0);
         return;
     }
     if (rowIdx == 4) {
+        if (checkPreGate()) runAsyncJob(jobGuidedShareKeyStep1CopyDonor, 0);
+        return;
+    }
+    if (rowIdx == 6) {
         s_v25.targetSlot2To5 = (s_v25.targetSlot2To5 >= 5U) ? 2U : static_cast<uint8_t>(s_v25.targetSlot2To5 + 1U);
         icm2UiMarkAllDirty();
         return;
     }
-    if (rowIdx == 5) {
-        refreshIskVaultCache();
-        const int totalChoices = static_cast<int>(s_v25.vaultCount) + 1;
-        s_v25.iskSourceIdx = (s_v25.iskSourceIdx + 1) % totalChoices;
-        icm2UiMarkAllDirty();
+    if (rowIdx == 7) {
+        if (checkPreGate()) runAsyncJob(jobGuidedShareKeyStep2PrepTarget, 0);
         return;
     }
-
-    const int stageIdx = isManual5IskSourceSelected() ? 12 : 6;
-    const int clearIdx = stageIdx + 1;
-    const int applyIdx = stageIdx + 6;
-
-    if (gunkV245IsCim5IskStepperRow(rowIdx)) {
-        gunkV245StepCim5IskRow(rowIdx, +1);
+    if (rowIdx == 8) {
+        if (checkPreGate()) runAsyncJob(jobGuidedShareKeyStep3PairTarget, 0);
         return;
     }
-
-    if (rowIdx == stageIdx) {
-        uint8_t useIde[4]{};
-        bool haveIde = iskVaultIsIdeNonBlank(s_v25.probeIde) && (s_v25.probeKind != IGN_KEY_NATIVE_CAR);
-        if (haveIde) {
-            memcpy(useIde, s_v25.probeIde, 4U);
-        } else if (!isManual5IskSourceSelected() && s_v25.vaultEntries[s_v25.iskSourceIdx].keyCount > 0U) {
-            memcpy(useIde, s_v25.vaultEntries[s_v25.iskSourceIdx].keyIds[0], 4U);
-            haveIde = iskVaultIsIdeNonBlank(useIde);
-        }
-        if (!haveIde) {
-            toastMsg("INSERT OTHER SAAB KEY & TAP READ KEY FIRST");
-            return;
-        }
-        const uint8_t* srcIsk = isManual5IskSourceSelected()
-                                    ? s_v25.manualIsk6
-                                    : s_v25.vaultEntries[s_v25.iskSourceIdx].isk6;
-        if (!iskVaultIsIskNonBlank(srcIsk)) {
-            toastMsg("KEY SECRET CODE CANNOT BE BLANK");
-            return;
-        }
-        Cim5IskSlot& dst = s_v25.staged5Isk[s_v25.targetSlot2To5 - 2U];
-        memcpy(dst.ide, useIde, 4U);
-        memcpy(dst.isk, srcIsk, 6U);
-        char msg[60];
-        snprintf(msg, sizeof(msg), "Assigned Slot #%u (Tap Save Shared Keys)",
-                 static_cast<unsigned>(s_v25.targetSlot2To5));
-        toastMsg(msg);
-        return;
-    }
-
-    if (rowIdx == clearIdx) {
+    if (rowIdx == 9) {
+        if (!checkPreGate()) return;
         Cim5IskSlot& dst = s_v25.staged5Isk[s_v25.targetSlot2To5 - 2U];
         memset(dst.ide, 0xFF, 4U);
         memset(dst.isk, 0xFF, 6U);
-        char msg[60];
-        snprintf(msg, sizeof(msg), "Cleared Slot #%u (Tap Save Shared Keys)",
-                 static_cast<unsigned>(s_v25.targetSlot2To5));
-        toastMsg(msg);
+        outWantApply5IskModal = true;
         return;
     }
-
-    if (rowIdx == applyIdx) {
+    if (rowIdx == 14 && gunkV245HasUnsaved5IskChanges()) {
+        if (!checkPreGate()) return;
         outWantApply5IskModal = true;
     }
 }
@@ -4177,6 +4903,11 @@ void gunkV245ActivateCimSclStatusRow(int rowIdx, bool& outJumpToGunkModules) {
         s_v25.activeSub      = 0;
         outJumpToGunkModules = true;
     } else if (rowIdx == 3) {
+        char gateErr[64]{};
+        if (!gunkV245CheckLiveCarUiPreGate(false, gateErr, sizeof(gateErr))) {
+            toastMsg(gateErr[0] ? gateErr : "CONNECT TO CAR, KEY ON & TAP READ CAR");
+            return;
+        }
         runAsyncJob(jobClearOldSclFaults, 0);
     }
 }
@@ -4299,6 +5030,11 @@ void gunkV245ActivateSdmAirbagRow(int rowIdx) {
             icm2UiMarkAllDirty();
         }
     } else if (rowIdx == 3) {
+        char gateErr[64]{};
+        if (!gunkV245CheckLiveCarUiPreGate(false, gateErr, sizeof(gateErr))) {
+            toastMsg(gateErr[0] ? gateErr : "CONNECT TO CAR, KEY ON & TAP READ CAR");
+            return;
+        }
         runAsyncJob(jobSdmAirbagReadOrClear, 1);
     }
 }
@@ -4405,13 +5141,16 @@ void jobOfflineSpsGather(int) {
 }
 
 void jobOfflineSpsProgramCim(int forceStockMode) {
-    if (!g_dongle.isCarConnectedNow()) { toastMsg("NOT CONNECTED TO CAR"); return; }
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_PBUS_500K, 0x245U, 0x645U, true, true, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
     if (!s_v25.tenderConfirmed) { toastMsg("CONFIRM 12V BATTERY CHARGER FIRST"); return; }
 
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
-    const bool explicitBench = (s_v25.benchMode || g_dongle.isBenchOverrideEnabled()) && !ls.ecmTrafficSeen && (ls.liveRpm == 0U);
-    if (!explicitBench && ls.vbatMv < 10700U) {
+    if (ls.vbatMv < 10700U) {
         toastMsg("CONNECT 12V BATTERY CHARGER (>= 10.7V)");
         return;
     }
@@ -4422,9 +5161,15 @@ void jobOfflineSpsProgramCim(int forceStockMode) {
         return;
     }
 
+    setStatusMsg("Checking Key & Part Number...");
+    uint32_t targetCalPn = 12842079UL;
+    if (!verifyLiveCimMultiYearPnGateHandheld(targetCalPn)) {
+        return;
+    }
+
     std::vector<uint8_t> loader867, stock179k;
-    if (!loadCimLoaderAndStockAppFromSd(loader867, stock179k)) {
-        toastMsg("MISSING STEERING SOFTWARE PACKAGE ON MEMORY CARD");
+    if (!loadCimLoaderAndStockAppFromSd(loader867, stock179k, targetCalPn)) {
+        toastMsg("MISSING MATCHING STEERING PACKAGE ON MEMORY CARD");
         return;
     }
 
@@ -4434,30 +5179,28 @@ void jobOfflineSpsProgramCim(int forceStockMode) {
     gunk_vtis::ResolvedSpsCalibration cal{};
     cal.mode           = reqMode;
     cal.target_tag     = "03_CIM";
-    cal.target_app_pn  = 12842079UL;
-    cal.alpha_code     = "AA";
+    cal.target_app_pn  = targetCalPn;
+    cal.alpha_code     = (targetCalPn == 12821667UL) ? "BA" : ((targetCalPn == 12805099UL) ? "AD" : "AA");
     cal.loader_addr    = CIM_MOD749_LOADER_LOAD_ADDR;
     cal.loader_payload = std::move(loader867);
     cal.app_base_addr  = CIM_APP_FLASH_BASE_ADDR;
-    if (reqMode == gunk_vtis::GunkSpsCalMode::FACTORY_STOCK) {
-        cal.app_payload = std::move(stock179k);
-    } else {
-        uint16_t crcs[3]{};
-        std::wstring wErr;
-        if (!cim_patches::buildDefaultGunkCim12842079(stock179k.data(), stock179k.size(), cal.app_payload, crcs, wErr, nullptr)) {
-            toastMsg("STEERING UPGRADE CHECKSUM BUILD FAILED");
-            return;
-        }
+
+    uint16_t crcs[3]{};
+    uint32_t detPn = 0UL;
+    uint8_t  detEra = 0U;
+    std::wstring wErr;
+    if (!cim_patches::buildMultiEraGunkCim179k(
+            stock179k.data(), stock179k.size(),
+            reqMode == gunk_vtis::GunkSpsCalMode::FACTORY_STOCK,
+            nullptr, nullptr, cal.app_payload, &detPn, &detEra, crcs, wErr) ||
+        detPn != targetCalPn) {
+        toastMsg("STEERING SOFTWARE CHECKSUM BUILD FAILED");
+        return;
     }
     cal.three_bank_ok = gunk_vtis::verifyCim12842079ThreeBankCrc(cal.app_payload.data(), cal.app_payload.size());
     cal.app_crc32     = gunk_vtis::crc32Ieee(cal.app_payload.data(), cal.app_payload.size());
     gunk_vtis::sha256Compute(cal.app_payload.data(), cal.app_payload.size(), cal.app_sha256);
     cal.ready = cal.three_bank_ok;
-
-    setStatusMsg("Checking Key & Part Number...");
-    if (!verifyLiveCim12842079PnGateHandheld()) {
-        return;
-    }
 
     char vinBuf[18]{};
     if (!ensureCim512BackupAndKeyGateHandheld(vinBuf)) {
@@ -4473,7 +5216,7 @@ void jobOfflineSpsProgramCim(int forceStockMode) {
     std::vector<uint8_t> gdj2;
     uint32_t gdjCrc = 0U;
     uint8_t  gdjSha[32]{};
-    if (!gunk_vtis::buildCim12842079Gdj2Image(cal, explicitBench, 10700U, gdj2, gdjCrc, gdjSha)) {
+    if (!gunk_vtis::buildCim12842079Gdj2Image(cal, false, 10700U, gdj2, gdjCrc, gdjSha)) {
         toastMsg("FAILED PREPARING DONGLE UPDATE IMAGE");
         return;
     }
@@ -4486,7 +5229,7 @@ void jobOfflineSpsProgramCim(int forceStockMode) {
     GdBlkxJobResult jres{};
     char runErr[64] = {};
     const bool ok = gdBlkxRunStageJobV2(GD_BLKX_JOB_CIM_FLASH_179K, gdj2.data(), static_cast<uint32_t>(gdj2.size()),
-                                        explicitBench, 10700U, blkxSeedKeyRelayCb, nullptr, 300000UL,
+                                        false, 10700U, blkxSeedKeyRelayCb, nullptr, 300000UL,
                                         jres, blkxStageProgressCb, &pctx, runErr, sizeof(runErr));
 
     (void)g_dongle.setDiagLock(false, false);
@@ -4499,8 +5242,9 @@ void jobOfflineSpsProgramCim(int forceStockMode) {
         return;
     }
     s_v25.gunked[0] = (reqMode == gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED);
-    setStatusMsg("Clearing Neighbor Fault Codes & Finishing...");
+    setStatusMsg("Clearing Neighbor Fault Codes & Syncing Car Registry...");
     gunkV245SweepPostFlashTransientUCodes(1500U);
+    syncPostWriteRegistryF8();
     setStatusMsg(reqMode == gunk_vtis::GunkSpsCalMode::FACTORY_STOCK
                      ? "Factory Stock Software Restored"
                      : "Custom Upgrade Complete");
@@ -4557,4 +5301,183 @@ void gunkV245ActivateOfflineSpsRow(int rowIdx) {
     } else if (rowIdx == 6) {
         runAsyncJob(jobOfflineSpsProgramCim, 0);
     }
+}
+
+void gunkV245ReloadOnboardGpack() {
+    s_onboardGpack.close();
+    if (s_spiffsGpackFile) s_spiffsGpackFile.close();
+    s_spiffsGpackPos    = 0UL;
+    s_onboardGpackTried = false;
+    strcpy(s_onboardGpackSource, "NONE");
+    (void)ensureOnboardGpackOpen();
+}
+
+bool gunkV245QueryOnboardGpackDiag(GunkOnboardGpackDiag& outDiag, bool verifyPoolSha256) {
+    memset(&outDiag, 0, sizeof(outDiag));
+    strcpy(outDiag.source, "NONE");
+    if (!ensureOnboardGpackOpen()) {
+        return false;
+    }
+    if (verifyPoolSha256 && !s_onboardGpack.verifyFullPoolIntegrity()) {
+        return false;
+    }
+    outDiag.loaded      = true;
+    outDiag.cal_count   = s_onboardGpack.header().cal_count;
+    outDiag.blob_count  = s_onboardGpack.header().blob_count;
+    outDiag.total_bytes = s_onboardGpack.header().total_file_bytes;
+    strncpy(outDiag.source, s_onboardGpackSource, sizeof(outDiag.source) - 1U);
+    return true;
+}
+
+bool gunkV245SelfTestOnboardGpackPatches(bool& outCimOk, bool& outNonCimOk) {
+    if (!ensureOnboardGpackOpen()) {
+        outCimOk    = true;
+        outNonCimOk = true;
+        return true;
+    }
+    outCimOk    = false;
+    outNonCimOk = false;
+
+    std::vector<uint8_t> ldr867, stock179k, patched179k;
+    if (loadCimLoaderAndStockAppFromSd(ldr867, stock179k, 12842079UL) &&
+        gunkdong_crc32_ieee(stock179k.data(), stock179k.size()) == 0x9EDE969FUL) {
+        std::wstring wErr;
+        uint16_t bankCrcs[3]{}, sChk[3]{}, cChk[3]{};
+        if (cim_patches::buildDefaultGunkCim12842079(
+                stock179k.data(), stock179k.size(), patched179k, bankCrcs, wErr, nullptr) &&
+            ::cim_fw_verify_3bank_crc(patched179k.data(), patched179k.size(), sChk, cChk)) {
+            outCimOk = true;
+        }
+    }
+
+    int idxUec = s_onboardGpack.findMatchingCalForModule(GD_FMOD_UEC, 1U, 2006U, false, 12783250UL, 12783250UL, 0U);
+    int idxRec = s_onboardGpack.findMatchingCalForModule(GD_FMOD_REC, 1U, 2006U, false, 12772126UL, 12772126UL, 0U);
+    int idxAcc = s_onboardGpack.findMatchingCalForModule(GD_FMOD_ACC, 1U, 2006U, false, 12758248UL, 12758248UL, 0U);
+    std::vector<uint8_t> l1, a1, l2, a2, l3, a3;
+    if (idxUec >= 0 && idxRec >= 0 && idxAcc >= 0 &&
+        s_onboardGpack.resolveModuleCalibration(idxUec, gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED, nullptr, l1, a1, nullptr) &&
+        s_onboardGpack.resolveModuleCalibration(idxRec, gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED, nullptr, l2, a2, nullptr) &&
+        s_onboardGpack.resolveModuleCalibration(idxAcc, gunk_vtis::GunkSpsCalMode::GUNK_ENHANCED, nullptr, l3, a3, nullptr)) {
+        outNonCimOk = true;
+    }
+    return outCimOk && outNonCimOk;
+}
+
+namespace {
+
+bool loadStagedDongleC6Binary(std::vector<uint8_t>& outBytes, char* outErr, size_t errCap) {
+    outBytes.clear();
+    if (backupStoreEnsureSpiffs() && SPIFFS.exists("/gunkdong_c6.bin")) {
+        fs::File f = SPIFFS.open("/gunkdong_c6.bin", FILE_READ);
+        if (f && f.size() >= 4096U && f.size() <= 1376256U) {
+            outBytes.resize(f.size());
+            const size_t got = f.read(outBytes.data(), outBytes.size());
+            f.close();
+            if (got == outBytes.size()) return true;
+            outBytes.clear();
+        } else if (f) {
+            f.close();
+        }
+    }
+    static constexpr const char* kSdC6Paths[4] = {
+        "/FIRMWARE/GunkDong.ino.bin",
+        "/FIRMWARE/gunkdong_c6.bin",
+        "/GUNKYstuff/FIRMWARE/GunkDong.ino.bin",
+        "/GunkDong.ino.bin"
+    };
+    for (const char* sp : kSdC6Paths) {
+        if (readRawSdFile(sp, outBytes) && outBytes.size() >= 4096U) {
+            return true;
+        }
+    }
+    if (outErr && errCap > 0U) {
+        snprintf(outErr, errCap, "PUSH DONGLE FW FROM SUITE OR PLACE ON SD");
+    }
+    return false;
+}
+
+void jobUpdateDongleFirmwareHandheld(int) {
+    uint8_t prevSlot = 0xFFU, targetSlot = 0xFFU;
+    uint32_t bytes = 0UL, elapsedMs = 0UL;
+    char err[64]{};
+    if (gunkV245RunDongleFwUpdateBlocking(false, false, prevSlot, targetSlot, bytes, elapsedMs, err, sizeof(err))) {
+        char okMsg[64];
+        snprintf(okMsg, sizeof(okMsg), "DONGLE UPDATED (SLOT %u -> %u, %lus)",
+                 static_cast<unsigned>(prevSlot), static_cast<unsigned>(targetSlot),
+                 static_cast<unsigned long>((elapsedMs + 500UL) / 1000UL));
+        toastMsg(okMsg);
+    } else {
+        toastMsg(err[0] ? err : "DONGLE FIRMWARE UPDATE FAILED");
+    }
+}
+
+} // namespace
+
+bool gunkV245RunDongleFwUpdateBlocking(bool dryRunOnly, bool noReboot,
+                                       uint8_t& outPrevSlot, uint8_t& outTargetSlot,
+                                       uint32_t& outBytes, uint32_t& outElapsedMs,
+                                       char* outErr, size_t errCap) {
+    outPrevSlot   = 0xFFU;
+    outTargetSlot = 0xFFU;
+    outBytes      = 0UL;
+    outElapsedMs  = 0UL;
+    if (outErr && errCap > 0U) outErr[0] = '\0';
+
+    if (!g_dongle.isConnected()) {
+        if (outErr && errCap > 0U) snprintf(outErr, errCap, "CONNECT DONGLE VIA USB OR BLUETOOTH");
+        return false;
+    }
+    std::vector<uint8_t> fwBytes;
+    if (!loadStagedDongleC6Binary(fwBytes, outErr, errCap)) {
+        return false;
+    }
+
+    const bool isBle = g_dongle.isBleLinkActive();
+    const uint16_t mtu = isBle ? gunkdongBleClientGetMtu() : 0U;
+
+    auto rpcCb = [](uint8_t cmd, const void* pay, uint16_t payLen,
+                    uint8_t& outRspCmd, std::vector<uint8_t>& outRsp, uint32_t timeoutMs) -> bool {
+        uint8_t rbuf[128]{};
+        uint16_t got = 0U;
+        if (!g_dongle.rpc(cmd, pay, payLen, GD_RSP_FW_OTA, rbuf, sizeof(rbuf), got, timeoutMs)) {
+            return false;
+        }
+        outRspCmd = GD_RSP_FW_OTA;
+        outRsp.assign(rbuf, rbuf + got);
+        return true;
+    };
+
+    auto sendNoReplyCb = [](uint8_t cmd, const void* pay, uint16_t payLen) -> bool {
+        return g_dongle.sendOneWay(cmd, pay, payLen);
+    };
+
+    auto progCb = [](int, const char* msg) {
+        if (msg && msg[0]) {
+            setStatusMsg(msg);
+            icm2UiMarkAllDirty();
+        }
+    };
+
+    uint8_t cFlags = 0U;
+    if (noReboot)   cFlags |= GD_OTA_COMMIT_FLG_NO_REBOOT;
+    if (dryRunOnly) cFlags |= GD_OTA_COMMIT_FLG_DRY_RUN;
+
+    const uint32_t t0 = millis();
+    gunk_vtis::HostFwOtaStats stats{};
+    const bool ok = gunk_vtis::runHostDongleFwOtaCobs(
+        rpcCb, sendNoReplyCb, isBle, mtu,
+        fwBytes.data(), static_cast<uint32_t>(fwBytes.size()),
+        cFlags, progCb, stats);
+    outElapsedMs  = millis() - t0;
+    outPrevSlot   = stats.prev_slot;
+    outTargetSlot = stats.target_slot;
+    outBytes      = stats.bytes_staged;
+    if (!ok && outErr && errCap > 0U) {
+        snprintf(outErr, errCap, "%s", stats.error.empty() ? "DONGLE OTA FAILED" : stats.error.c_str());
+    }
+    return ok;
+}
+
+void gunkV245TriggerDongleFwUpdate() {
+    runAsyncJob(jobUpdateDongleFirmwareHandheld, 0);
 }

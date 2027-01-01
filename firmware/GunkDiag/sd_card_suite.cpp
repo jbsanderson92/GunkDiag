@@ -9,6 +9,8 @@
 #include "boot_handoff.h"
 #include "display_hw.h"
 #include "gunkdong_ble_client.h"
+#include "gunk_v245_handheld.h"
+#include "p4_ota_vault_rx.h"
 #include "games/game_boot.h"
 
 #include <FS.h>
@@ -151,7 +153,7 @@ void gdSdRefreshStats(bool forceRemount) {
 
     snprintf(s_sdStats.packsBadge, sizeof(s_sdStats.packsBadge), "%u/5 READY", static_cast<unsigned>(packCnt));
     snprintf(s_sdStats.packsDetail, sizeof(s_sdStats.packsDetail),
-             "WIS:%s DIAG:%s 68K:%s SPS:%s TCM:%s",
+             "WIS:%s DIAG:%s 68K:%s CAL:%s TCM:%s",
              s_sdStats.hasWis ? "OK" : "--",
              s_sdStats.hasDiag ? "OK" : "--",
              s_sdStats.hasTech2 ? "OK" : "--",
@@ -1158,6 +1160,87 @@ void handleApiUploadStream() {
     }
 }
 
+bool s_httpPushOk = false;
+char s_httpPushMsg[80] = "";
+
+void handleApiOtaInfo() {
+    P4PushStatusInfo st{};
+    p4PushQueryStatus(st);
+    GunkOnboardGpackDiag gd{};
+    (void)gunkV245QueryOnboardGpackDiag(gd, false);
+
+    String json;
+    json.reserve(384);
+    json += "{\"fw_ver\":\"" GUNKDIAG_FW_VERSION_STR "\",\"chip_id\":18,\"running_slot\":";
+    json += String(static_cast<unsigned>(st.running_slot));
+    json += ",\"next_slot\":";
+    json += String(static_cast<unsigned>(st.next_ota_slot));
+    json += ",\"next_cap\":";
+    json += String(static_cast<unsigned long>(st.next_ota_cap));
+    json += ",\"spiffs_total\":";
+    json += String(static_cast<unsigned long>(st.spiffs_total));
+    json += ",\"spiffs_used\":";
+    json += String(static_cast<unsigned long>(st.spiffs_used));
+    json += ",\"gpack_loaded\":";
+    json += gd.loaded ? "true" : "false";
+    json += ",\"gpack_source\":\"";
+    jsonEscapeAppend(json, gd.source);
+    json += "\",\"gpack_cals\":";
+    json += String(static_cast<unsigned>(gd.cal_count));
+    json += "}";
+    s_http->send(200, "application/json", json);
+}
+
+void handleApiP4PushDone() {
+    String json = "{\"ok\":";
+    json += s_httpPushOk ? "true" : "false";
+    json += ",\"msg\":\"";
+    jsonEscapeAppend(json, s_httpPushMsg);
+    json += "\"}";
+    s_http->send(s_httpPushOk ? 200 : 400, "application/json", json);
+}
+
+void handleApiP4PushStreamCommon(P4PushTarget tgt, const char* tagLabel) {
+    HTTPUpload& up = s_http->upload();
+    if (up.status == UPLOAD_FILE_START) {
+        s_httpPushOk = false;
+        const uint32_t totalB = s_http->hasArg("bytes")
+                                    ? static_cast<uint32_t>(strtoul(s_http->arg("bytes").c_str(), nullptr, 10))
+                                    : 0UL;
+        const uint32_t crc32  = s_http->hasArg("crc32")
+                                    ? static_cast<uint32_t>(strtoul(s_http->arg("crc32").c_str(), nullptr, 16))
+                                    : 0UL;
+        uint8_t sha[32]{};
+        if (s_http->hasArg("sha256")) {
+            (void)p4PushParseHexBytes(s_http->arg("sha256").c_str(), sha, 32U);
+        }
+        if (totalB == 0UL) {
+            snprintf(s_httpPushMsg, sizeof(s_httpPushMsg), "Missing ?bytes=<len> query parameter");
+            return;
+        }
+        snprintf(s_lastWebAct, sizeof(s_lastWebAct), "%s (%lu KB)", tagLabel, static_cast<unsigned long>(totalB / 1024UL));
+        s_httpPushOk = p4PushBegin(tgt, totalB, crc32, sha, s_httpPushMsg, sizeof(s_httpPushMsg));
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (!s_httpPushOk || up.currentSize == 0U) return;
+        s_httpPushOk = p4PushWriteChunk(p4PushGetStagedBytes(), up.buf, up.currentSize, s_httpPushMsg, sizeof(s_httpPushMsg));
+        s_wifiRxBytes += up.currentSize;
+    } else if (up.status == UPLOAD_FILE_END) {
+        if (!s_httpPushOk) return;
+        const bool noReboot = s_http->hasArg("noreboot") && (s_http->arg("noreboot") == "1");
+        const bool dryRun   = s_http->hasArg("dryrun") && (s_http->arg("dryrun") == "1");
+        s_httpPushOk = p4PushCommit(noReboot, dryRun, s_httpPushMsg, sizeof(s_httpPushMsg));
+        snprintf(s_lastWebAct, sizeof(s_lastWebAct), "%s: %s", tagLabel, s_httpPushOk ? "VERIFIED OK" : "FAILED");
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+        p4PushAbort();
+        s_httpPushOk = false;
+        snprintf(s_httpPushMsg, sizeof(s_httpPushMsg), "Upload aborted");
+    }
+}
+
+void handleApiOtaP4Stream()   { handleApiP4PushStreamCommon(P4_PUSH_FIRMWARE_OTA,  "P4 OTA"); }
+void handleApiGpackStream()   { handleApiP4PushStreamCommon(P4_PUSH_SPIFFS_GPACK,  "GPACK PUSH"); }
+void handleApiC6FwStream()    { handleApiP4PushStreamCommon(P4_PUSH_SPIFFS_C6_FW,  "C6 FW STAGE"); }
+
 void powerUpBoardWifiHardware() {
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
     // Wake onboard Waveshare ESP32-C6 wireless SDIO co-processor from hardware reset (GPIO54)
@@ -1306,6 +1389,10 @@ void sdCardWifiHostStandaloneRun() {
     s_http->on("/api/mkdir", HTTP_POST, handleApiMkdir);
     s_http->on("/api/delete", HTTP_POST, handleApiDelete);
     s_http->on("/api/upload", HTTP_POST, handleApiUploadDone, handleApiUploadStream);
+    s_http->on("/api/ota_info", HTTP_GET, handleApiOtaInfo);
+    s_http->on("/api/ota_p4", HTTP_POST, handleApiP4PushDone, handleApiOtaP4Stream);
+    s_http->on("/api/gpack_upload", HTTP_POST, handleApiP4PushDone, handleApiGpackStream);
+    s_http->on("/api/c6fw_upload", HTTP_POST, handleApiP4PushDone, handleApiC6FwStream);
     s_http->begin();
 
     uint32_t lastDrawMs = 0U;

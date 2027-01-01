@@ -396,7 +396,7 @@ bool trionicInspectT8Bin(const uint8_t* buf, size_t len, TrionicBinMeta& out, St
     scanAsciiTokensForT8(buf, 0x0FC000UL, 0x100000UL, out);
     if (out.partNumber[0] == '\0') strncpy(out.partNumber, "55565020", sizeof(out.partNumber) - 1U);
     if (out.swId[0] == '\0')       strncpy(out.swId, "T8_1MB_IMAGE", sizeof(out.swId) - 1U);
-    strncpy(out.engineDesc, "Saab 9-3 B207 Trionic 8", sizeof(out.engineDesc) - 1U);
+    strncpy(out.engineDesc, "9440 B207 T8 ECM", sizeof(out.engineDesc) - 1U);
 
     out.valid = true;
     return true;
@@ -447,7 +447,7 @@ bool trionicInspectT7Bin(const uint8_t* buf, size_t len, TrionicBinMeta& out, St
     }
     if (out.partNumber[0] == '\0') strncpy(out.partNumber, "55556282", sizeof(out.partNumber) - 1U);
     if (out.swId[0] == '\0')       strncpy(out.swId, "T7_512KB_BIN", sizeof(out.swId) - 1U);
-    if (out.engineDesc[0] == '\0') strncpy(out.engineDesc, "Saab B205/B235 Trionic 7", sizeof(out.engineDesc) - 1U);
+    if (out.engineDesc[0] == '\0') strncpy(out.engineDesc, "9400/9600 B205/B235 T7 ECM", sizeof(out.engineDesc) - 1U);
 
     out.valid = true;
     return true;

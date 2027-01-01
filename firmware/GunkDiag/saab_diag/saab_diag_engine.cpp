@@ -27,6 +27,7 @@
 #include "../flasher/flasher_transport.h"
 #include "../games/game_boot.h"
 #include "../diag_launch_guard.h"
+#include "../gunk_v245_handheld.h"
 #include "../cim_12842079_gunk_patches.h"
 #include "../icm2_ui.h"
 #include "../sd_logger.h"
@@ -105,9 +106,7 @@ enum SaabDiagCmdType : uint8_t {
     SD_CMD_SEC_SCAN_EEP,
     SD_CMD_SEC_LOAD_EEP,
     SD_CMD_SEC_DUMP_SHADOW23,
-    SD_CMD_SEC_SAVE_VIRGIN,
     SD_CMD_SEC_INCAR_BACKUP23,
-    SD_CMD_SEC_INCAR_RELEASE,
     SD_CMD_SEC_CIM_APPLET_READ_NVM,
     SD_CMD_SEC_CIM_APPLET_HEAL_NVM,
     SD_CMD_SEC_CIM_APPLET_ROLLBACK_NVS,
@@ -459,7 +458,7 @@ bool saabDiagComputeSecurityKey(const char*    moduleId,
     char vErr[72] = "";
     if (!secVaultCalcSeedKey(seed16, algoId, key16, vErr, sizeof(vErr))) {
         keyOutLen = 0U;
-        notifyWorkspaceSecDeny(vErr[0] ? vErr : "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN");
+        notifyWorkspaceSecDeny(vErr[0] ? vErr : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD");
         appendMasterDiagLog("SAS_27_DENY", SaabDiag::BusType::UNKNOWN, 0U, 0U, seed, 2U, nullptr, 0U, false,
                             vErr[0] ? vErr : "NO SEC_VAULT.BIN");
         return false;
@@ -811,7 +810,7 @@ void notifyWorkspaceSecDeny(const char* msg) {
     if (g_ws && g_stateMux) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         sdCopyStr(g_ws->status.statusText, sizeof(g_ws->status.statusText),
-                  (msg && msg[0]) ? msg : "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN");
+                  (msg && msg[0]) ? msg : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD");
         g_ws->status.stateSeq = g_stateSeq.fetch_add(1U, std::memory_order_acq_rel) + 1U;
         xSemaphoreGive(g_stateMux);
     }
@@ -2523,14 +2522,8 @@ void taskSaabDiagWorker(void* param) {
                 case SD_CMD_SEC_DUMP_SHADOW23:
                     handleSecDumpCimShadow23InWorker();
                     break;
-                case SD_CMD_SEC_SAVE_VIRGIN:
-                    handleSecProvisionSdEepromInWorker(cmd.flag, cmd.argA != 0U);
-                    break;
                 case SD_CMD_SEC_INCAR_BACKUP23:
                     handleSecCimAppletReadNvmInWorker();
-                    break;
-                case SD_CMD_SEC_INCAR_RELEASE:
-                    handleSecInCarReleaseInWorker(cmd.flag);
                     break;
                 case SD_CMD_SEC_CIM_APPLET_READ_NVM:
                     handleSecCimAppletReadNvmInWorker();
@@ -2940,7 +2933,7 @@ void saabDiagRequestWriteCfg3B(uint8_t cfgIdx, uint8_t optIdx, bool forcePreview
 }
 
 // =============================================================================
-// Security / Marriage / Keys / 93LC66 Virginizer Public API
+// Security / Marriage / Keys / 93LC66 Backup Public API
 // =============================================================================
 void saabDiagCopySecurityView(SaabDiagSecurityView& out) {
     if (!g_ws || !g_stateMux) {
@@ -3094,26 +3087,11 @@ bool saabDiagRequestDumpCimShadow23() {
     return pushSaabDiagCmd(cmd);
 }
 
-bool saabDiagRequestSaveVirginCimEeprom() {
-    return saabDiagRequestProvisionSdCimEeprom(false, false);
-}
-
-bool saabDiagRequestProvisionSdCimEeprom(bool keepVin, bool keepScl) {
-    SaabDiagCmd cmd{};
-    cmd.type = SD_CMD_SEC_SAVE_VIRGIN;
-    cmd.flag = keepVin;
-    cmd.argA = keepScl ? 1U : 0U;
-    return pushSaabDiagCmd(cmd);
-}
 
 bool saabDiagRequestInCarCimBackup23() {
     return saabDiagRequestCimAppletReadNvm();
 }
 
-bool saabDiagRequestInCarCimRelease(bool keepScl) {
-    SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_INCAR_RELEASE; cmd.flag = keepScl;
-    return pushSaabDiagCmd(cmd);
-}
 
 bool saabDiagRequestCimAppletReadNvm() {
     SaabDiagCmd cmd{}; cmd.type = SD_CMD_SEC_CIM_APPLET_READ_NVM;
@@ -3329,7 +3307,7 @@ const char* saabDiagEraShortLabel(uint8_t eraFilter) {
         case static_cast<uint8_t>(SaabDiag::VehicleEra::NG93_MOST_03_06):     return "03-06 NG9-3 MOST";
         case static_cast<uint8_t>(SaabDiag::VehicleEra::NG93_TRANSITION_07):  return "2007 NG9-3 TRANS";
         case static_cast<uint8_t>(SaabDiag::VehicleEra::NG93_FACELIFT_08_11): return "08-11 NG9-3 FACE";
-        case static_cast<uint8_t>(SaabDiag::VehicleEra::SAAB95_CANDI):        return "06-10 9-5 CANDI";
+        case static_cast<uint8_t>(SaabDiag::VehicleEra::SAAB95_CANDI):        return "06-10 9600 CAN";
         case static_cast<uint8_t>(SaabDiag::VehicleEra::SAAB95_KLINE):        return "98-05 9-5 KLINE";
         case static_cast<uint8_t>(SaabDiag::VehicleEra::OG93_KLINE):          return "98-03 OG9-3 KLN";
         default:                                                              return "NO VEHICLE";

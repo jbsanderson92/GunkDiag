@@ -360,7 +360,7 @@ bool flasherSecurityProviderAvailable(const char* algo, String& statusOut) {
     if (resolveSasAlgoId(tmpSpec, nullptr, sasAlgo)) {
         char vErr[72] = "";
         if (!secVaultEnsureLoaded(vErr, sizeof(vErr))) {
-            statusOut = vErr[0] ? vErr : "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN";
+            statusOut = vErr[0] ? vErr : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD";
             return false;
         }
         char buf[80];
@@ -391,7 +391,7 @@ bool flasherSecuritySpecReady(const FlashSecuritySpec& spec, String& statusOut) 
     if (resolveSasAlgoId(spec, nullptr, sasAlgo)) {
         char vErr[72] = "";
         if (!secVaultEnsureLoaded(vErr, sizeof(vErr))) {
-            statusOut = vErr[0] ? vErr : "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN";
+            statusOut = vErr[0] ? vErr : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD";
             return false;
         }
         char buf[80];
@@ -526,7 +526,7 @@ FlashSecurityEvalStatus flasherEvaluateSecuritySeed(const FlashSecuritySpec& spe
         uint16_t key16 = 0U;
         char vErr[72] = "";
         if (!secVaultCalcSeedKey(seed16, sasAlgoId, key16, vErr, sizeof(vErr))) {
-            statusOut = vErr[0] ? String(vErr) : String("OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN");
+            statusOut = vErr[0] ? String(vErr) : String("UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD");
             if (log) log->log("SEC %s", statusOut.c_str());
             keyLenOut = 0;
             return FLASH_SEC_ERROR;

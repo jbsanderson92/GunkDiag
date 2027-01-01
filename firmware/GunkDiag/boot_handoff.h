@@ -43,7 +43,7 @@ enum IcmBootTarget : uint8_t {
     ICM_BOOT_TCM_MOD       = 8,
     ICM_BOOT_MARRIAGE      = 9,
     ICM_BOOT_KEYS          = 10,
-    ICM_BOOT_BENCH_REMAN    = 11,
+    ICM_BOOT_RESERVED_11    = 11,
     ICM_BOOT_USB_MSC        = 12,
     ICM_BOOT_WIFI_SD        = 13,
     ICM_BOOT_SEC_USB        = 14,

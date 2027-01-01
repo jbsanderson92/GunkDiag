@@ -15,6 +15,8 @@
 #include "cim_12842079_cal_patch.h"
 #include "cim_12842079_gunk_patches.h"
 #include "gunk_boot_crc_guard.h"
+#include "gunk_v245_handheld.h"
+#include "p4_ota_vault_rx.h"
 #include "flasher/flasher_pkg.h"
 #include "flasher/flasher_transport.h"
 #include <atomic>
@@ -46,6 +48,8 @@ volatile bool               g_humanSnoop     = false;
 volatile uint32_t           g_ptTxFrames     = 0;
 volatile uint32_t           g_ptRxFrames     = 0;
 std::atomic<bool>           g_ptFlushReq{false};   // STOP: drop partial SLCAN line + pending USB RX bytes
+volatile uint32_t           g_p4PushHighBaudMs = 0U;
+volatile bool               g_p4PushHighBaud   = false;
 
 VehicleStateSnapshot        s_cliSnap{};
 std::atomic<uint32_t>       g_pingSeq{0};
@@ -346,7 +350,7 @@ void runSelfTest() {
     const bool vinMatchC2   = !c2Online || ((respC2.node_flags & ICM_PING_FLG_VIN_MATCH) != 0U);
     const bool marVinOk     = c2Online && vinMatchSnap && vinMatchC2 && (marriedOk || (ICM2_DEFAULT_MARRIED == 0));
     Serial.printf("[SELFTEST] 3. ICM2 Married+VIN  : %s | VIN=%s (cfg=%s) -> %s\n",
-                  marriedOk ? "MARRIED" : "VIRGIN (TECH2)",
+                  marriedOk ? "MARRIED" : "UNMARRIED",
                   s_cliSnap.vin, USER_VEHICLE_VIN, marVinOk ? "PASS" : "FAIL");
     if (marVinOk) passedChecks++;
 
@@ -890,7 +894,7 @@ void handleLine(const char* s, size_t len, char term) {
     if (g_slcanOpen || g_ptMode != PT_OFF) return;
 
     if (strcmp(s, "?") == 0 || strcasecmp(s, "help") == 0) {
-        Serial.println("\n--- Saab 9-3 ICM2 S3 Master CLI + SLCan ---");
+        Serial.println("\n--- GunkDiag v3.0.0 Master Diagnostic CLI + SLCAN ---");
         Serial.println("  status                  : 3-board link, telemetry, SD & O-Bus status");
         Serial.println("  busdiag                 : Compact UART, TH8056, I-Bus, P-Bus & SID-HPD diagnostics");
         Serial.println("  save                    : Flush & sync /logs/ SD files immediately");
@@ -1034,8 +1038,9 @@ void handleLine(const char* s, size_t len, char term) {
             const bool ok0339 = secVaultCalcSeedKey(0x1234U, 0x0339U, k0339) && (k0339 != 0U);
             const bool sec4Ok = ok0365 && okFF00 && ok0342 && ok0339;
 
-            const bool cimPatchOk = true;
-            const bool nonCimPatchOk = true;
+            bool cimPatchOk = false;
+            bool nonCimPatchOk = false;
+            (void)gunkV245SelfTestOnboardGpackPatches(cimPatchOk, nonCimPatchOk);
             Serial.printf("[HIL_HEALTH] fw=%s part=%s rst=%d freeInt=%lu freePsram=%lu minHwmB=%lu axpOk=%d reg50=0x%02X reg62=0x%02X reg64=0x%02X axpPolls=%lu axpI2cErr=%lu sec0365=0x%04X sec4Ok=%d cimPatchOk=%d nonCimPatchOk=%d flightAlert=%d\n",
                           GUNKDIAG_FW_VERSION_STR,
                           pLbl,
@@ -1207,6 +1212,43 @@ void handleLine(const char* s, size_t len, char term) {
         } else if (strcasecmp(sub, "ble_drop") == 0) {
             gunkdongBleClientDisconnect();
             Serial.println("[HIL_BLE_DROP] disconnected=1");
+        } else if (strcasecmp(sub, "ble_pause") == 0) {
+            gunkdongBleClientSetHandheldBleEnabled(false);
+            gunkdongBleClientDisconnect();
+            Serial.println("[HIL_BLE_PAUSE] paused=1");
+        } else if (strcasecmp(sub, "gpack_status") == 0) {
+            GunkOnboardGpackDiag gd{};
+            const bool ok = gunkV245QueryOnboardGpackDiag(gd, /*verifyPoolSha256=*/true);
+            P4PushStatusInfo pst{};
+            p4PushQueryStatus(pst);
+            Serial.printf("[HIL_GPACK] ok=%d source=%s cals=%u blobs=%u bytes=%lu spiffsTotal=%lu spiffsUsed=%lu spiffsGpack=%lu spiffsC6Fw=%lu\n",
+                          ok ? 1 : 0,
+                          gd.source,
+                          static_cast<unsigned>(gd.cal_count),
+                          static_cast<unsigned>(gd.blob_count),
+                          static_cast<unsigned long>(gd.total_bytes),
+                          static_cast<unsigned long>(pst.spiffs_total),
+                          static_cast<unsigned long>(pst.spiffs_used),
+                          static_cast<unsigned long>(pst.spiffs_gpack_bytes),
+                          static_cast<unsigned long>(pst.spiffs_c6fw_bytes));
+        } else if (strncasecmp(sub, "ota_c6_run", 10) == 0) {
+            const bool dryRun   = (strstr(sub, "dryrun") != nullptr);
+            const bool noReboot = (strstr(sub, "noreboot") != nullptr);
+            uint8_t prevSlot = 0xFFU, targetSlot = 0xFFU;
+            uint32_t bytes = 0UL, elapsedMs = 0UL;
+            char err[64] = "";
+            const bool ok = gunkV245RunDongleFwUpdateBlocking(
+                dryRun, noReboot, prevSlot, targetSlot, bytes, elapsedMs, err, sizeof(err));
+            const float kbps = (elapsedMs > 0UL) ? (static_cast<float>(bytes) / static_cast<float>(elapsedMs)) : 0.0f;
+            Serial.printf("[HIL_OTA_C6] ok=%d prevSlot=%u targetSlot=%u bytes=%lu elapsed_ms=%lu kbps=%.1f dryRun=%d err=%s\n",
+                          ok ? 1 : 0,
+                          static_cast<unsigned>(prevSlot),
+                          static_cast<unsigned>(targetSlot),
+                          static_cast<unsigned long>(bytes),
+                          static_cast<unsigned long>(elapsedMs),
+                          static_cast<double>(kbps),
+                          dryRun ? 1 : 0,
+                          err[0] ? err : "none");
         } else if (strcasecmp(sub, "sanitize") == 0) {
             flashFlightClearBootAlert();
             const esp_partition_t* ota0 = esp_partition_find_first(
@@ -1215,6 +1257,104 @@ void handleLine(const char* s, size_t len, char term) {
             Serial.println("[HIL_SANITIZE] ok=1 part=ota_0");
         } else {
             Serial.printf("[HIL_ERR] Unknown hiltest subcommand: %s\n", sub);
+        }
+    } else if (strncasecmp(s, "p4push ", 7) == 0 || strcasecmp(s, "p4push") == 0) {
+        const char* sub = (strlen(s) > 7U) ? (s + 7) : "status";
+        while (*sub == ' ') ++sub;
+
+        if (strcasecmp(sub, "status") == 0) {
+            P4PushStatusInfo st{};
+            p4PushQueryStatus(st);
+            Serial.printf("[P4PUSH_STATUS] active=%d runSlot=%u nextSlot=%u nextCap=%lu staged=%lu total=%lu crc32=0x%08lX spiffsTotal=%lu spiffsUsed=%lu gpack=%lu c6fw=%lu msg=%s\n",
+                          st.active ? 1 : 0,
+                          static_cast<unsigned>(st.running_slot),
+                          static_cast<unsigned>(st.next_ota_slot),
+                          static_cast<unsigned long>(st.next_ota_cap),
+                          static_cast<unsigned long>(st.staged_bytes),
+                          static_cast<unsigned long>(st.total_bytes),
+                          static_cast<unsigned long>(st.running_crc32),
+                          static_cast<unsigned long>(st.spiffs_total),
+                          static_cast<unsigned long>(st.spiffs_used),
+                          static_cast<unsigned long>(st.spiffs_gpack_bytes),
+                          static_cast<unsigned long>(st.spiffs_c6fw_bytes),
+                          st.last_msg);
+        } else if (strcasecmp(sub, "abort") == 0) {
+            p4PushAbort();
+            Serial.println("[P4PUSH_ABORT] ok=1");
+        } else if (strncasecmp(sub, "baud ", 5) == 0) {
+            const unsigned long wantBaud = strtoul(sub + 5, nullptr, 10);
+            if (wantBaud == 921600UL || wantBaud == 460800UL || wantBaud == 115200UL) {
+                Serial.printf("[P4PUSH_BAUD] ok=1 baud=%lu\n", wantBaud);
+                Serial.flush();
+                delay(25);
+                Serial.updateBaudRate(wantBaud);
+                g_p4PushHighBaud   = (wantBaud != 115200UL);
+                g_p4PushHighBaudMs = millis();
+            } else {
+                Serial.println("[P4PUSH_BAUD] ok=0 err=unsupported_baud");
+            }
+        } else if (strncasecmp(sub, "begin ", 6) == 0) {
+            char kind[16]{}, crcHex[16]{}, shaHex[72]{};
+            unsigned long totalB = 0UL;
+            if (sscanf(sub + 6, "%15s %lu %15s %68s", kind, &totalB, crcHex, shaHex) == 4) {
+                P4PushTarget tgt = P4_PUSH_FIRMWARE_OTA;
+                bool kindOk = true;
+                if (strcasecmp(kind, "fw") == 0 || strcasecmp(kind, "p4fw") == 0) tgt = P4_PUSH_FIRMWARE_OTA;
+                else if (strcasecmp(kind, "gpack") == 0)                          tgt = P4_PUSH_SPIFFS_GPACK;
+                else if (strcasecmp(kind, "c6fw") == 0)                           tgt = P4_PUSH_SPIFFS_C6_FW;
+                else                                                              kindOk = false;
+
+                uint8_t sha[32]{};
+                const uint32_t crc32 = static_cast<uint32_t>(strtoul(crcHex, nullptr, 16));
+                char err[64]{};
+                if (!kindOk || !p4PushParseHexBytes(shaHex, sha, 32U)) {
+                    Serial.println("[P4PUSH_BEGIN] ok=0 err=bad_kind_or_sha256_hex");
+                } else {
+                    const bool ok = p4PushBegin(tgt, static_cast<uint32_t>(totalB), crc32, sha, err, sizeof(err));
+                    Serial.printf("[P4PUSH_BEGIN] ok=%d bytes=%lu err=%s\n",
+                                  ok ? 1 : 0, totalB, err[0] ? err : "none");
+                }
+            } else {
+                Serial.println("[P4PUSH_BEGIN] ok=0 err=usage_begin_kind_bytes_crc32_sha256");
+            }
+        } else if (strncasecmp(sub, "b64 ", 4) == 0) {
+            const char* p = sub + 4;
+            char* endOff = nullptr;
+            const unsigned long off = strtoul(p, &endOff, 10);
+            if (!endOff || *endOff != ' ') {
+                Serial.println("[P4PUSH_CHUNK] ok=0 err=bad_offset");
+            } else {
+                p = endOff;
+                while (*p == ' ') ++p;
+                char* endCrc = nullptr;
+                const uint16_t wantCrc16 = static_cast<uint16_t>(strtoul(p, &endCrc, 16));
+                if (!endCrc || *endCrc != ' ') {
+                    Serial.println("[P4PUSH_CHUNK] ok=0 err=bad_crc16");
+                } else {
+                    p = endCrc;
+                    while (*p == ' ') ++p;
+                    static uint8_t s_b64Dec[1152];
+                    const size_t decLen = p4PushDecodeBase64(p, strlen(p), s_b64Dec, sizeof(s_b64Dec));
+                    if (decLen == 0U || gunkdong_crc16_ccitt(s_b64Dec, static_cast<uint32_t>(decLen)) != wantCrc16) {
+                        Serial.println("[P4PUSH_CHUNK] ok=0 err=crc16_or_b64_fail");
+                    } else {
+                        char err[64]{};
+                        const bool ok = p4PushWriteChunk(static_cast<uint32_t>(off), s_b64Dec, decLen, err, sizeof(err));
+                        Serial.printf("[P4PUSH_CHUNK] ok=%d staged=%lu err=%s\n",
+                                      ok ? 1 : 0,
+                                      static_cast<unsigned long>(p4PushGetStagedBytes()),
+                                      ok ? "none" : (err[0] ? err : "write_fail"));
+                    }
+                }
+            }
+        } else if (strncasecmp(sub, "commit", 6) == 0) {
+            const bool noReboot = (strstr(sub, "noreboot") != nullptr);
+            const bool dryRun   = (strstr(sub, "dryrun") != nullptr);
+            char msg[64]{};
+            const bool ok = p4PushCommit(noReboot, dryRun, msg, sizeof(msg));
+            Serial.printf("[P4PUSH_COMMIT] ok=%d msg=%s\n", ok ? 1 : 0, msg[0] ? msg : "done");
+        } else {
+            Serial.println("[P4PUSH_ERR] Unknown p4push command");
         }
     }
 }
@@ -1362,7 +1502,7 @@ void usbSlcanOnCanRecord(const CanLogRecord& rec) {
 
 void taskUsbSlcanCli(void* param) {
     (void)param;
-    char line[320];
+    static char line[1664];
     size_t idx = 0;
 
     while (true) {
@@ -1373,6 +1513,7 @@ void taskUsbSlcanCli(void* param) {
             }
         }
         while (Serial.available() > 0) {
+            if (g_p4PushHighBaud) g_p4PushHighBaudMs = millis();
             char c = static_cast<char>(Serial.read());
             if (c == '\r' || c == '\n') {
                 line[idx] = '\0';
@@ -1382,6 +1523,10 @@ void taskUsbSlcanCli(void* param) {
                 line[idx++] = c;
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(g_ptMode != PT_OFF ? 1 : 2));
+        if (g_p4PushHighBaud && (millis() - g_p4PushHighBaudMs) > 15000UL) {
+            g_p4PushHighBaud = false;
+            Serial.updateBaudRate(115200UL);
+        }
+        vTaskDelay(pdMS_TO_TICKS((g_ptMode != PT_OFF || g_p4PushHighBaud) ? 1 : 2));
     }
 }

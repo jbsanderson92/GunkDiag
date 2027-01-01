@@ -67,20 +67,23 @@ inline bool icm2CheckTech2LaunchAllowed(const VehicleStateSnapshot& st, uint32_t
 
 inline bool icm2CheckFlasherLaunchAllowed(const VehicleStateSnapshot& st, uint32_t nowMs, const char*& reasonOut) {
     static char s_vbatReason[64];
-    const bool busLive = (st.lastTelemMs != 0U) && ((nowMs - st.lastTelemMs) < 2000UL);
-    if (busLive) {
-        if (st.speedKph10 > 0U) {
-            reasonOut = "FLASHER BLOCKED: CAR MOVING";
-            return false;
-        }
-        if (st.rpm > 0U) {
-            reasonOut = "FLASHER BLOCKED: ENGINE ON";
-            return false;
-        }
+    (void)nowMs;
+    if (st.speedKph10 > 0U) {
+        reasonOut = "FLASHER BLOCKED: CAR MOVING";
+        return false;
+    }
+    if (st.rpm > 0U) {
+        reasonOut = "FLASHER BLOCKED: ENGINE ON";
+        return false;
     }
     GunkDongLiveState gd{};
     g_dongle.getLiveState(gd);
-    if (gd.protoReady && !g_dongle.checkFlashVoltagePreFlight(s_vbatReason, sizeof(s_vbatReason))) {
+    const uint16_t effMv = (gd.vbatMv > 0U) ? gd.vbatMv : st.batteryMv;
+    if (!((gd.usbAttached || gd.bleConnected) && gd.protoReady) || effMv < 6000U) {
+        reasonOut = "CONNECT TO VEHICLE OBD PORT & TURN KEY ON";
+        return false;
+    }
+    if (!g_dongle.checkFlashVoltagePreFlight(s_vbatReason, sizeof(s_vbatReason))) {
         reasonOut = s_vbatReason;
         return false;
     }

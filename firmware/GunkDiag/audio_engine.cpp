@@ -646,7 +646,7 @@ const char* audioEngineThemeName(AudioSoundTheme theme) {
     switch (theme) {
         case AUDIO_THEME_ORIG_TECH2:    return "Techy";
         case AUDIO_THEME_MATTE_SOFT:    return "MATTE SOFT";
-        case AUDIO_THEME_CANDI_RELAY:   return "CANDI RELAY";
+        case AUDIO_THEME_CANDI_RELAY:   return "BUS RELAY";
         case AUDIO_THEME_NORDIC_GLASS:  return "NORDIC GLASS";
         case AUDIO_THEME_GUNK_TACTICAL: return "GUNK TACTICAL";
         default:                        return "MATTE SOFT";

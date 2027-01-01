@@ -227,7 +227,7 @@ const char* themeDisplayName(const UiThemeConfig& cfg) {
 const char* navTouchColorName(uint8_t colorIdx) {
     static const char* const kNames[NAV_TOUCH_COLOR_COUNT] = {
         "CURRENT",
-        "SAAB GREEN",
+        "NIGHT PANEL GREEN",
         "AMBER",
         "ICE BLUE",
         "RED",

@@ -27,7 +27,6 @@ struct CimAdjustUiWorkspace {
     uint8_t             curPage           = 1U;
     uint8_t             totalPages        = 3U;
     uint8_t             svcKind           = 0U;   // SaabDiagCimSvcWizKind
-    bool                divorceKeepScl    = false;
     uint8_t             edit4A            = 0U;
     uint8_t             edit4B            = 0U;
     uint8_t             edit4C            = 0U;
@@ -215,7 +214,6 @@ const char* cimUiServiceTitle(uint8_t svcKind) {
         case SD_CIM_SVC_SAS_CAL:       return "STEERING ANGLE CAL";
         case SD_CIM_SVC_PAIR_ECM:      return "PAIR ECM TO CIM";
         case SD_CIM_SVC_MARRY_CIM:     return "MARRY VIRGIN CIM";
-        case SD_CIM_SVC_DIVORCE_CIM:   return "DIVORCE CIM";
         case SD_CIM_SVC_PAIR_SCL:      return "PAIR COLUMN LOCK";
         case SD_CIM_SVC_WRITE_MASKS:   return "WRITE BUS MASKS";
         case SD_CIM_SVC_SYNC_VINS:     return "SYNC MODULE VINS";
@@ -311,6 +309,12 @@ bool cimAdjustUiHeaderBadge(ScreenId scr, char* outTxt, size_t cap,
 // ---- Launch Helpers for Each Page-by-Page Wizard Flow -----------------------
 void cimUiLaunchWizard(CimPageWizFlow flow, uint8_t totalPages, const char* title,
                        bool autoEepromOnPage1, const VehicleStateSnapshot& st) {
+    char gateReason[64]{};
+    const bool isFlash = (flow == CWIZ_FW_MOD);
+    if (!gunkV245CheckLiveCarUiPreGate(isFlash, gateReason, sizeof(gateReason))) {
+        showToast(gateReason[0] ? gateReason : "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
+        return;
+    }
     CimAdjustUiWorkspace* ws = cimUiEnsureWs();
     if (!ws) return;
     ws->flow              = flow;
@@ -390,10 +394,11 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
     switch (scr) {
         case SCR_CIM_ADJUST_HOME: {
             add("Key Backup & Paired Key Slots", "KEY #1 SAFE", true);
-            add("5-Car Key Sharing & Read Key", gunkV245HasUnsaved5IskChanges() ? "UNSAVED*" : "READ KEY", true);
+            add("Add Blank Key & Share Keys", "WIZARDS", true);
             add("Zero Steering Angle Sensor", "0.0 DEG", true);
             add("Steering Lock Delete & Faults", "AUTO ON", true);
             add("Module Pairing, VIN & Backups", "TOOLS", true);
+            add("Start Engine (Key Must Be ON)", "START", false, ROW_ACTION);
             break;
         }
 
@@ -433,9 +438,6 @@ int cimAdjustUiBuildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuR
             }
             add("Steering Column Lock (SCL)", pw.nvmEditSclEn ? "ON" : "OFF");
             add("Heal 16-Slot Mirror CRCs", pw.nvmEditHealCrc ? "ON" : "OFF");
-            add("Factory Virgin 0-Key Reset", pw.nvmEditVirginReset ? "ON" : "OFF");
-            add("Keep Chassis VIN on Virgin", pw.nvmEditKeepVin ? "ON" : "OFF");
-            add("Keep SCL Latch on Virgin", pw.nvmEditKeepScl ? "ON" : "OFF");
             for (uint8_t k = 0U; k < 24U && n < maxRows; ++k) {
                 const uint8_t didOff = k / 8U;
                 const uint8_t bit    = k & 7U;
@@ -645,6 +647,8 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
             } else if (idx == 4) {
                 cimUiScanSavedBackups();
                 pushScreen(SCR_CIM_SERVICE_MENU, &st);
+            } else if (idx == 5) {
+                gunkV245TriggerStartEngineNow();
             }
             break;
 
@@ -710,14 +714,8 @@ void cimAdjustUiActivateMenuRow(ScreenId scr, int idx, const VehicleStateSnapsho
                 saabDiagStageCimNvmAdjustment(SD_CIM_NVM_SCL_ENABLE, pw.nvmEditSclEn ? 0 : 1);
             } else if (idx == 6) {
                 saabDiagStageCimNvmAdjustment(SD_CIM_NVM_HEAL_MIRRORS, pw.nvmEditHealCrc ? 0 : 1);
-            } else if (idx == 7) {
-                saabDiagStageCimNvmAdjustment(SD_CIM_NVM_VIRGIN_RESET, pw.nvmEditVirginReset ? 0 : 1);
-            } else if (idx == 8) {
-                saabDiagStageCimNvmAdjustment(SD_CIM_NVM_KEEP_VIN, pw.nvmEditKeepVin ? 0 : 1);
-            } else if (idx == 9) {
-                saabDiagStageCimNvmAdjustment(SD_CIM_NVM_KEEP_SCL, pw.nvmEditKeepScl ? 0 : 1);
-            } else if (idx >= 10 && idx < 34) {
-                const uint8_t k      = static_cast<uint8_t>(idx - 10);
+            } else if (idx >= 7 && idx < 31) {
+                const uint8_t k      = static_cast<uint8_t>(idx - 7);
                 const uint8_t didOff = k / 8U;
                 const uint8_t bit    = k & 7U;
                 const uint8_t mask   = (didOff == 0U) ? pw.nvmEdit4A
@@ -917,15 +915,6 @@ void cimUiGetServiceGuidance(const CimAdjustUiWorkspace& ws,
             outL2   = "2. Transfers vehicle immobilizer secret & VIN from Engine.";
             outL3   = "3. Configures installed vehicle modules automatically.";
             outBtn  = "PAIR UNIT >";
-            break;
-        case SD_CIM_SVC_DIVORCE_CIM:
-            outHead = "RELEASE / UNPAIR STEERING UNIT (CIM)";
-            outL1   = "1. Saves automatic key & immobilizer safety backup first.";
-            outL2   = ws.divorceKeepScl
-                          ? "2. Resets unit to Factory Virgin while keeping Steering Lock."
-                          : "2. Resets unit & Steering Lock state to Factory Virgin.";
-            outL3   = "3. Verifies clean memory checksums on live readback.";
-            outBtn  = "RELEASE UNIT >";
             break;
         case SD_CIM_SVC_PAIR_SCL:
             outHead = "PAIR STEERING COLUMN LOCK";
@@ -1137,7 +1126,7 @@ CimWizFooterButtons cimUiComputeWizButtons(const CimAdjustUiWorkspace& ws) {
                 const char *h = nullptr, *l1 = nullptr, *l2 = nullptr, *l3 = nullptr, *btn = nullptr;
                 cimUiGetServiceGuidance(ws, h, l1, l2, l3, btn);
                 fb.rightLbl = btn;
-                fb.rightSt  = (ws.svcKind == SD_CIM_SVC_ERASE_KEYS || ws.svcKind == SD_CIM_SVC_DIVORCE_CIM)
+                fb.rightSt  = (ws.svcKind == SD_CIM_SVC_ERASE_KEYS)
                                   ? UI_ACT_STYLE_WARN
                                   : UI_ACT_STYLE_PRIMARY;
                 fb.rightEn  = !busy;
@@ -1225,8 +1214,6 @@ void cimUiTriggerServiceExec(CimAdjustUiWorkspace& ws) {
         maskArg = static_cast<uint32_t>(ws.edit4A) |
                   (static_cast<uint32_t>(ws.edit4B) << 8U) |
                   (static_cast<uint32_t>(ws.edit4C) << 16U);
-    } else if (ws.svcKind == SD_CIM_SVC_DIVORCE_CIM) {
-        flag = ws.divorceKeepScl;
     } else if (ws.svcKind == SD_CIM_SVC_PAIR_SCL) {
         flag = true;
     } else if (ws.svcKind == SD_CIM_SVC_SYNC_VINS) {
@@ -1241,6 +1228,13 @@ void cimUiTriggerServiceExec(CimAdjustUiWorkspace& ws) {
 void cimUiHandlePrimaryWizAction(const VehicleStateSnapshot& st, bool isMidBtn) {
     CimAdjustUiWorkspace* ws = s_cimUiPtr;
     if (!ws) return;
+    {
+        char gateReason[64]{};
+        if (!gunkV245CheckLiveCarUiPreGate(ws->flow == CWIZ_FW_MOD, gateReason, sizeof(gateReason))) {
+            showToast(gateReason[0] ? gateReason : "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
+            return;
+        }
+    }
     cimUiSyncFromEngine(true);
     const CimWizFooterButtons fb = cimUiComputeWizButtons(*ws);
     if (isMidBtn) {

@@ -37,6 +37,19 @@ bool        gunkV245IsTechHexView();
 void        gunkV245SetTechHexView(bool enable);
 bool        gunkV245ToggleTechHexView();
 
+// Strict Live-Vehicle Connection Gate & Loaded READ CAR Session State
+bool        gunkV245HasLoadedCarProfile();
+const char* gunkV245LoadedCarVin();
+void        gunkV245NotifyCarProfileLoaded(const char* vin17, uint16_t modelYear = 0U, uint8_t platformCode = 0U);
+void        gunkV245PollAutoReadCarTick(uint32_t nowMs);
+bool        gunkV245CheckLiveCarUiPreGate(bool isFlashOp, char* outReason, size_t reasonCap);
+bool        gunkV245RequireLiveVehicleReadyWorker(uint8_t bus, uint16_t txId, uint16_t rxId,
+                                                  bool requireIgnOn, bool isFlashOp,
+                                                  char* outReason, size_t reasonCap);
+
+// CIM-Native Push-to-Start ([ Start Engine ] Button when Married Key is ON & 0 RPM)
+void        gunkV245TriggerStartEngineNow();
+
 // Module Upgrades & Options (SCR_GUNK_MODULES_V25 root 7-module hub + SCR_EXTRA_FACTORY_V25 action sheet)
 int         gunkV245BuildModulesRows(GunkV245MenuRowOut* outRows, int maxRows);
 bool        gunkV245ActivateModulesRow(int rowIdx, bool& outOpenModuleActionMenu);
@@ -85,6 +98,23 @@ void gunkV245ActivateCimSclStatusRow(int rowIdx, bool& outJumpToGunkModules);
 int  gunkV245BuildSdmAirbagRows(GunkV245MenuRowOut* outRows, int maxRows);
 void gunkV245ActivateSdmAirbagRow(int rowIdx);
 
-// Offline GunkSPS (SCR_OFFLINE_GUNKSPS_V25: Live $1A Gather + Cross-Flash Shield + Stock vs Enhanced BLKX Flash)
+// Standalone Programmer (SCR_OFFLINE_GUNKSPS_V25: Live $1A Gather + Cross-Flash Shield + Stock vs Enhanced BLKX Flash)
 int  gunkV245BuildOfflineSpsRows(GunkV245MenuRowOut* outRows, int maxRows);
 void gunkV245ActivateOfflineSpsRow(int rowIdx);
+
+// SD-Card-Free Onboard Multi-Year .gpack Vault & Dongle Wireless/USB Dual-OTA Updater
+struct GunkOnboardGpackDiag {
+    bool     loaded;
+    uint16_t cal_count;
+    uint16_t blob_count;
+    uint32_t total_bytes;
+    char     source[24]; // "SPIFFS", "INTERNAL_FLASH", "SD_CARD", or "NONE"
+};
+void gunkV245ReloadOnboardGpack();
+bool gunkV245QueryOnboardGpackDiag(GunkOnboardGpackDiag& outDiag, bool verifyPoolSha256 = false);
+bool gunkV245SelfTestOnboardGpackPatches(bool& outCimOk, bool& outNonCimOk);
+void gunkV245TriggerDongleFwUpdate();
+bool gunkV245RunDongleFwUpdateBlocking(bool dryRunOnly, bool noReboot,
+                                       uint8_t& outPrevSlot, uint8_t& outTargetSlot,
+                                       uint32_t& outBytes, uint32_t& outElapsedMs,
+                                       char* outErr, size_t errCap);

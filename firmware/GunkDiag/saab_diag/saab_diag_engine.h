@@ -20,7 +20,6 @@
 #include "../cim_12842079_cal_patch.h"
 #include "../cim_nvm_93lc66.h"
 #include "SaabDiagVM.h"
-#include "cim_reman_config.h"
 
 class IcmRouter;
 
@@ -87,7 +86,6 @@ enum SaabDiagCimSvcWizKind : uint8_t {
     SD_CIM_SVC_SAS_CAL       = 1,
     SD_CIM_SVC_PAIR_ECM      = 2,
     SD_CIM_SVC_MARRY_CIM     = 3,
-    SD_CIM_SVC_DIVORCE_CIM   = 4,
     SD_CIM_SVC_PAIR_SCL      = 5,
     SD_CIM_SVC_WRITE_MASKS   = 6,
     SD_CIM_SVC_SYNC_VINS     = 7,
@@ -104,9 +102,6 @@ enum SaabDiagCimNvmFieldId : uint8_t {
     SD_CIM_NVM_PIN_B3       = 3,
     SD_CIM_NVM_SCL_ENABLE   = 4,
     SD_CIM_NVM_HEAL_MIRRORS = 5,
-    SD_CIM_NVM_VIRGIN_RESET = 6,
-    SD_CIM_NVM_KEEP_VIN     = 7,
-    SD_CIM_NVM_KEEP_SCL     = 8,
     SD_CIM_NVM_MASK_BIT_BASE= 16 // 16..39 -> 24 bus module bits across 4A/4B/4C
 };
 
@@ -146,9 +141,6 @@ struct SaabDiagCimPageWizView {
     uint8_t  nvmEdit4C;
     bool     nvmEditSclEn;
     bool     nvmEditHealCrc;
-    bool     nvmEditVirginReset;
-    bool     nvmEditKeepVin;
-    bool     nvmEditKeepScl;
 };
 
 struct SaabDiagVinSyncTargetInfo {
@@ -169,7 +161,6 @@ struct SaabDiag93Lc66BlockView {
     bool     dualCopy;
     bool     crc1Ok;
     bool     crc2Ok;
-    bool     clearedOnVirgin;
     uint16_t storedCrc1;
     uint16_t calcCrc1;
     uint16_t storedCrc2;
@@ -238,7 +229,6 @@ struct SaabDiagSecurityView {
     uint8_t                  eepKeyIds[5][4];
     uint8_t                  eepCrcOkCount;
     SaabDiag93Lc66BlockView  blocks[16];
-    char                     lastVirginSavedPath[56];
 
     // Public Mode: In-Vehicle Live 93LC66A PSRAM Session & Internal-NVS Rollback
     bool                     inCarKeyAuthed04E5;
@@ -246,7 +236,6 @@ struct SaabDiagSecurityView {
     bool                     nvsSnapshotValid;
     uint16_t                 nvmLastChangedBytes;
     char                     inCarBackupPath[56];
-    char                     inCarReleaseStatus[64];
 
     // Option 3: 4-Step In-PSRAM Guided Firmware Wizard (Zero SD Card Files)
     SaabDiagCimFwWizardView  fwWiz;
@@ -480,10 +469,7 @@ bool saabDiagRequestSyncKeysToT8();
 bool saabDiagRequestScanCimEepromDir();
 bool saabDiagRequestLoadCimEepromFile(uint8_t fileIdx);
 bool saabDiagRequestDumpCimShadow23();
-bool saabDiagRequestSaveVirginCimEeprom();
-bool saabDiagRequestProvisionSdCimEeprom(bool keepVin, bool keepScl);
 bool saabDiagRequestInCarCimBackup23();
-bool saabDiagRequestInCarCimRelease(bool keepScl);
 bool saabDiagRequestCimAppletReadNvm();
 bool saabDiagRequestCimAppletHealNvm();
 bool saabDiagRequestCimAppletRollbackNvs();

@@ -684,7 +684,7 @@ inline bool sasBackupSsaNoLock(const char* explicitFileName,
     if (explicitCardPath && explicitCardPath[0]) {
         strncpy(cardPath, explicitCardPath, sizeof(cardPath) - 1U);
     } else if (!sasFindTech2CardPathNoLock(cardPath, sizeof(cardPath))) {
-        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO TECH2 .BIN ON SD");
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO 32 MB CARD ON SD");
         return false;
     }
 
@@ -698,7 +698,7 @@ inline bool sasBackupSsaNoLock(const char* explicitFileName,
     sasParseSsaBuffer(ssa, info);
     if (!secVaultIsSsaAuthorized(ssa) || info.status != SasCardStatus::POST_AUTH ||
         info.seedsSolved == 0U || info.seedsPending > 0U || info.sectorBlank || info.hollowNoSeeds) {
-        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO VALID SECURITY ACCESS ON TECH2.BIN");
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO VALID SECURITY ACCESS ON 32 MB CARD");
         return false;
     }
 
@@ -890,7 +890,7 @@ inline bool sasRestoreSsaNoLock(const char* backupFileOrPath,
         strncpy(cardPath, explicitCardPath, sizeof(cardPath) - 1U);
     } else if (!sasEnsureWorkingTech2CardNoLock(cardPath, sizeof(cardPath))) {
         outInfo = SasCardInfo{};
-        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO TECH2.BIN ON SD");
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO 32 MB CARD ON SD");
         return false;
     }
 
@@ -918,7 +918,7 @@ inline bool sasRestoreSsaNoLock(const char* backupFileOrPath,
     if (!cf || cf.size() < (SsaRecordFmt::SSA_OFFSET + SsaRecordFmt::SSA_LEN)) {
         if (cf) cf.close();
         sasInspectCardNoLock(outInfo, cardPath);
-        if (msgOut && msgCap) snprintf(msgOut, msgCap, "TECH2.BIN OPEN r+ FAILED");
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "68K CARD OPEN r+ FAILED");
         return false;
     }
 
@@ -974,7 +974,7 @@ inline bool sasRemoveAccessNoLock(SasCardInfo& outInfo, char* msgOut, size_t msg
         strncpy(cardPath, explicitPath, sizeof(cardPath) - 1U);
     } else if (!sasEnsureWorkingTech2CardNoLock(cardPath, sizeof(cardPath))) {
         outInfo = SasCardInfo{};
-        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO TECH2 .BIN ON SD");
+        if (msgOut && msgCap) snprintf(msgOut, msgCap, "NO 32 MB CARD ON SD");
         return false;
     }
 

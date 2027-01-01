@@ -787,7 +787,7 @@ void GunkDongUsbHost::usbClientTaskLoop() {
             }
           }
         } else {
-          // Tech 2 (Gunk68K), Standalone Flasher/TCM/SaabDiag, or active diagnostic/flasher tool screen:
+          // Gunk68K Card Emulator, Standalone Flasher/TCM/SaabDiag, or active diagnostic/flasher tool screen:
           // Keep transceivers asleep if unplugged (!carNow); arm active TX/RX + rawStream ONCE when carNow!
           s_appliedPolicy = 0xFFU;
           if (!carNow) {

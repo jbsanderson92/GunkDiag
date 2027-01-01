@@ -44,7 +44,7 @@ struct AudioEngineSettings {
     bool            masterEnabled = true;  // ON / MUTE
     uint8_t         volumePct     = 80;    // 10..100
     bool            touchSounds   = true;  // ON / OFF (defaults ON)
-    bool            vm68kAudio    = true;  // Gunk68K & CANdi Audio ON / OFF
+    bool            vm68kAudio    = true;  // Gunk68K & Relay Audio ON / OFF
     AudioSoundTheme theme         = AUDIO_THEME_MATTE_SOFT;
 };
 

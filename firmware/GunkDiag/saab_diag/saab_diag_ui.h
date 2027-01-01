@@ -1,5 +1,5 @@
 // =============================================================================
-// saab_diag_ui.h - espTECH32 > SAAB DIAG touchscreen UI fragment
+// saab_diag_ui.h - GUNKDIAG > MODULE DIAGNOSTICS touchscreen UI fragment
 // -----------------------------------------------------------------------------
 // Textually #included by icm2_ui.cpp inside its anonymous namespace (same
 // pattern as flasher/flasher_ui.h) so SAAB DIAG reuses StripCanvas, VLW fonts,

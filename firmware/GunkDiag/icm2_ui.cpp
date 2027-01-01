@@ -1,5 +1,6 @@
 #include "icm2_ui.h"
 #include "gunk_v245_handheld.h"
+#include "p4_ota_vault_rx.h"
 #include "build_profile.h"
 #include "ui_theme.h"
 #include "ctrl_layout_cfg.h"
@@ -21,7 +22,7 @@ extern bool gunkV245IsWorkerBusy();
 #include "tech2_mode.h"
 #include "flasher/flasher_pkg.h"      // espTECH32 > FLASHER back-end (global scope)
 #include "flasher/flasher_engine.h"
-#include "saab_diag/saab_diag_engine.h" // espTECH32 > SAAB DIAG native Tech 2 VM back-end
+#include "saab_diag/saab_diag_engine.h" // GUNKDIAG > MODULE DIAGNOSTICS native Tech 2 VM back-end
 #include "saab_diag/saab_diag_standalone.h"
 #include "cim_12842079_cal_patch.h"
 #include "tcm_mod/tcm_mod_standalone.h" // espTECH32 > TCM Mod (AW55-50SN / SH7055 editor & flasher)
@@ -576,7 +577,7 @@ enum ScreenId : uint8_t {
     SCR_EXTRA_FACTORY_V25,    // APPS > Extra Factory Gunk (5 Per-Module Submenus)
     SCR_EXTRA_FACTORY_MOD,    // Extra Factory Gunk -> Staged Per-Module Submenu
     SCR_SDM_AIRBAG_V25,       // APPS > Airbag / SRS (SDM 0x250 Squib Ohms & Non-Crash Clear)
-    SCR_OFFLINE_GUNKSPS_V25,  // APPS > Offline GunkSPS (Auto-SAS + Stock/Gunk-Enhanced BLKX SPS)
+    SCR_OFFLINE_GUNKSPS_V25,  // APPS > Standalone Programmer (Auto-SAS + Stock/Gunk-Enhanced BLKX SPS)
     SCR_OPEN_SOURCE_CREDITS,  // GAMES / SYSTEM > Credits & Open-Source Licenses viewer
     SCR_APP_SD_LOGGER,        // APPS > USB & CAN TOOLS > SD Card Logger
     SCR_APP_USB_TOOLS,        // APPS > USB & CAN TOOLS > USB & SD Tools
@@ -641,8 +642,7 @@ enum UiPendingAction : uint8_t {
     UI_ACT_DONGLE_BLE_OFF,
     UI_ACT_UNPAIR_DONGLE,      // Dongle Settings > Dongle Bluetooth OFF while linked over BLE
     UI_ACT_APPLY_GUNK_OPTS,    // Execute confirmed staged Extra Factory Gunk write
-    UI_ACT_APPLY_5ISK,         // Execute confirmed staged 5-ISK slot write ($3B F8/$3B F9)
-    UI_ACT_CIM_VIRGIN_REMAN    // Launch confirmed OBD-II CIM Virginize / Remanufacture wizard
+    UI_ACT_APPLY_5ISK          // Execute confirmed staged 5-ISK slot write
 };
 
 // Menu row presentation kinds (one shared list renderer for every category / sub-screen)
@@ -1310,7 +1310,7 @@ UiState               g_ui;
 
 // espTECH32 > FLASHER screen hooks (UI fragment, see flasher/flasher_ui.h)
 #include "flasher/flasher_ui.h"
-// espTECH32 > SAAB DIAG screen hooks (UI fragment, see saab_diag/saab_diag_ui.h)
+// GUNKDIAG > MODULE DIAGNOSTICS screen hooks (UI fragment, see saab_diag/saab_diag_ui.h)
 #include "saab_diag/saab_diag_ui.h"
 // espTECH32 > TCM Mod screen hooks (UI fragment, see tcm_mod/tcm_mod_ui.h)
 #include "tcm_mod/tcm_mod_ui.h"
@@ -2621,7 +2621,7 @@ ToastNavTarget classifySmartToastTarget(const char* msg, GdToastStyle style) {
         containsIgnoreCaseSub(msg, "NVS ") ||
         containsIgnoreCaseSub(msg, " NVS") ||
         containsIgnoreCaseSub(msg, "VAULT") ||
-        containsIgnoreCaseSub(msg, "TECH2.BIN") ||
+        containsIgnoreCaseSub(msg, "68K CARD") ||
         containsIgnoreCaseSub(msg, "SAS ")) {
         if (style == GD_TOAST_CRIMSON) {
             errorLogRecord(GD_EVT_ERROR, "SEC_NVS", msg, "Tap to configure Set-Up Emu & Access");
@@ -3042,7 +3042,7 @@ bool gdCheckVehicleFeatureAllowed(bool require0306Only = false, bool requireLive
     }
     if (ls.vehProfile == VEH_NON_SAAB_UNSUPPORTED) {
         errorLogRecord(GD_EVT_ERROR, "VEH GATE", "VEHICLE NOT SUPPORTED",
-                       ls.detectedVehLabel[0] ? ls.detectedVehLabel : "Non-Saab CAN/WMI signature blocked");
+                       ls.detectedVehLabel[0] ? ls.detectedVehLabel : "Unsupported platform WMI/CAN signature blocked");
         showToastNav("VEHICLE NOT SUPPORTED", 2600UL, GD_TOAST_CRIMSON, TOAST_NAV_ERROR_LOG);
         return false;
     }
@@ -3799,7 +3799,7 @@ void acceptConfirm() {
         if (ok && curFrame().screen == SCR_SECURITY_RESTORE) {
             popScreen();
         }
-        showToast(ok ? "LOADED TO TECH2.BIN + VAULT" : s_sasUiStatus, 2400UL);
+        showToast(ok ? "LOADED TO 68K CARD + VAULT" : s_sasUiStatus, 2400UL);
         syncTouchModeForCurrentScreen();
         markDirtyAll();
         return;
@@ -3835,18 +3835,6 @@ void acceptConfirm() {
     }
     if (act == UI_ACT_APPLY_5ISK) {
         gunkV245ExecuteConfirmed5IskApply();
-        syncTouchModeForCurrentScreen();
-        markDirtyAll();
-        return;
-    }
-    if (act == UI_ACT_CIM_VIRGIN_REMAN) {
-        if (!g_dongle.isUsbConnected()) {
-            showToast("WIRED USB-C REQUIRED FOR CIM VIRGINIZE", 2200UL);
-        } else {
-            VehicleStateSnapshot snap{};
-            readSnapshot(snap);
-            cimUiLaunchServiceWizard(SD_CIM_SVC_DIVORCE_CIM, snap);
-        }
         syncTouchModeForCurrentScreen();
         markDirtyAll();
         return;
@@ -4079,10 +4067,15 @@ void triggerDashSwitch(DashSwitchId sw, const VehicleStateSnapshot& st) {
             break;
 
         case DASH_SW_SERVICE_RESET: {
+            char gateReason[64]{};
+            if (!gunkV245CheckLiveCarUiPreGate(false, gateReason, sizeof(gateReason))) {
+                showToast(gateReason[0] ? gateReason : "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
+                break;
+            }
             const bool curReq = (st.dashFbFlags & ICM_DFB_SVC_REQ_ACTIVE) != 0U;
             sendDashButton(ICM_BTN_SERVICE_RESET,
                            curReq ? ICM_BTN_ACT_RELEASE : ICM_BTN_ACT_PRESS, 0U);
-            showToast(curReq ? "SVC RESET CANCEL" : "SVC RESET 0x310");
+            showToast(curReq ? "SVC RESET CANCEL" : "SERVICE INTERVAL RESET SENT");
             break;
         }
 
@@ -6263,7 +6256,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("Security Key Vault", s_secVaultStatus.vaultReady ? "READY" : "", true);
                         break;
                     case APP_ROW_ESPTECH32:
-                        add("Tech 2 (Gunk68K)", "", true);
+                        add("Gunk68K Card Emulator", "", true);
                         break;
                     case APP_ROW_QDTC_DTC:
                         add("Full Car Fault Sweep", "", true);
@@ -6296,7 +6289,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("Lane-Change Blinkers", "", true);
                         break;
                     case APP_ROW_SAAB_WIS:
-                        add("Saab Workshop Manual", "", true);
+                        add("Workshop Repair Guide", "", true);
                         break;
                     case APP_ROW_USB_CAN:
                         add("USB & Bus Logger", usbCanAct ? "ACTIVE" : "", true);
@@ -6456,13 +6449,13 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("Backups", vbuf, true);
                         break;
                     case SAS_ROW_BACKUP_CURRENT:
-                        addK("Backup Current tech2.bin", "SAVE", ROW_ACTION);
+                        addK("Backup Working 68K Card", "SAVE", ROW_ACTION);
                         break;
                     case SAS_ROW_RESCAN:
-                        addK("Rescan tech2.bin", "SYNC", ROW_ACTION);
+                        addK("Rescan 32 MB Card", "SYNC", ROW_ACTION);
                         break;
                     case SAS_ROW_VIRGINIZE:
-                        addK("Virginize tech2.bin", "WIPE", ROW_ACTION);
+                        addK("Reset Working 68K Card", "RESET", ROW_ACTION);
                         break;
                 }
             }
@@ -6478,7 +6471,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
         }
 
         case SCR_SECURITY_RESTORE: {
-            addK("Backup Current tech2.bin", "SAVE", ROW_ACTION);
+            addK("Backup Working 68K Card", "SAVE", ROW_ACTION);
             if (s_sasBackupCount == 0U || s_sasBackups == nullptr) {
                 addK("No Saved Vehicle Backups", "/SECURITY/BACKUPS", ROW_INFO);
             } else {
@@ -6879,7 +6872,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             snprintf(vbuf, sizeof(vbuf), "%u%%", static_cast<unsigned>(ac.volumePct));
             addK("Volume", vbuf, ROW_STEPPER);
             add("Touch Sounds", ac.touchSounds ? "ON" : "OFF");
-            add("Gunk68K & CANdi Audio", ac.vm68kAudio ? "ON" : "OFF");
+            add("Gunk68K & Relay Audio", ac.vm68kAudio ? "ON" : "OFF");
             add("Sound Theme", audioEngineThemeName(ac.theme));
             addK("Preview Sound Theme", "PLAY", ROW_ACTION);
             break;
@@ -7077,7 +7070,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("Bus Mode", isActive ? "ACTIVE" : "PASSIVE");
                         break;
                     case BM_ROW_FAKE_ICM:
-                        add("Fake ICM (Tech 2)", (g_ui.debugMode == ICM_DBG_ON_FAKE) ? "ON" : "OFF");
+                        add("Virtual Head-Unit Gateway", (g_ui.debugMode == ICM_DBG_ON_FAKE) ? "ON" : "OFF");
                         break;
                     case BM_ROW_ICM2_OBUS: {
                         const char* sub = (g_ui.debugMode == ICM_DBG_ON_FAKE)
@@ -7261,7 +7254,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             const char* icmStVal = (g_ui.debugMode == ICM_DBG_ON_FAKE)
                                        ? ((g_ui.busTxFlags & ICM_BUSTX_MARRIAGE_045) ? "FAKE MARRIED" : "FAKE (TX OFF)")
                                        : (vArmed ? "TAP TO VIRGINIZE"
-                                                 : (isMarried ? "MARRIED (DIVORCE)" : "VIRGIN (TECH2)"));
+                                                 : (isMarried ? "MARRIED (DIVORCE)" : "UNMARRIED"));
             add("ICM2 Status", icmStVal);
             add("O-Bus Poll Status", "", true);
             break;
@@ -7391,6 +7384,18 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                 snprintf(vbuf, sizeof(vbuf), "NOT CONFIGURED");
             }
             addK("Offline Security Keys", vbuf, ROW_INFO);
+
+            GunkOnboardGpackDiag gpDiag{};
+            if (gunkV245QueryOnboardGpackDiag(gpDiag, false)) {
+                snprintf(vbuf, sizeof(vbuf), "READY (%u CALS)", static_cast<unsigned>(gpDiag.cal_count));
+            } else {
+                snprintf(vbuf, sizeof(vbuf), "PUSH FROM SUITE");
+            }
+            addK("Onboard Software Pack", vbuf, ROW_INFO);
+            addK("Update Dongle Firmware",
+                 conn ? ((ls.bleConnected && !ls.usbAttached) ? "BLUETOOTH" : "USB-C") : "CONNECT",
+                 ROW_ACTION);
+            addK("Wireless Handheld Update", p4OtaBleServerStatusBadge(), ROW_ACTION);
             addK("Technical Hex View", gunkV245IsTechHexView() ? "ON" : "OFF", ROW_NORMAL);
             break;
         }
@@ -7694,11 +7699,7 @@ void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
                             act == UI_ACT_LAUNCH_TCM_MOD ||
                             act == UI_ACT_LAUNCH_HCD ||
                             act == UI_ACT_LAUNCH_MARRIAGE ||
-                            act == UI_ACT_LAUNCH_KEYS
-#if GUNKDIAG_PRIVATE_REMAN
-                            || act == UI_ACT_LAUNCH_BENCH_REMAN
-#endif
-                            );
+                            act == UI_ACT_LAUNCH_KEYS);
     if (carReqAct && !g_dongle.isCarConnectedNow()) {
         showToast("NOT CONNECTED TO CAR");
         return;
@@ -8318,6 +8319,15 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                     showToast("NOT CONNECTED TO CAR");
                     break;
                 }
+                const bool requiresReadCar = (selApp == APP_ROW_SERVICE_WIZARDS ||
+                                              selApp == APP_ROW_CIM_ADJUST ||
+                                              selApp == APP_ROW_MODULE_FLASHER ||
+                                              selApp == APP_ROW_TCM_ADJUST ||
+                                              selApp == APP_ROW_LIGHTING_MOD);
+                if (requiresReadCar && !gunkV245HasLoadedCarProfile()) {
+                    showToast("CONNECT TO CAR, KEY ON & READ CAR FIRST");
+                    break;
+                }
                 switch (ids[idx]) {
                     case APP_ROW_SERVICE_WIZARDS:
                         wizardUiResetHub();
@@ -8543,7 +8553,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                                                      s_sasUiStatus, sizeof(s_sasUiStatus));
                         refreshSasBackupsList();
                         g_ui.rowsNeedCheck = true;
-                        showToast(ok ? s_sasUiStatus : (s_sasUiStatus[0] ? s_sasUiStatus : "NO SAS ON TECH2.BIN"), 2200UL);
+                        showToast(ok ? s_sasUiStatus : (s_sasUiStatus[0] ? s_sasUiStatus : "NO ACCESS ON 68K CARD"), 2200UL);
                         markDirtyAll();
                         break;
                     }
@@ -8552,7 +8562,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                         if (!boardHalSdMounted()) {
                             showToast(s_secNvsDiag.nvsConfigured ? "INTERNAL NVS READY (NO SD)" : "NO MICROSD INSERTED", 1600UL);
                         } else {
-                            showToast(s_secVaultStatus.vaultReady ? "VAULT READY" : "NO SAS ON TECH2.BIN", 1600UL);
+                            showToast(s_secVaultStatus.vaultReady ? "VAULT READY" : "NO ACCESS ON 68K CARD", 1600UL);
                         }
                         markDirtyAll();
                         break;
@@ -8560,9 +8570,9 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                         if (!boardHalSdMounted()) {
                             showToast("NO MICROSD INSERTED", 1800UL);
                         } else if (s_sasUiInfo.status == SasCardStatus::NO_BIN) {
-                            showToast("NO TECH2.BIN ON SD", 1800UL);
+                            showToast("NO 32 MB CARD ON SD", 1800UL);
                         } else {
-                            openConfirm(UI_CONFIRM_SAS_VIRGIN, UI_ACT_SAS_VIRGIN, "VIRGINIZE TECH2.BIN");
+                            openConfirm(UI_CONFIRM_SAS_VIRGIN, UI_ACT_SAS_VIRGIN, "RESET 68K CARD ACCESS");
                         }
                         break;
                 }
@@ -8623,7 +8633,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                 refreshSasBackupsList();
                 s_sasUiValid = false;
                 g_ui.rowsNeedCheck = true;
-                showToast(ok ? s_sasUiStatus : (s_sasUiStatus[0] ? s_sasUiStatus : "NO SAS ON TECH2.BIN"), 2200UL);
+                showToast(ok ? s_sasUiStatus : (s_sasUiStatus[0] ? s_sasUiStatus : "NO ACCESS ON 68K CARD"), 2200UL);
                 markDirtyAll();
             } else if (s_sasBackups != nullptr && s_sasBackupCount > 0U && (idx - 1) < static_cast<int>(s_sasBackupCount)) {
                 const SasBackupEntry& b = s_sasBackups[idx - 1];
@@ -8641,7 +8651,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                     strncpy(s_sasRestorePendingVin, b.fileName, sizeof(s_sasRestorePendingVin) - 1U);
                     s_sasRestorePendingVin[sizeof(s_sasRestorePendingVin) - 1U] = '\0';
                 }
-                openConfirm(UI_CONFIRM_SAS_RESTORE, UI_ACT_SAS_RESTORE, "LOAD BACKUP TO TECH2.BIN");
+                openConfirm(UI_CONFIRM_SAS_RESTORE, UI_ACT_SAS_RESTORE, "LOAD BACKUP TO 68K CARD");
             }
             break;
         }
@@ -9172,7 +9182,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                 showToast(!ac.touchSounds ? "TOUCH SOUNDS: ON" : "TOUCH SOUNDS: OFF", 1100UL);
             } else if (idx == 3) {
                 audioEngineSet68kCandiAudio(!ac.vm68kAudio, true);
-                showToast(!ac.vm68kAudio ? "GUNK68K & CANDI: ON" : "GUNK68K & CANDI: OFF", 1100UL);
+                showToast(!ac.vm68kAudio ? "GUNK68K RELAY AUDIO: ON" : "GUNK68K RELAY AUDIO: OFF", 1100UL);
             } else if (idx == 4) {
                 audioEngineCycleTheme(+1, true);
                 showToast(audioEngineThemeName(audioEngineGetSettings().theme), 1300UL);
@@ -9618,7 +9628,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                 if (g_ui.debugMode == ICM_DBG_ON_FAKE) {
                     showToast("FAKE MARRIED (DBG)");
                 } else if ((st.statusBits & ICM_TEL_MARRIED_045) == 0U) {
-                    showToast("VIRGIN: MARRY W/ TECH2");
+                    showToast("UNMARRIED: PAIR VIA 68K");
                 } else if (g_ui.virginArmUntilMs == 0U || static_cast<int32_t>(nowMs - g_ui.virginArmUntilMs) >= 0) {
                     g_ui.virginArmUntilMs = nowMs + 2500UL;
                     showToast("TAP AGAIN TO VIRGINIZE");
@@ -9677,6 +9687,16 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                 g_ui.rowsNeedCheck = true;
                 markDirtyAll();
                 showToast(on ? "TECHNICAL HEX VIEW: ON" : "TECHNICAL HEX VIEW: OFF");
+            } else if (idx >= 0 && idx < kMaxMenuRows &&
+                       strcmp(s_cachedRows[idx].label, "Update Dongle Firmware") == 0) {
+                gunkV245TriggerDongleFwUpdate();
+            } else if (idx >= 0 && idx < kMaxMenuRows &&
+                       strcmp(s_cachedRows[idx].label, "Wireless Handheld Update") == 0) {
+                char bmsg[48]{};
+                (void)p4OtaBleServerToggle(bmsg, sizeof(bmsg));
+                g_ui.rowsNeedCheck = true;
+                markDirtyAll();
+                showToast(bmsg[0] ? bmsg : "WIRELESS UPDATE TOGGLED");
             } else if (idx == 4) {
                 pushScreen(SCR_ERR_LOG);
             } else if (idx == 5) {
@@ -12522,7 +12542,7 @@ void drawExtraThemeScreen(StripCanvas& c) {
     drawSliderRow(1U, "ACCENT", bSat, static_cast<int>(g_ui.liveTheme.accentSat));
     drawSliderRow(2U, "BG TINT",bBg,  static_cast<int>(g_ui.liveTheme.bgLevel));
 
-    // 3. Bottom Live Preview + [ STOCK SAAB ] + [ SAVE TO NVS ] (top-left < BACK handles nav)
+    // 3. Bottom Live Preview + [ FACTORY STOCK ] + [ SAVE TO NVS ] (top-left < BACK handles nav)
     if (c.intersectsY(actY, actH)) {
         c.fillRoundRect(10, actY, 138, actH, 5, p.card);
         c.drawRoundRect(10, actY, 138, actH, 5, p.line);
@@ -12535,7 +12555,7 @@ void drawExtraThemeScreen(StripCanvas& c) {
         c.drawString("PREVIEW", 79, actY + 22 + (actH - 27) / 2, &fonts::Font2);
 
         const bool unsaved = !themesEqual(g_ui.liveTheme, g_ui.savedTheme);
-        uiDrawIcmActionBtn(c, 158, actY, 148, actH, "STOCK SAAB", nullptr,
+        uiDrawIcmActionBtn(c, 158, actY, 148, actH, "FACTORY STOCK", nullptr,
                            UI_ACT_STYLE_NEUTRAL, false, p, &g_font24, &fonts::Font2, 6);
         uiDrawIcmActionBtn(c, 316, actY, 154, actH, "SAVE THEME", nullptr,
                            UI_ACT_STYLE_PRIMARY, unsaved, p, &g_font24, &fonts::Font2, 6);
@@ -14113,12 +14133,12 @@ void drawSecurityAccessBanner(StripCanvas& c, const VehicleStateSnapshot& st) {
         c.setClipRect(bx + 13, by + 3, pillX - bx - 18, 28);
         c.setTextDatum(ML_DATUM);
         c.setTextColor(barCol);
-        c.drawString("NO SECURITY ACCESS ON TECH2.BIN", bx + 14, by + 16, &g_font24);
+        c.drawString("NO SECURITY ACCESS ON 32 MB CARD", bx + 14, by + 16, &g_font24);
         c.clearClipRect();
 
         c.drawFastHLine(bx + 13, by + 33, bw - 22, hairline);
 
-        const char* g1 = "Authorize tech2.bin via TIS/GlobalTIS first,";
+        const char* g1 = "Import local security archive or authorized 32 MB card first,";
         const char* g2 = "or load a saved vehicle from Backups.";
         const int innerW = bw - 24;
         const lgfx::IFont* gf = (c.textWidth(g1, &g_font24) <= innerW)
@@ -14937,14 +14957,14 @@ void drawUnifiedConfirmModal(StripCanvas& c, uint32_t nowMs) {
             okStyle = UI_ACT_STYLE_ACCENT;
             break;
         case UI_CONFIRM_SAS_VIRGIN:
-            q       = "Wipe 714-byte SAS sector on tech2.bin?";
+            q       = "Reset 714-byte access sector on 68K card?";
             sub     = "Auto-saves rollback & clears /SECURITY/sec_vault.bin";
             okLbl   = "VIRGINIZE";
             okStyle = UI_ACT_STYLE_DANGER;
             break;
         case UI_CONFIRM_SAS_RESTORE:
-            q       = s_sasRestorePendingVin[0] ? s_sasRestorePendingVin : "Load saved vehicle SAS to tech2.bin?";
-            sub     = "Auto-saves rollback, writes tech2.bin & updates vault";
+            q       = s_sasRestorePendingVin[0] ? s_sasRestorePendingVin : "Load saved vehicle access to 68K card?";
+            sub     = "Auto-saves rollback, updates 68K card & vault";
             okLbl   = "LOAD";
             okStyle = UI_ACT_STYLE_PRIMARY;
             break;
@@ -15617,7 +15637,7 @@ void (*s_shellExitHandler)() = nullptr;
 // espTECH32 > FLASHER screens (UI fragment: shares this anonymous namespace;
 // hooks are declared earlier via flasher/flasher_ui.h)
 #include "flasher/flasher_ui.cpp"
-// espTECH32 > SAAB DIAG screens (UI fragment: shares this anonymous namespace)
+// GUNKDIAG > MODULE DIAGNOSTICS screens (UI fragment: shares this anonymous namespace)
 #include "saab_diag/saab_diag_ui.cpp"
 // espTECH32 > TCM Mod screens (UI fragment: shares this anonymous namespace)
 #include "tcm_mod/tcm_mod_ui.cpp"
@@ -16690,6 +16710,9 @@ void syncUiBusMode(const VehicleStateSnapshot& st, uint32_t nowMs, bool overTemp
             uiPol = 1U; // Passive Stats Submenu (listen-only raw stream)
         }
     }
+    if (!screenSleeping) {
+        gunkV245PollAutoReadCarTick(nowMs);
+    }
     g_dongle.setUiBusPolicy(uiPol, toolExcl);
 
     const bool     awake    = (!screenSleeping || overTempBanner) && !ptOrSafe;
@@ -17339,7 +17362,7 @@ void handleTap(int16_t x, int16_t y, const VehicleStateSnapshot& st) {
         if (!boardHalSdMounted()) {
             showToast(s_secNvsDiag.nvsConfigured ? "INTERNAL NVS READY (NO SD)" : "NO MICROSD INSERTED", 1400UL);
         } else {
-            showToast(s_secVaultStatus.vaultReady ? "VAULT READY" : "NO SAS ON TECH2.BIN", 1400UL);
+            showToast(s_secVaultStatus.vaultReady ? "VAULT READY" : "NO ACCESS ON 68K CARD", 1400UL);
         }
         markDirtyAll();
         return;
@@ -19755,7 +19778,7 @@ void taskUiRender(void* param) {
                 markDirtySubHeader();
             }
         }
-        // espTECH32 > SAAB DIAG: live PID polling, 2-tap arm timers, dirty strips
+        // GUNKDIAG > MODULE DIAGNOSTICS: live PID polling, 2-tap arm timers, dirty strips
         saabDiagUiTick(curFrame().screen, nowMs, rawSt);
         // espTECH32 > TCM Mod: stepper hold-to-repeat, 2s flash hold timer, telemetry dirty strips
         tcmModUiTick(curFrame().screen, nowMs, rawSt);

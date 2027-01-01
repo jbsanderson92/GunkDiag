@@ -1,5 +1,5 @@
 // =============================================================================
-// saab_diag_ui.cpp - espTECH32 > SAAB DIAG touchscreen UI fragment
+// saab_diag_ui.cpp - GUNKDIAG > MODULE DIAGNOSTICS touchscreen UI fragment
 // -----------------------------------------------------------------------------
 // #included inside icm2_ui.cpp's anonymous namespace. All private symbols are
 // prefixed "sdui" to prevent any collision inside icm2_ui.cpp.
@@ -29,7 +29,7 @@ struct SaabDiagUiRuntime {
     int              syncedCfgIdx     = -1;
     uint32_t         bootGuardUntilMs = 0U;
     uint8_t          homeTab          = 0U;   // 0=DIAGNOSTICS, 1=SECURITY / MARRIAGE / KEYS
-    uint8_t          secWizMode       = 0U;   // 0=none, 1=ModMarry, 2=Immo, 3=Keys, 4=Nvm/InCar, 5=BenchReman
+    uint8_t          secWizMode       = 0U;   // 0=none, 1=ModMarry, 2=Immo, 3=Keys, 4=Nvm/InCar
     uint8_t          secModeAtDepth[8]{};
     uint8_t          secArmAction     = 0U;
     uint32_t         secArmUntil      = 0U;
@@ -43,7 +43,7 @@ struct SaabDiagUiRuntime {
     bool             secOptKeepScl    = false;
     bool             secOptKeepVin    = false;
     bool             secShowTechHex   = false;
-    char             titleBuf[36]     = "espTECH32 > SAAB DIAG";
+    char             titleBuf[36]     = "GUNKDIAG > MODULE DIAGNOSTICS";
 };
 
 SaabDiagUiRuntime s_sdui{};
@@ -178,7 +178,7 @@ bool sduiHitRightFootBtn(int16_t x, int16_t y) {
            x >= SDUI_FOOT_X1 && x <= (SDUI_FOOT_X1 + SDUI_FOOT_W);
 }
 
-// Forward declarations for standalone CIM Adjustment / Bench Toolbox UI fragment
+// Forward declarations for standalone CIM Adjustment UI fragment
 const char* sduiSecTitle(ScreenId scr);
 int      sduiSecListTop(ScreenId scr);
 int      sduiSecRowHeight(ScreenId scr);
@@ -271,7 +271,7 @@ const char* saabDiagUiTitle(ScreenId scr) {
 }
 
 // Standalone shell root dispatcher: routes ICM_BOOT_SAAB_DIAG, ICM_BOOT_MARRIAGE, ICM_BOOT_KEYS,
-// and ICM_BOOT_BENCH_REMAN into the single PSRAM-allocated SaabDiagWorkspace with zero flash duplication.
+// into the single PSRAM-allocated SaabDiagWorkspace with zero flash duplication.
 bool saabDiagUiStartRoot(const VehicleStateSnapshot& st) {
     const SaabDiagLaunchRole role = saabDiagUiGetLaunchRole();
     const uint32_t bootNow  = (millis() != 0U) ? millis() : 1U;
@@ -1026,7 +1026,7 @@ void sduiDrawHome(StripCanvas& c, const SaabDiagUiCache& d, uint32_t nowMs) {
             const int ey = SDUI_ERR_CARD_Y;
             const int eh = SDUI_ERR_CARD_H;
             if (d.status.busy) {
-                uiDrawIcmRecessedPanel(c, 10, ey, ICM_LCD_WIDTH - 20, eh, p, "SAAB DIAG SHARD DATABASE",
+                uiDrawIcmRecessedPanel(c, 10, ey, ICM_LCD_WIDTH - 20, eh, p, "MODULE DIAGNOSTIC DATABASE",
                                        COL_AMBER, 7);
                 c.setTextDatum(MC_DATUM);
                 c.setTextColor(COL_AMBER);
@@ -1359,7 +1359,7 @@ void sduiDrawDtcs(StripCanvas& c, const SaabDiagUiCache& d, uint32_t nowMs) {
                     c.setClipRect(textX, cy0, (8 + rowW - 8) - textX, cy1 - cy0);
                     c.setTextDatum(ML_DATUM);
                     c.setTextColor(p.bright);
-                    c.drawString(dtc.desc[0] ? dtc.desc : "Saab Module Diagnostic Trouble Code", textX, ry + 38, &fonts::Font2);
+                    c.drawString(dtc.desc[0] ? dtc.desc : "Module Diagnostic Trouble Code", textX, ry + 38, &fonts::Font2);
                     c.setTextColor(uiSubtleTextCol(p));
                     c.drawString(dtc.symptomStr, textX, ry + 53, &fonts::Font0);
                     c.setClipRect(0, listTop, ICM_LCD_WIDTH, visH);
@@ -1407,10 +1407,10 @@ void sduiDrawIdent1A(StripCanvas& c, const SaabDiagUiCache& d) {
     const char* tags[10] = {
         "DID 0x90 · Chassis / Immobilizer VIN",
         "DID 0x97 · GMW3110 System Name",
-        "DID 0xC1 · Saab Hardware Part Number",
-        "DID 0xCB · Saab End-Model Part Number",
+        "DID 0xC1 · Hardware Part Number",
+        "DID 0xCB · End-Model Part Number",
         "DID 0xC2 · Calibration / SW Module PN",
-        "DID 0xCC · Saab Base Assembly PN",
+        "DID 0xCC · Base Assembly Part Number",
         "DID 0xDB/0xDC · Calibration Alpha",
         "DID 0x99 · Last Flash / Config Date",
         "DID 0x98/0xB4 · Repair Shop / Trace ID",
@@ -1815,7 +1815,7 @@ void saabDiagUiDraw(StripCanvas& c, ScreenId scr, const VehicleStateSnapshot& st
         if (c.intersectsY(SDUI_ERR_CARD_Y, SDUI_ERR_CARD_H)) {
             const UiThemePalette& p = g_ui.pal;
             uiDrawIcmRecessedPanel(c, 10, SDUI_ERR_CARD_Y, ICM_LCD_WIDTH - 20, SDUI_ERR_CARD_H,
-                                   p, "SAAB DIAG MEMORY ERROR", COL_RED, 7);
+                                   p, "DIAGNOSTIC MEMORY ERROR", COL_RED, 7);
             c.setTextDatum(MC_DATUM);
             c.setTextColor(COL_RED);
             c.drawString("PSRAM CACHE ALLOC FAILED", ICM_LCD_WIDTH / 2, SDUI_ERR_CARD_Y + 46, &g_font24);

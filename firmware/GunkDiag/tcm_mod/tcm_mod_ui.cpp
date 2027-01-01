@@ -1651,7 +1651,7 @@ void tmuiDrawFilesTab(StripCanvas& c, const TcmModUiState& u, const TcmModWorksp
                 const bool isLoaded = ws->calLoaded && (strcmp(ws->loadedPath, fe.fullPath) == 0);
 
                 const char* tag = (fe.kind == TCM_FILE_BACKUP_DIR) ? (fe.isGbf ? "BAK GBF" : "BACKUP")
-                                : (fe.kind == TCM_FILE_SPS_IMPORT) ? "SPS CAL"
+                                : (fe.kind == TCM_FILE_SPS_IMPORT) ? "STOCK CAL"
                                 : (fe.isStockProtected             ? (fe.isGbf ? "STK GBF" : "STOCK")
                                                                    : (fe.isGbf ? "MOD GBF" : "MOD BIN"));
                 const uint32_t tagCol = (fe.kind == TCM_FILE_BACKUP_DIR) ? COL_AMBER

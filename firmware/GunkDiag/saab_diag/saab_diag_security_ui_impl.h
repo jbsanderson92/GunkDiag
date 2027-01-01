@@ -187,7 +187,7 @@ int sduiSecItemCount(ScreenId scr, const SaabDiagUiCache* c) {
         case SDUI_CIM_HOME:
             return 5; // 4 plain-English workflow cards + bottom [ EXIT ]
         case SDUI_CIM_MARRIAGE:
-            return 11; // [ < BACK ] + 8 workflows/switches + Tech Hex toggle + [ < BACK ]
+            return 9;  // [ < BACK ] + 6 pairing/VIN/mask workflows + Tech Hex toggle + [ < BACK ]
         case SDUI_CIM_VIN_SYNC:
             return 4 + static_cast<int>(saabDiagVinSyncTargetCount()) + 1;
         case SDUI_CIM_BUS_MODS:
@@ -227,7 +227,7 @@ bool sduiSecIsArmed(uint8_t actionId, uint32_t nowMs) {
 
 // =============================================================================
 // Shared 93LC66A Inspector Renderer (supports both Headerless CIM Adjustment
-// and Headered BENCH TOOLBOX)
+// and Headered Inspector)
 // =============================================================================
 void sduiDraw93Lc66Inspector(StripCanvas& c, const SaabDiagUiCache& d, int topCardY,
                              int listTop, int visH, int rowH, int scrollY, int rowW,
@@ -261,9 +261,7 @@ void sduiDraw93Lc66Inspector(StripCanvas& c, const SaabDiagUiCache& d, int topCa
         c.drawString(l2, 14, topCardY + 34, &fonts::Font2);
         c.setClipRect(14, topCardY + 45, ICM_LCD_WIDTH - 28, 14);
         c.setTextColor(uiSubtleTextCol(p));
-        const char* line3 = headerlessMode
-                                ? (s.inCarReleaseStatus[0] ? s.inCarReleaseStatus : d.status.statusText)
-                                : (s.lastVirginSavedPath[0] ? s.lastVirginSavedPath : d.status.statusText);
+        const char* line3 = d.status.statusText;
         c.drawString(line3, 14, topCardY + 52, &fonts::Font0);
         c.clearClipRect();
     }
@@ -306,10 +304,9 @@ void sduiDraw93Lc66Inspector(StripCanvas& c, const SaabDiagUiCache& d, int topCa
                              b.len, static_cast<unsigned>(b.ee1),
                              b.dualCopy ? "Primary + Mirror CRC16" : "Primary CRC16");
                 } else {
-                    const bool clr = b.clearedOnVirgin && !(b.blockId == 0x0D && s_sdui.secOptKeepScl);
                     snprintf(t, sizeof(t), "Block %02X  %s", b.blockId, b.label);
                     snprintf(sub, sizeof(sub), "Len %u B  |  %s",
-                             b.len, b.dualCopy ? "Dual Redundant Copy" : (clr ? "Single Copy" : "Factory Cal"));
+                             b.len, b.dualCopy ? "Dual Redundant Copy" : "Single Copy");
                 }
                 const bool ok = b.crc1Ok && (!b.dualCopy || b.crc2Ok);
                 snprintf(bdTxt, sizeof(bdTxt), ok ? "CRC OK" : (b.crc1Ok || b.crc2Ok ? "1/2 OK" : "CRC ERR"));
@@ -324,15 +321,13 @@ void sduiDraw93Lc66Inspector(StripCanvas& c, const SaabDiagUiCache& d, int topCa
     }
 
     if (!headerlessMode) {
-        const bool armed = sduiSecIsArmed(30U, nowMs);
         sduiDrawFooterButtons(c, "Back to List", UI_ACT_STYLE_NEUTRAL, false,
-                              armed ? "Confirm Default" : (s.eepXorMasked ? "Save ChipDef" : "Save Virgin"),
-                              armed ? UI_ACT_STYLE_DANGER : UI_ACT_STYLE_SUCCESS, armed);
+                              "CRC Verified", UI_ACT_STYLE_SUCCESS, false);
     }
 }
 
 // =============================================================================
-// Headerless CIM Adjustment & BENCH TOOLBOX Renderer
+// Headerless CIM Adjustment Renderer
 // =============================================================================
 void sduiDrawTopStatusBanner(StripCanvas& c, int y, int h, const char* line1, const char* line2,
                              uint32_t borderCol, const char* optPill = nullptr, uint32_t pillCol = 0U) {
@@ -432,7 +427,7 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
         return;
     }
 
-    // ---- Card 1: 1. Module Marriage & Divorce -------------------------------
+    // ---- Card 1: 1. Module Marriage & Pairing -------------------------------
     if (s_sdui.secWizMode == SDUI_CIM_MARRIAGE) {
         char l1[76], l2[76];
         if (s.immoProbed) {
@@ -443,8 +438,7 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
             snprintf(l1, sizeof(l1), "Chassis VIN: %s",
                      s.chassisVin[0] ? s.chassisVin : (d.status.detectedVin[0] ? d.status.detectedVin : "Tap Check Status"));
         }
-        const char* latestLog = s.inCarReleaseStatus[0] ? s.inCarReleaseStatus
-                              : (s.immoStepLog[3][0] ? s.immoStepLog[3] : d.status.statusText);
+        const char* latestLog = s.immoStepLog[3][0] ? s.immoStepLog[3] : d.status.statusText;
         snprintf(l2, sizeof(l2), "%s", latestLog[0] ? latestLog : "Turn ignition ON (engine OFF) before pairing");
         sduiDrawTopStatusBanner(c, UI_CONTENT_TOP + 1, 44, l1, l2,
                                 d.status.busy ? COL_AMBER : p.primary,
@@ -464,16 +458,7 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                     sduiDrawBackOrExitRow(c, ry, rowW, rowH, sel, false, listTop, listTop + visH);
                     continue;
                 }
-                if (i == 8) {
-                    uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
-                                     "Keep Factory SCL Paired on Divorce",
-                                     "Leave physical column lock married during CIM divorce",
-                                     &g_font24, &fonts::Font2,
-                                     s_sdui.secOptKeepScl ? "ON" : "OFF",
-                                     0U, 0U, 0U, false, 0U, listTop, listTop + visH);
-                    continue;
-                }
-                if (i == 9) {
+                if (i == 7) {
                     uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
                                      "Show Technical Hex Details",
                                      "Reveal GMLAN DIDs & service codes",
@@ -527,13 +512,6 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                                     : "For working physical SCL only — Card 3 deletes SCL";
                     badge = armed ? "TAP CONFIRM" : "PAIR SCL";
                     bdC   = armed ? COL_RED : p.primary;
-                } else if (i == 7) {
-                    const bool armed = sduiSecIsArmed(31U, nowMs);
-                    title = "In-Car CIM Divorce / Release";
-                    sub   = showHex ? "544B NVS snapshot -> 93LC66A RAM applet divorce & 24/24 CRC"
-                                    : "Saves 544B NVS snapshot, then divorces 93LC66A via RAM applet";
-                    badge = armed ? "TAP CONFIRM" : "DIVORCE";
-                    bdC   = armed ? COL_RED : COL_AMBER;
                 }
 
                 uiDrawIcmCardRow(c, 8, ry + 2, rowW, rowH - 4, p, g_ux.borderStyle, sel,
@@ -1170,7 +1148,7 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
         const char* l1 = s.eepLoaded
                              ? "Live 93LC66A (512B + 32B XOR) Loaded in PSRAM"
                              : "Park on level ground with front wheels straight ahead (0 deg)";
-        const char* l2 = s.inCarReleaseStatus[0] ? s.inCarReleaseStatus : d.status.statusText;
+        const char* l2 = d.status.statusText;
         const uint32_t bCol = d.status.busy ? COL_AMBER : (s.eepLoaded ? COL_EMERALD : p.primary);
         const char* pill = s.nvsSnapshotValid ? "NVS 544B" : (s.eepLoaded ? "PSRAM OK" : "READY");
         sduiDrawTopStatusBanner(c, UI_CONTENT_TOP + 1, 48, l1, l2, bCol, pill, bCol);
@@ -1288,7 +1266,7 @@ void sduiSecActivateRowWithTapX(ScreenId scr, const VehicleStateSnapshot& st, in
         return;
     }
 
-    // ---- Card 1: 1. Module Marriage & Divorce -------------------------------
+    // ---- Card 1: 1. Module Marriage & Pairing -------------------------------
     if (s_sdui.secWizMode == SDUI_CIM_MARRIAGE) {
         if (sel == 0 || sel == (cnt - 1)) {
             sduiCimPopView();
@@ -1339,17 +1317,6 @@ void sduiSecActivateRowWithTapX(ScreenId scr, const VehicleStateSnapshot& st, in
                 sduiSecArm(14U, "TAP AGAIN TO PAIR FACTORY SCL");
             }
         } else if (sel == 7) {
-            if (sduiSecIsArmed(31U, nowMs)) {
-                s_sdui.secArmAction = 0U;
-                saabDiagRequestInCarCimRelease(s_sdui.secOptKeepScl);
-                showToast("BACKING UP & RELEASING CIM...");
-            } else {
-                sduiSecArm(31U, "TAP AGAIN TO DIVORCE CIM");
-            }
-        } else if (sel == 8) {
-            s_sdui.secOptKeepScl = !s_sdui.secOptKeepScl;
-            markDirtyBody();
-        } else if (sel == 9) {
             s_sdui.secShowTechHex = !s_sdui.secShowTechHex;
             markDirtyBody();
         }

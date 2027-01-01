@@ -1036,7 +1036,7 @@ bool checkInterlocksForFlash(bool requireLiveIdentMatch, char* reasonOut, size_t
     String secStatus;
     if (!flasherSecurityProviderAvailable("0x032F", secStatus)) {
         copyStr(reasonOut, reasonCap,
-                secStatus.length() > 0 ? secStatus.c_str() : "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN");
+                secStatus.length() > 0 ? secStatus.c_str() : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD");
         return false;
     }
 
@@ -1940,7 +1940,7 @@ bool tcmModScanFiles() {
                                         e.isGbf            = false;
                                         e.isStockProtected = true;
                                         e.sizeBytes        = TCM_AW55_CAL_SIZE;
-                                        snprintf(e.displayName, sizeof(e.displayName), "SPS:%s", cbn);
+                                        snprintf(e.displayName, sizeof(e.displayName), "CAL:%s", cbn);
                                         snprintf(e.fullPath, sizeof(e.fullPath), "%s/%s", subPath, cbn);
                                     }
                                 }

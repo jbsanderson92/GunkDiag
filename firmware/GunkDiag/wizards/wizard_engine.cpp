@@ -13,6 +13,7 @@
 #include "../sd_logger.h"
 #include "../sec_vault.h"
 #include "../backup_store.h"
+#include "../gunk_v245_handheld.h"
 #include "../powerloss_recovery.h"
 #include "../usb_slcan_cli.h"
 #include "../wis/wis_mode.h"
@@ -78,7 +79,11 @@ static const WizardRecipeDef kRecipes[WIZ_RCP_COUNT] = {
       kGateWriteSec, 10700, WIZ_UI_STANDARD,
       "CIM", "CIM Column Integration Module", "0x245",
       "Turn Ignition OFF, install target CIM, turn Ignition ON", "Keep working transponder key in ISM & wheels centered",
+#if GUNKDIAG_PRIVATE_REMAN
       2, { "Add / Marry Replacement CIM", "In-Car Backup & Release CIM", nullptr, nullptr, nullptr } },
+#else
+      1, { "Add / Marry Replacement CIM", nullptr, nullptr, nullptr, nullptr } },
+#endif
 
     { WIZ_RCP_9440_ISM_SCL, WIZ_HUB_ADD_REMOVE, WIZ_PLAT_9440, 2003, 2014,
       kGateWriteSec, 10700, WIZ_UI_STANDARD,
@@ -621,9 +626,11 @@ void taskWizardWorker(void* param) {
             }
         }
     } else if (job == WJOB_STEP2_READ_BACKUP) {
+        (void)g_dongle.setDiagLock(true, true);
         const bool ok = is9440Recipe(localView.recipeId)
                             ? wizardExec9440ReadAndBackup(localView.recipeId, localView.selectedOption, localView, kWorkerOps)
                             : wizardExecKlineReadAndBackup(localView.recipeId, localView.selectedOption, localView, kWorkerOps);
+        (void)g_dongle.setDiagLock(false, false);
         localView.readDone = true;
         localView.readOk   = ok;
     } else if (job == WJOB_STEP4_TRANSACTION || job == WJOB_STEP4_RESTORE_BACKUP) {
@@ -730,18 +737,20 @@ void updateLiveGatesLocked(const VehicleStateSnapshot& st) {
     const uint16_t effRpm  = (st.rpm > 0U) ? st.rpm : ls.liveRpm;
     const uint16_t effMv   = (st.batteryMv > 0U) ? st.batteryMv : ls.vbatMv;
     const uint16_t effSpd  = (st.speedKph10 > 0U) ? st.speedKph10 : ls.liveSpeedKph10;
-    const bool     effIgn  = (st.ign060Word != 0U) || ls.ignKeyOn || st.pbusOk || ls.pbusActive || (effMv >= 10700U && ls.protoReady);
+    const bool     linkOk  = (ls.usbAttached || ls.bleConnected) && ls.protoReady;
+    const bool     carProf = gunkV245HasLoadedCarProfile() || s_ctxFromBus;
+    const bool     effIgn  = linkOk && (effMv >= 10500U) &&
+                             ((st.ign060Word != 0U) || ls.ignKeyOn || st.pbusOk || ls.pbusActive);
 
-    const bool pureBench = (!liveBus && !ls.ecmTrafficSeen && effRpm == 0U && effSpd == 0U && effMv < 6000U);
-    if (!pureBench) {
-        v.benchSimOverride = false;
-    }
+    // Desk / unplugged override permanently disabled so wizards NEVER advance without a live car!
+    v.benchSimOverride = false;
 
-    v.gateIgnOk  = !(r.gateMask & WIZ_REQ_IGN_ON)    || effIgn || v.benchSimOverride;
+    const uint16_t reqMv = (r.minMv >= 10500U) ? r.minMv : 10500U;
+    v.gateIgnOk  = linkOk && liveBus && carProf && (!(r.gateMask & WIZ_REQ_IGN_ON) || effIgn);
     v.gateRpmOk  = !(r.gateMask & WIZ_REQ_ENG_OFF)   || (effRpm <= 50U);
     v.gateParkOk = !(r.gateMask & WIZ_REQ_PARK)      || (effSpd <= 5U);
-    v.gateVbatOk = !(r.gateMask & WIZ_REQ_VBAT)      || (r.minMv == 0U) || (effMv >= r.minMv) || v.benchSimOverride;
-    v.gateAtfOk  = !(r.gateMask & WIZ_REQ_ATF_65_95) || ((st.atfC >= 65 && st.atfC <= 95) || v.benchSimOverride);
+    v.gateVbatOk = linkOk && (effMv >= reqMv);
+    v.gateAtfOk  = !(r.gateMask & WIZ_REQ_ATF_65_95) || (st.atfC >= 65 && st.atfC <= 95);
     v.gateSecOk  = !(r.gateMask & WIZ_REQ_SEC_VAULT) || secVaultEnsureLoaded(nullptr, 0U);
 
     v.allGatesPass = v.gateIgnOk && v.gateRpmOk && v.gateParkOk && v.gateVbatOk && v.gateAtfOk && v.gateSecOk;
@@ -1109,25 +1118,35 @@ void wizardStepNext(const VehicleStateSnapshot& st) {
                     if (v.allGatesPass) {
                         v.step     = WIZ_STEP_2_READ_BAK;
                         v.readDone = false;
+                        v.readOk   = false;
                         nextStep   = v.step;
                         triggerJob = true;
                         job        = WJOB_STEP2_READ_BACKUP;
                     } else {
                         snprintf(v.statusBanner, sizeof(v.statusBanner),
-                                 "Waiting for required [PASS] pre-flight interlocks...");
+                                 "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
                     }
                     break;
 
                 case WIZ_STEP_2_READ_BAK:
-                    if (v.readDone) {
+                    if (v.readDone && v.readOk) {
                         v.step   = WIZ_STEP_3_PROMPT;
                         nextStep = v.step;
                         const WizardRecipeDef& r = wizardGetRecipe(v.recipeId);
                         snprintf(v.statusBanner, sizeof(v.statusBanner), "%s", r.physPrompt1);
+                    } else if (v.readDone && !v.readOk) {
+                        snprintf(v.statusBanner, sizeof(v.statusBanner),
+                                 "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
                     }
                     break;
 
-                case WIZ_STEP_3_PROMPT:
+                case WIZ_STEP_3_PROMPT: {
+                    char gateReason[64]{};
+                    if (!v.allGatesPass || !gunkV245CheckLiveCarUiPreGate(false, gateReason, sizeof(gateReason))) {
+                        snprintf(v.statusBanner, sizeof(v.statusBanner), "%s",
+                                 gateReason[0] ? gateReason : "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
+                        break;
+                    }
                     // Release any live actuator before advancing to transaction/summary
                     v.step    = WIZ_STEP_4_TRANSACT;
                     v.txDone  = false;
@@ -1140,6 +1159,7 @@ void wizardStepNext(const VehicleStateSnapshot& st) {
                     triggerJob = true;
                     job        = WJOB_STEP4_TRANSACTION;
                     break;
+                }
 
                 case WIZ_STEP_4_TRANSACT:
                     if (v.txDone && v.txOk) {
@@ -1230,12 +1250,10 @@ void wizardToggleBenchOverride() {
     if (!s_ws) return;
     ensureMux();
     if (xSemaphoreTake(s_wizMux, pdMS_TO_TICKS(40)) == pdTRUE) {
-        if (s_ws && !s_ws->view.workerBusy) {
-            GunkDongLiveState ls{};
-            g_dongle.getLiveState(ls);
-            if (!ls.ecmTrafficSeen && ls.liveRpm == 0U) {
-                s_ws->view.benchSimOverride = !s_ws->view.benchSimOverride;
-            }
+        if (s_ws) {
+            s_ws->view.benchSimOverride = false;
+            snprintf(s_ws->view.statusBanner, sizeof(s_ws->view.statusBanner),
+                     "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
         }
         xSemaphoreGive(s_wizMux);
     }

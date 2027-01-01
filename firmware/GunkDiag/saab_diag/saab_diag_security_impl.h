@@ -1,5 +1,5 @@
 // =============================================================================
-// saab_diag_security_impl.h - Tech-2-Free Marriage, Keys, In-Car Release & Reman
+// saab_diag_security_impl.h - Guided Module Marriage, Keys & 93LC66A Safety Backup
 // =============================================================================
 
 // ---- Target ECUs for 1-Tap "Sync Chassis VIN ($3B 90)" ----------------------
@@ -284,7 +284,7 @@ bool secUnlockModule(const char* moduleId,
         char vErr[72] = "";
         if (!secVaultCalcSeedKey(seed16, algo, key16, vErr, sizeof(vErr))) {
             outNrc = 0x33U;
-            const char* msg = vErr[0] ? vErr : "OPEN SECURITY ACCESS WITH AUTHORIZED TECH2.BIN";
+            const char* msg = vErr[0] ? vErr : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD";
             secPushImmoLog(msg);
             xSemaphoreTake(g_stateMux, portMAX_DELAY);
             setStatusLocked(false, msg);
@@ -746,7 +746,6 @@ void secSyncViewFromPsramNvmLocked(const CimNvmPsramSession& nvm, const char* so
         dst.dualCopy        = src.has_mirror;
         dst.crc1Ok          = src.prim_crc_ok || src.bypasses_boot_crc;
         dst.crc2Ok          = src.has_mirror ? src.mirr_crc_ok : dst.crc1Ok;
-        dst.clearedOnVirgin = false;
         dst.storedCrc1      = src.prim_stored_crc;
         dst.calcCrc1        = src.prim_calc_crc;
         dst.storedCrc2      = src.mirr_stored_crc;
@@ -842,9 +841,6 @@ void secSyncViewFromPsramNvmLocked(const CimNvmPsramSession& nvm, const char* so
     }
     pw.nvmEditSclEn       = sclNonZero;
     pw.nvmEditHealCrc     = (nvm.val.healthy_slots < CIM_NVM_MANAGED_SLOT_COUNT) || (nvm.val.valid_crc_copies < 24U);
-    pw.nvmEditVirginReset = false;
-    pw.nvmEditKeepVin     = true;
-    pw.nvmEditKeepScl     = sclNonZero;
     bumpStateSeqLocked();
 }
 
@@ -901,18 +897,6 @@ void secStageCimNvmAdjustmentLocked(uint8_t fieldId, int deltaOrVal) {
             break;
         case SD_CIM_NVM_HEAL_MIRRORS:
             pw.nvmEditHealCrc = !pw.nvmEditHealCrc;
-            pw.nvmEditDirty   = true;
-            break;
-        case SD_CIM_NVM_VIRGIN_RESET:
-            pw.nvmEditVirginReset = !pw.nvmEditVirginReset;
-            pw.nvmEditDirty       = true;
-            break;
-        case SD_CIM_NVM_KEEP_VIN:
-            pw.nvmEditKeepVin = !pw.nvmEditKeepVin;
-            pw.nvmEditDirty   = true;
-            break;
-        case SD_CIM_NVM_KEEP_SCL:
-            pw.nvmEditKeepScl = !pw.nvmEditKeepScl;
             pw.nvmEditDirty   = true;
             break;
         default:
@@ -1257,10 +1241,7 @@ bool secCimAppletCommitPsramNvm(CimNvmPsramSession& nvm,
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
     g_ws->sec.nvmLastChangedBytes = outChangedBytes;
-    snprintf(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus),
-             "COMMITTED %u B TO 93LC66A (16/16 SLOTS OK)",
-             static_cast<unsigned>(outChangedBytes));
-    bumpStateSeqLocked();
+        bumpStateSeqLocked();
     xSemaphoreGive(g_stateMux);
 
     if (outMsg && outCap) {
@@ -2476,7 +2457,7 @@ void handleSecSyncKeysToT8InWorker() {
 }
 
 // =============================================================================
-// Workflow 4: Shared 93LC66A Codec, In-Car Backup/Release & Bench Reman
+// Workflow 4: Shared 93LC66A Codec & Safety Backup Verification
 // =============================================================================
 void secApplyCodecReportToView(const Cim93Lc66::Report& rep, const char* fileName) {
     SaabDiagSecurityView& s = g_ws->sec;
@@ -2502,7 +2483,6 @@ void secApplyCodecReportToView(const Cim93Lc66::Report& rep, const char* fileNam
         dst.dualCopy        = src.dualCopy;
         dst.crc1Ok          = src.crc1Ok;
         dst.crc2Ok          = src.crc2Ok;
-        dst.clearedOnVirgin = src.clearedOnDefault;
         dst.storedCrc1      = src.storedCrc1;
         dst.calcCrc1        = src.calcCrc1;
         dst.storedCrc2      = src.storedCrc2;
@@ -2870,7 +2850,6 @@ void handleSecCimAppletRollbackNvsInWorker() {
     }
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
     setStatusLocked(false, msg);
     xSemaphoreGive(g_stateMux);
 }
@@ -2879,59 +2858,6 @@ void handleSecDumpCimShadow23InWorker() {
     handleSecCimAppletReadNvmInWorker();
 }
 
-void handleSecInCarReleaseInWorker(bool keepScl) {
-    char msg[64] = {0};
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "IN-CAR DIVORCE: WIRED USB-C + 3-PT CHECK...");
-    xSemaphoreGive(g_stateMux);
-
-    if (!secVerifyInCarCimKeyAuth(msg, sizeof(msg))) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-        setStatusLocked(false, msg);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "READING LIVE 93LC66A TO PSRAM...");
-    xSemaphoreGive(g_stateMux);
-
-    if (!secCimAppletReadNvmToPsram(msg, sizeof(msg))) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-        setStatusLocked(false, msg);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-
-    CimNvmPsramSession* nvm = secEnsureCimNvmPsram();
-    uint8_t provisioned512[CIM_EEPROM_TOTAL_BYTES]{};
-    if (!Cim93Lc66::provisionDefaultImage(nvm->baselineUnmasked512, provisioned512, false, keepScl)) {
-        sdCopyStr(msg, sizeof(msg), "PSRAM DIVORCE CRC RECALC FAILED!");
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-        setStatusLocked(false, msg);
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-    memcpy(nvm->editUnmasked512, provisioned512, CIM_EEPROM_TOTAL_BYTES);
-
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    setStatusLocked(true, "SAVING NVS SNAPSHOT & DIVORCING 93LC66A...");
-    xSemaphoreGive(g_stateMux);
-
-    uint16_t changed = 0U;
-    if (secCimAppletCommitPsramNvm(*nvm, true, changed, msg, sizeof(msg))) {
-        snprintf(msg, sizeof(msg), "CIM RELEASED OK (0 KEYS, %uB WR, NVS SAVED)",
-                 static_cast<unsigned>(changed));
-    }
-
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    sdCopyStr(g_ws->sec.inCarReleaseStatus, sizeof(g_ws->sec.inCarReleaseStatus), msg);
-    setStatusLocked(false, msg);
-    xSemaphoreGive(g_stateMux);
-}
 
 // =============================================================================
 // Phase 3: Option 3 — 4-Step In-PSRAM Guided Firmware Wizard (Zero SD Files)
@@ -3141,8 +3067,8 @@ void handleCimFwWizStep2SmartInWorker(bool forceFullRead) {
     g_ws->sec.pageWiz.opRunning = false;
     g_ws->sec.pageWiz.opDone    = true;
     g_ws->sec.pageWiz.opSuccess = false;
-    secPageWizPushLogLocked("Use APPS -> Gunk Modules with local SPS .zip on MicroSD.");
-    setStatusLocked(false, "USE GUNK MODULES WITH LOCAL SPS .ZIP");
+    secPageWizPushLogLocked("Use Module Upgrades & Options (onboard .gpack or local .zip).");
+    setStatusLocked(false, "USE MODULE UPGRADES & OPTIONS");
     xSemaphoreGive(g_stateMux);
 }
 
@@ -3256,7 +3182,7 @@ void handleCimFwWizStep4FlashInWorker() {
     g_ws->sec.pageWiz.opDone        = true;
     g_ws->sec.pageWiz.opSuccess     = false;
     secPageWizPushLogLocked("Use APPS -> Gunk Modules with local 02_MOD749 .gbf on MicroSD.");
-    setStatusLocked(false, "USE GUNK MODULES WITH LOCAL SPS .ZIP");
+    setStatusLocked(false, "USE MODULE UPGRADES & OPTIONS");
     xSemaphoreGive(g_stateMux);
 }
 
@@ -3355,14 +3281,15 @@ void handleCimWizPreflightInWorker(bool withAutoEep) {
     }
 
     const bool motionBlocked = (snap.rpm > 0U) || (snap.speedKph10 > 0U);
-    const bool vbatLow       = (vbatMv > 0U && vbatMv < 10700U);
-    if (!linkReady || motionBlocked || vbatLow) {
+    const bool unpluggedDesk = (vbatMv < 6000U) || !gunkV245HasLoadedCarProfile();
+    const bool vbatLow       = (vbatMv < 10700U);
+    if (!linkReady || motionBlocked || unpluggedDesk || vbatLow) {
         xSemaphoreTake(g_stateMux, portMAX_DELAY);
         SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
         pw.pfStepState[0] = 3U;
-        if (!linkReady) {
+        if (!linkReady || unpluggedDesk) {
             sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]),
-                      linkErr[0] ? linkErr : "CONNECT GUNKDONG USB-C");
+                      "CONNECT TO VEHICLE OBD PORT & TURN KEY ON");
         } else if (motionBlocked) {
             sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Stop engine & vehicle (0 RPM / 0 km/h)");
         } else {
@@ -3382,17 +3309,13 @@ void handleCimWizPreflightInWorker(bool withAutoEep) {
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
     {
         SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
-        pw.pfIsBle        = false;
+        pw.pfIsBle        = g_dongle.isBleLinkActive();
         pw.pfVbatMv       = vbatMv;
         pw.pfStepState[0] = 2U;
-        if (vbatMv > 0U) {
-            snprintf(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "USB-C · %.2fV OK",
-                     vbatMv / 1000.0f);
-        } else {
-            sdCopyStr(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "USB-C · Desk Supply Ready");
-        }
+        snprintf(pw.pfStepDetail[0], sizeof(pw.pfStepDetail[0]), "Vehicle OBD · %.2fV OK",
+                 vbatMv / 1000.0f);
         pw.pfStepState[1] = 1U;
-        sdCopyStr(pw.pfStepDetail[1], sizeof(pw.pfStepDetail[1]), "Checking 0x060 ISM & CIM 0x245...");
+        sdCopyStr(pw.pfStepDetail[1], sizeof(pw.pfStepDetail[1]), "Checking Ignition Switch & Steering Unit...");
         bumpStateSeqLocked();
     }
     xSemaphoreGive(g_stateMux);
@@ -3670,37 +3593,22 @@ void handleCimLiveEepCommitInWorker() {
 
     // Apply staged data-neutral edits to copy of baselineUnmasked512
     memcpy(nvm->editUnmasked512, nvm->baselineUnmasked512, CIM_EEPROM_TOTAL_BYTES);
-    if (editSnap.nvmEditVirginReset) {
-        uint8_t prov[CIM_EEPROM_TOTAL_BYTES]{};
-        if (!Cim93Lc66::provisionDefaultImage(nvm->baselineUnmasked512, prov,
-                                              editSnap.nvmEditKeepVin, editSnap.nvmEditKeepScl)) {
-            xSemaphoreTake(g_stateMux, portMAX_DELAY);
-            g_ws->sec.pageWiz.opRunning = false;
-            g_ws->sec.pageWiz.opDone    = true;
-            g_ws->sec.pageWiz.opSuccess = false;
-            secPageWizPushLogLocked("ABORTED: Default image CRC builder failed");
-            xSemaphoreGive(g_stateMux);
-            return;
-        }
-        memcpy(nvm->editUnmasked512, prov, CIM_EEPROM_TOTAL_BYTES);
-    } else {
-        uint8_t r04[CIM_EE_REC_04_PAYLOAD_LEN]{};
-        if (cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04), nullptr)) {
-            memcpy(r04, editSnap.nvmEditPin4, 4U);
-            (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04));
-        }
-        uint8_t r13[CIM_EE_REC_13_PAYLOAD_LEN]{};
-        if (cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13), nullptr)) {
-            r13[0] = editSnap.nvmEdit4C;
-            r13[1] = editSnap.nvmEdit4B;
-            r13[2] = editSnap.nvmEdit4A;
-            (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13));
-        }
-        if (!editSnap.nvmEditSclEn) {
-            uint8_t r0D[CIM_EE_REC_0D_PAYLOAD_LEN]{};
-            memset(r0D, 0, sizeof(r0D));
-            (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_0D, r0D, sizeof(r0D));
-        }
+    uint8_t r04[CIM_EE_REC_04_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04), nullptr)) {
+        memcpy(r04, editSnap.nvmEditPin4, 4U);
+        (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_04, r04, sizeof(r04));
+    }
+    uint8_t r13[CIM_EE_REC_13_PAYLOAD_LEN]{};
+    if (cim_nvm_read_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13), nullptr)) {
+        r13[0] = editSnap.nvmEdit4C;
+        r13[1] = editSnap.nvmEdit4B;
+        r13[2] = editSnap.nvmEdit4A;
+        (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_13, r13, sizeof(r13));
+    }
+    if (!editSnap.nvmEditSclEn) {
+        uint8_t r0D[CIM_EE_REC_0D_PAYLOAD_LEN]{};
+        memset(r0D, 0, sizeof(r0D));
+        (void)cim_nvm_write_record(nvm->editUnmasked512, CIM_NVM_REC_ID_0D, r0D, sizeof(r0D));
     }
 
     xSemaphoreTake(g_stateMux, portMAX_DELAY);
@@ -3801,10 +3709,6 @@ void handleCimServiceExecInWorker(uint8_t svcKind, uint32_t maskArg, const uint8
             handleSecMarryVirginCimInWorker(boolFlag, m4A, m4B, m4C);
             break;
         }
-        case SD_CIM_SVC_DIVORCE_CIM:
-            secPageWizPushLogFmt("Divorcing / releasing installed CIM (Keep SCL=%s)...", boolFlag ? "YES" : "NO");
-            handleSecInCarReleaseInWorker(boolFlag);
-            break;
         case SD_CIM_SVC_PAIR_SCL:
             secPageWizPushLogFmt("Pairing Steering Column Lock (SCL)...");
             handleSecCimSclPairInWorker(true);
@@ -4073,76 +3977,4 @@ void handleCimRestoreExecInWorker(const char* path, bool isFlash179k) {
     xSemaphoreGive(g_stateMux);
 }
 
-void handleSecProvisionSdEepromInWorker(bool keepVin, bool keepScl) {
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (!g_ws->secEepActiveLoaded) {
-        setStatusLocked(false, "NO 93LC66 BIN LOADED");
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-    const bool wasSwapped = g_ws->sec.eepWordSwapped;
-    const bool wasXor     = g_ws->sec.eepXorMasked;
-    char srcName[40];
-    sdCopyStr(srcName, sizeof(srcName), g_ws->sec.loadedEepName);
-    setStatusLocked(true, "PROVISIONING FACTORY DEFAULT...");
-    xSemaphoreGive(g_stateMux);
-
-    if (!Cim93Lc66::provisionDefaultImage(g_ws->secEepPlain, g_ws->secEepOut, keepVin, keepScl)) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
-        setStatusLocked(false, "PROVISION CRC VERIFY FAILED!");
-        xSemaphoreGive(g_stateMux);
-        return;
-    }
-
-    char stem[28];
-    sdCopyStr(stem, sizeof(stem), srcName);
-    size_t slen = strlen(stem);
-    if (slen > 4U && strcasecmp(stem + slen - 4U, ".bin") == 0) stem[slen - 4U] = '\0';
-    slen = strlen(stem);
-    if (slen > 7U && strcasecmp(stem + slen - 7U, "_VIRGIN") == 0) stem[slen - 7U] = '\0';
-    else if (slen > 13U && strcasecmp(stem + slen - 13U, "_CHIP_DEFAULT") == 0) stem[slen - 13U] = '\0';
-    else if (slen > 14U && strcasecmp(stem + slen - 14U, "_PLAIN_DEFAULT") == 0) stem[slen - 14U] = '\0';
-
-    char outName[40];
-    char outPath[72];
-    bool ok = false;
-
-    // Save plaintext default copy (and chip-masked copy when source was XOR-32 masked)
-    if (wasXor) {
-        char plainName[40], plainPath[72];
-        snprintf(plainName, sizeof(plainName), "%.21s_PLAIN_DEFAULT.bin", stem);
-        snprintf(plainPath, sizeof(plainPath), "/CIM_EEPROM/%s", plainName);
-        (void)secWriteAndVerifySd512(plainPath, g_ws->secEepOut, g_ws->secEepVerify);
-
-        Cim93Lc66::encodeForChip(g_ws->secEepOut, g_ws->secEepRaw, true, g_ws->secKey32, wasSwapped);
-        snprintf(outName, sizeof(outName), "%.22s_CHIP_DEFAULT.bin", stem);
-        snprintf(outPath, sizeof(outPath), "/CIM_EEPROM/%s", outName);
-        ok = secWriteAndVerifySd512(outPath, g_ws->secEepRaw, g_ws->secEepVerify);
-    } else {
-        Cim93Lc66::encodeForChip(g_ws->secEepOut, g_ws->secEepRaw, false, nullptr, wasSwapped);
-        snprintf(outName, sizeof(outName), "%.27s_VIRGIN.bin", stem);
-        snprintf(outPath, sizeof(outPath), "/CIM_EEPROM/%s", outName);
-        ok = secWriteAndVerifySd512(outPath, g_ws->secEepRaw, g_ws->secEepVerify);
-    }
-
-    memcpy(g_ws->secEepPlain, g_ws->secEepOut, 512U);
-    Cim93Lc66::Report rep{};
-    (void)Cim93Lc66::inspectAndDecode(g_ws->secEepPlain, g_ws->secEepOut, g_ws->secEepVerify, rep);
-    rep.isXorMasked = wasXor;
-    rep.isWordSwapped = wasSwapped;
-    memcpy(rep.key32, g_ws->secKey32, 32U);
-
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (ok) {
-        sdCopyStr(g_ws->sec.lastVirginSavedPath, sizeof(g_ws->sec.lastVirginSavedPath), outPath);
-        sdCopyStr(g_ws->secLoadedPath, sizeof(g_ws->secLoadedPath), outPath);
-        secApplyCodecReportToView(rep, outName);
-        char msg[64];
-        snprintf(msg, sizeof(msg), "SAVED %s (24/24 CRC, 0K)", wasXor ? "CHIP_DEFAULT" : "VIRGIN");
-        setStatusLocked(false, msg);
-    } else {
-        setStatusLocked(false, "SD SAVE/VERIFY FAILED!");
-    }
-    xSemaphoreGive(g_stateMux);
-}
 
