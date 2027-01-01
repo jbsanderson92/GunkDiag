@@ -22,7 +22,7 @@
 
 /* Editable UI display labels isolated in one place */
 #ifndef CIM_UI_APP_TITLE
-#define CIM_UI_APP_TITLE          "CIM & Keys"
+#define CIM_UI_APP_TITLE          "CIM Adjustments"
 #endif
 #ifndef CIM_UI_OPT3_MENU_LABEL
 #define CIM_UI_OPT3_MENU_LABEL    "CIM Firmware Patch"

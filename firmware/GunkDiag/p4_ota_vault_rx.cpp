@@ -300,6 +300,15 @@ void p4PushAbort() {
   setLastMsg("aborted");
 }
 
+bool p4PushPurgeSpiffsGpack() {
+  if (s_p4.active) p4PushAbort();
+  if (!backupStoreEnsureSpiffs()) return false;
+  if (SPIFFS.exists(kSpiffsGpackTmpPath)) (void)SPIFFS.remove(kSpiffsGpackTmpPath);
+  if (SPIFFS.exists(kSpiffsGpackPath))    (void)SPIFFS.remove(kSpiffsGpackPath);
+  gunkV245ReloadOnboardGpack();
+  return !SPIFFS.exists(kSpiffsGpackPath);
+}
+
 bool p4PushBegin(P4PushTarget target,
                  uint32_t totalBytes,
                  uint32_t expectedCrc32,

@@ -1221,6 +1221,16 @@ void handleLine(const char* s, size_t len, char term) {
             gunkdongBleClientSetHandheldBleEnabled(false);
             gunkdongBleClientDisconnect();
             Serial.println("[HIL_BLE_PAUSE] paused=1");
+        } else if (strcasecmp(sub, "gpack_purge_spiffs") == 0) {
+            const bool removed = p4PushPurgeSpiffsGpack();
+            GunkOnboardGpackDiag gd{};
+            const bool ok = gunkV245QueryOnboardGpackDiag(gd, /*verifyPoolSha256=*/true);
+            Serial.printf("[HIL_GPACK_PURGE] purged=%d ok=%d source=%s cals=%u bytes=%lu\n",
+                          removed ? 1 : 0,
+                          ok ? 1 : 0,
+                          gd.source,
+                          static_cast<unsigned>(gd.cal_count),
+                          static_cast<unsigned long>(gd.total_bytes));
         } else if (strcasecmp(sub, "gpack_status") == 0) {
             GunkOnboardGpackDiag gd{};
             const bool ok = gunkV245QueryOnboardGpackDiag(gd, /*verifyPoolSha256=*/true);

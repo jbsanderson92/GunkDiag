@@ -72,6 +72,7 @@ bool p4PushCommit(bool noReboot,
                   size_t msgCap);
 
 void p4PushAbort();
+bool p4PushPurgeSpiffsGpack();
 
 // Base64 & hex helpers for USB-C CLI (`p4push`) and HTTP query params
 bool   p4PushParseHexBytes(const char *hex, uint8_t *out, size_t wantBytes);
