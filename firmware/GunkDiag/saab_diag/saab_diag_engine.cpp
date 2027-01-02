@@ -2789,6 +2789,8 @@ bool saabDiagEnterSession(const char* hintVin, bool autoScanModules) {
 
     if (!autoScanModules) {
         if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+            g_dongle.setLiveDiagRawMode(false);
+            g_sessionActive.store(false, std::memory_order_release);
             icm2UiPostNonFaultToast("DIAG BUSY");
             return false;
         }
@@ -2799,6 +2801,8 @@ bool saabDiagEnterSession(const char* hintVin, bool autoScanModules) {
 
     bool needLoad = false;
     if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+        g_dongle.setLiveDiagRawMode(false);
+        g_sessionActive.store(false, std::memory_order_release);
         icm2UiPostNonFaultToast("DIAG BUSY");
         return false;
     }

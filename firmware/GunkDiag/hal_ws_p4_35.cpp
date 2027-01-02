@@ -316,13 +316,13 @@ void noteTouchI2cResultLocked(bool ok) {
   s_touchI2cErrors.fetch_add(1U, std::memory_order_relaxed);
   const uint8_t streak = static_cast<uint8_t>(s_touchI2cFailStreak.fetch_add(1U, std::memory_order_relaxed) + 1U);
   if (streak >= 3U) {
-    // 3-strike automatic I2C0 bus recovery (<= 15 ms bounded)
+    // 3-strike automatic I2C0 bus recovery (<= 15 ms bounded: 12 ms xfer + reset + <= 2 ms probe)
     s_touchI2cFailStreak.store(0U, std::memory_order_relaxed);
     if (s_i2cBus != nullptr) {
       if (i2c_master_bus_reset(s_i2cBus) == ESP_OK) {
         s_touchI2cRecoveries.fetch_add(1U, std::memory_order_relaxed);
         const bool probeOk = (s_touchAddr != 0U) &&
-                             (i2c_master_probe(s_i2cBus, s_touchAddr, kTouchI2cTimeoutMs) == ESP_OK);
+                             (i2c_master_probe(s_i2cBus, s_touchAddr, 2) == ESP_OK);
         s_touchI2cOk.store(probeOk, std::memory_order_relaxed);
         return;
       }
