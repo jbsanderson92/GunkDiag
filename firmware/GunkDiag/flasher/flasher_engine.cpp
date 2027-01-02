@@ -582,12 +582,11 @@ bool GmlanFlashEngine::start(FlashMode mode, size_t pkgIdx, String& err, int8_t 
     if (!checkVehicleParkedInterlock(err)) {
         return false;
     }
-    // Hard-lock ALL .gbf module flashes and flash dumps strictly to Wired USB-C OTG before $10/$27/$28!
+    // Verify USB-C or BLKX-capable Wireless BLE 5.0 transport before $10/$27/$28!
     {
         char gerr[112] = {0};
-        if (!g_dongle.isUsbConnected()) {
-            (void)g_dongle.isWiredUsbReady(gerr, sizeof(gerr));
-            err = gerr[0] ? String(gerr) : String("WIRED USB-C CABLE REQUIRED FOR FLASHING");
+        if (!g_dongle.isFlashTransportReady(gerr, sizeof(gerr))) {
+            err = gerr[0] ? String(gerr) : String("CONNECT GUNKDONG USB-C OR WIRELESS BLE FIRST");
             return false;
         }
     }
@@ -776,8 +775,33 @@ FlashReqResult GmlanFlashEngine::doRequest(const uint8_t* req, size_t len, uint3
 // BLKX windowed $36 stream (GunkDong buffered BLE)
 // =============================================================================
 bool GmlanFlashEngine::blkTd36Active() {
-    // Module Flasher requires wired USB-C; wireless BLE streaming is disabled.
-    return false;
+    if (!g_dongle.isBleLinkActive() || blkStreamFailed_) return false;
+    if (blkStream_ && blkStream_->isOpen()) return true;
+    if (!gdBlkxHostIsVerified()) return false;
+    if (!blkStream_) blkStream_ = new GdBlkxStream();
+    if (!blkStream_) {
+        blkStreamFailed_ = true;
+        return false;
+    }
+    GdBlkxStreamParams sp{};
+    sp.bus       = (flasherBusIdFromName(m_.transport.bus) == ICM_BUS_IBUS) ? GD_BUS_IBUS_SWCAN : GD_BUS_PBUS_500K;
+    sp.txId      = static_cast<uint16_t>(m_.transport.txId);
+    sp.rxId      = static_cast<uint16_t>(m_.transport.rxId);
+    sp.funcId    = 0x101U;
+    sp.expectSid = 0x76U;
+    const uint32_t wantPdu = m_.protocol.chunkSize + 16U;
+    sp.pduMax    = static_cast<uint16_t>((wantPdu <= GD_BLKX_STRM_PDU_MAX) ? wantPdu : GD_BLKX_STRM_PDU_MAX);
+    sp.p2Ms      = 1500U;
+    sp.p2StarMs  = (m_.protocol.eraseTimeoutMs >= 5000UL) ? m_.protocol.eraseTimeoutMs : 15000UL;
+    sp.window    = 4U;
+    blkStream_->setAbortFlag(&abort_);
+    char serr[64] = {};
+    if (!blkStream_->open(sp, serr, sizeof(serr))) {
+        log_.log("BLKX $36 stream open fallback to single-block BLE: %s", serr);
+        blkStreamFailed_ = true;
+        return false;
+    }
+    return true;
 }
 
 FlashReqResult GmlanFlashEngine::blkTd36Push(size_t n, uint32_t tagAddr) {
@@ -2999,8 +3023,9 @@ bool GmlanFlashEngine::runDryRun() {
 }
 
 bool GmlanFlashEngine::runPatch() {
-    if (!g_dongle.isUsbConnected()) {
-        return fail("WIRED USB-C CABLE REQUIRED FOR FLASHING - Bluetooth is for Diagnostics, Gauges & <1s Option Toggles only");
+    char gerr[112] = {0};
+    if (!g_dongle.isFlashTransportReady(gerr, sizeof(gerr))) {
+        return fail("%s", gerr[0] ? gerr : "CONNECT GUNKDONG USB-C OR WIRELESS BLE FIRST");
     }
     if (m_.patchSigCount == 0U) return fail("manifest defines no patch_signatures");
     {
@@ -3108,8 +3133,9 @@ bool GmlanFlashEngine::runPatch() {
 }
 
 bool GmlanFlashEngine::runProgram() {
-    if (!g_dongle.isUsbConnected()) {
-        return fail("WIRED USB-C CABLE REQUIRED FOR FLASHING - Bluetooth is for Diagnostics, Gauges & <1s Option Toggles only");
+    char gerr[112] = {0};
+    if (!g_dongle.isFlashTransportReady(gerr, sizeof(gerr))) {
+        return fail("%s", gerr[0] ? gerr : "CONNECT GUNKDONG USB-C OR WIRELESS BLE FIRST");
     }
     if (m_.previewOnly || !m_.programSupported) {
         return fail("REFUSED: package '%s' is preview-only", m_.id);

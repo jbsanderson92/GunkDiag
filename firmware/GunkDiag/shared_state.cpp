@@ -23,10 +23,10 @@ Spi2Guard::Spi2Guard(bool forSd, uint32_t* outWaitUs) {
     if (g_spi2Mutex) {
         if (outWaitUs) {
             const int64_t t0 = esp_timer_get_time();
-            xSemaphoreTake(g_spi2Mutex, portMAX_DELAY);
+            xSemaphoreTakeRecursive(g_spi2Mutex, portMAX_DELAY);
             *outWaitUs = static_cast<uint32_t>(esp_timer_get_time() - t0);
         } else {
-            xSemaphoreTake(g_spi2Mutex, portMAX_DELAY);
+            xSemaphoreTakeRecursive(g_spi2Mutex, portMAX_DELAY);
         }
     } else if (outWaitUs) {
         *outWaitUs = 0U;
@@ -36,13 +36,13 @@ Spi2Guard::Spi2Guard(bool forSd, uint32_t* outWaitUs) {
 
 Spi2Guard::~Spi2Guard() {
     if (g_spi2Mutex) {
-        xSemaphoreGive(g_spi2Mutex);
+        xSemaphoreGiveRecursive(g_spi2Mutex);
     }
 }
 
 void initSharedState() {
     if (!g_spi2Mutex) {
-        g_spi2Mutex = xSemaphoreCreateMutex();
+        g_spi2Mutex = xSemaphoreCreateRecursiveMutex();
     }
     if (!g_uiCmdQueue) {
         g_uiCmdQueue = xQueueCreate(32, sizeof(UiOutboundCmd));

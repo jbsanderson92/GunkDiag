@@ -148,10 +148,15 @@ bool                     s_hasBase380    = false;
 uint8_t                  s_dongleBaseMac[6]{};
 volatile bool            s_bleBindReqSeen = false;
 
-// COBS streaming RX buffers (PSRAM-backed)
-uint8_t*                 s_cobsEncRx     = nullptr;
-size_t                   s_cobsEncLen    = 0;
-uint8_t*                 s_cobsDecRx     = nullptr;
+// M-3: Isolated per-transport COBS streaming RX contexts (PSRAM-backed) + decode mutex
+struct CobsRxCtx {
+  uint8_t* encBuf = nullptr;
+  size_t   encLen = 0U;
+  uint8_t* decBuf = nullptr;
+};
+CobsRxCtx                s_usbRx{};
+CobsRxCtx                s_bleRx{};
+SemaphoreHandle_t        s_rxDecodeMutex = nullptr;
 uint8_t*                 s_cobsTxRaw     = nullptr;
 uint8_t*                 s_cobsTxWire    = nullptr;
 
@@ -468,7 +473,9 @@ bool tryOpenGunkDongAtAddr(uint8_t addr) {
   s_epInMps     = (mpsIn  > 0 && mpsIn  <= 512) ? mpsIn  : 64;
   s_epOutMps    = (mpsOut > 0 && mpsOut <= 512) ? mpsOut : 64;
   s_devGoneFlag = false;
-  s_cobsEncLen  = 0;
+  if (s_rxDecodeMutex) xSemaphoreTake(s_rxDecodeMutex, portMAX_DELAY);
+  s_usbRx.encLen = 0U;
+  if (s_rxDecodeMutex) xSemaphoreGive(s_rxDecodeMutex);
   s_devHdl      = dev;
 
   esp_rom_printf("[GD-USB] Claimed ctrl=%u data=%u epIn=0x%02X epOut=0x%02X\n",
@@ -594,9 +601,10 @@ static bool allowAllUsbDevicesCb(const usb_device_desc_t* devDesc, uint8_t* bCon
 }
 #endif
 bool GunkDongUsbHost::begin() {
-  if (!s_txMutex)    s_txMutex    = xSemaphoreCreateMutex();
-  if (!s_cmdMutex)   s_cmdMutex   = xSemaphoreCreateMutex();
-  if (!s_cacheMutex) s_cacheMutex = xSemaphoreCreateMutex();
+  if (!s_txMutex)       s_txMutex       = xSemaphoreCreateMutex();
+  if (!s_cmdMutex)      s_cmdMutex      = xSemaphoreCreateMutex();
+  if (!s_cacheMutex)    s_cacheMutex    = xSemaphoreCreateMutex();
+  if (!s_rxDecodeMutex) s_rxDecodeMutex = xSemaphoreCreateMutex();
   if (!s_rspSem)       s_rspSem       = xSemaphoreCreateBinary();
   if (!s_isotpSem)     s_isotpSem     = xSemaphoreCreateCounting(8, 0);
   if (!s_isotpDoneSem) s_isotpDoneSem = xSemaphoreCreateBinary();
@@ -609,10 +617,12 @@ bool GunkDongUsbHost::begin() {
     if (!p) p = static_cast<uint8_t*>(heap_caps_calloc(1, sz, MALLOC_CAP_8BIT));
     return p;
   };
-  if (!s_cobsEncRx)   s_cobsEncRx   = allocPsram(kMaxCobsWireLen);
-  if (!s_cobsDecRx)   s_cobsDecRx   = allocPsram(kMaxCobsRawLen);
-  if (!s_cobsTxRaw)   s_cobsTxRaw   = allocPsram(kMaxCobsRawLen);
-  if (!s_cobsTxWire)  s_cobsTxWire  = allocPsram(kMaxCobsWireLen);
+  if (!s_usbRx.encBuf) s_usbRx.encBuf = allocPsram(kMaxCobsWireLen);
+  if (!s_usbRx.decBuf) s_usbRx.decBuf = allocPsram(kMaxCobsRawLen);
+  if (!s_bleRx.encBuf) s_bleRx.encBuf = allocPsram(kMaxCobsWireLen);
+  if (!s_bleRx.decBuf) s_bleRx.decBuf = allocPsram(kMaxCobsRawLen);
+  if (!s_cobsTxRaw)    s_cobsTxRaw    = allocPsram(kMaxCobsRawLen);
+  if (!s_cobsTxWire)   s_cobsTxWire   = allocPsram(kMaxCobsWireLen);
   if (!s_isotpRxBuf)  s_isotpRxBuf  = allocPsram(kIsotpHostRingCap * kIsotpSlotStride);
   if (!s_snifferRing) {
     s_snifferRing = static_cast<GunkSnifferLine*>(
@@ -696,9 +706,11 @@ void GunkDongUsbHost::usbClientTaskLoop() {
       continue;
     }
 
-    // On BLE (linkKind == 2U), fetch static GD_CMD_HELLO_INFO once on connect; 500 ms heartbeat owns telemetry.
-    const bool needHello     = s_needBusInit || !wasReady || lastHelloPollMs == 0;
-    const bool needHb        = needHello || lastHbPollMs == 0 || (now - lastHbPollMs) >= 500UL;
+      const bool needHello     = s_needBusInit || !wasReady || lastHelloPollMs == 0;
+      // Over BLE (linkKind == 2U), C6 pushes compact 4 Hz GD_EVT_PIK_HEARTBEAT (24 B wire = <100 B/s);
+      // only poll full GD_CMD_HEARTBEAT_STATUS every 4,000 ms for silicon temp / VIN / 0x380 fields!
+      const uint32_t hbIntervalMs = (linkKind == 2U) ? 4000UL : 500UL;
+      const bool needHb        = needHello || lastHbPollMs == 0 || (now - lastHbPollMs) >= hbIntervalMs;
     if (needHello || needHb) {
       bool linkOk = true;
       if (needHello) {
@@ -843,7 +855,10 @@ void GunkDongUsbHost::clearBleLiveState() {
   s_appliedPolicy = 0xFFU;
   s_appliedCarConn = false;
   s_exclArmed = false;
+  liveDiagRawMode_ = false;
+  streamRawReq_ = false;
   if (s_devHdl != nullptr && !s_devGoneFlag) return;
+  resetBleRxDecoder();
   portENTER_CRITICAL(&s_stateMux);
   const bool keepOverride = benchOverride_;
   memset(&s_live, 0, sizeof(s_live));
@@ -855,10 +870,21 @@ void GunkDongUsbHost::clearBleLiveState() {
   portEXIT_CRITICAL(&s_stateMux);
 }
 
+void GunkDongUsbHost::resetBleRxDecoder() {
+  if (s_rxDecodeMutex) (void)xSemaphoreTake(s_rxDecodeMutex, portMAX_DELAY);
+  s_bleRx.encLen = 0U;
+  if (s_rxDecodeMutex) (void)xSemaphoreGive(s_rxDecodeMutex);
+}
+
 void GunkDongUsbHost::onUsbDisconnect() {
   s_appliedPolicy = 0xFFU;
   s_appliedCarConn = false;
   s_exclArmed = false;
+  liveDiagRawMode_ = false;
+  streamRawReq_ = false;
+  if (s_rxDecodeMutex) (void)xSemaphoreTake(s_rxDecodeMutex, portMAX_DELAY);
+  s_usbRx.encLen = 0U;
+  if (s_rxDecodeMutex) (void)xSemaphoreGive(s_rxDecodeMutex);
   portENTER_CRITICAL(&s_stateMux);
   const bool keepOverride = benchOverride_;
   memset(&s_live, 0, sizeof(s_live));
@@ -866,26 +892,50 @@ void GunkDongUsbHost::onUsbDisconnect() {
   portEXIT_CRITICAL(&s_stateMux);
 }
 
-void GunkDongUsbHost::onBulkInBytes(const uint8_t* data, size_t len) {
-  if (!s_cobsEncRx || !s_cobsDecRx || !data) return;
+namespace {
+void feedCobsBytesToCtx(CobsRxCtx& ctx, const uint8_t* data, size_t len,
+                        void (*onFrame)(void* self, const uint8_t* raw, size_t decLen),
+                        void* self) {
+  if (!ctx.encBuf || !ctx.decBuf || !data) return;
   for (size_t i = 0; i < len; ++i) {
     const uint8_t b = data[i];
     if (b == 0x00U) {
-      if (s_cobsEncLen > 0U) {
-        const size_t decLen = cobsDecode(s_cobsEncRx, s_cobsEncLen, s_cobsDecRx, kMaxCobsRawLen);
+      if (ctx.encLen > 0U) {
+        const size_t decLen = cobsDecode(ctx.encBuf, ctx.encLen, ctx.decBuf, kMaxCobsRawLen);
         if (decLen >= (sizeof(GunkCobsHdr) + sizeof(uint16_t))) {
-          handleDecodedFrame(s_cobsDecRx, decLen);
+          onFrame(self, ctx.decBuf, decLen);
         }
-        s_cobsEncLen = 0U;
+        ctx.encLen = 0U;
       }
     } else {
-      if (s_cobsEncLen < kMaxCobsWireLen) {
-        s_cobsEncRx[s_cobsEncLen++] = b;
+      if (ctx.encLen < kMaxCobsWireLen) {
+        ctx.encBuf[ctx.encLen++] = b;
       } else {
-        s_cobsEncLen = 0U;
+        ctx.encLen = 0U;
       }
     }
   }
+}
+} // namespace
+
+void GunkDongUsbHost::onBulkInBytes(const uint8_t* data, size_t len) {
+  if (s_rxDecodeMutex) (void)xSemaphoreTake(s_rxDecodeMutex, portMAX_DELAY);
+  feedCobsBytesToCtx(s_usbRx, data, len,
+                     [](void* self, const uint8_t* raw, size_t decLen) {
+                       static_cast<GunkDongUsbHost*>(self)->handleDecodedFrame(raw, decLen);
+                     },
+                     this);
+  if (s_rxDecodeMutex) (void)xSemaphoreGive(s_rxDecodeMutex);
+}
+
+void GunkDongUsbHost::onBleRxBytes(const uint8_t* data, size_t len) {
+  if (s_rxDecodeMutex) (void)xSemaphoreTake(s_rxDecodeMutex, portMAX_DELAY);
+  feedCobsBytesToCtx(s_bleRx, data, len,
+                     [](void* self, const uint8_t* raw, size_t decLen) {
+                       static_cast<GunkDongUsbHost*>(self)->handleDecodedFrame(raw, decLen);
+                     },
+                     this);
+  if (s_rxDecodeMutex) (void)xSemaphoreGive(s_rxDecodeMutex);
 }
 
 void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
@@ -915,9 +965,67 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     return;
   }
 
-  if (hdr.cmd == GD_EVT_RAW_CAN_RX && payLen >= sizeof(GunkRawCanFrame)) {
-    GunkRawCanFrame f = {};
-    memcpy(&f, pay, sizeof(f));
+  if (hdr.cmd == GD_EVT_PIK_HEARTBEAT && payLen >= sizeof(GunkPikHeartbeatEvt)) {
+    GunkPikHeartbeatEvt hb = {};
+    memcpy(&hb, pay, sizeof(hb));
+    const uint32_t now = millis();
+    const uint32_t nz  = (now != 0U) ? now : 1U;
+    static uint16_t s_prevPrx16 = 0U;
+    static uint16_t s_prevIrx16 = 0U;
+    static uint8_t  s_prevKl8   = 0U;
+    static bool     s_pikSeeded = false;
+    uint16_t dPrx = 0U, dIrx = 0U;
+    uint8_t  dKl  = 0U;
+    if (!s_pikSeeded) {
+      s_pikSeeded = true;
+    } else {
+      dPrx = static_cast<uint16_t>(hb.pbus_rx_cnt16 - s_prevPrx16);
+      dIrx = static_cast<uint16_t>(hb.ibus_rx_cnt16 - s_prevIrx16);
+      dKl  = static_cast<uint8_t>(hb.kline_cnt8 - s_prevKl8);
+    }
+    s_prevPrx16 = hb.pbus_rx_cnt16;
+    s_prevIrx16 = hb.ibus_rx_cnt16;
+    s_prevKl8   = hb.kline_cnt8;
+
+    portENTER_CRITICAL(&s_stateMux);
+    s_live.vbatMv  = hb.vbat_mv;
+    s_live.hbFlags = hb.hb_flags;
+    if ((hb.act_mask & (GD_PIK_ACT_PBUS_RX | GD_PIK_ACT_PBUS_ALIVE)) != 0U) {
+      s_lastPbusMs = nz;
+      s_live.pbusRxCount += dPrx;
+    }
+    if ((hb.act_mask & (GD_PIK_ACT_IBUS_RX | GD_PIK_ACT_IBUS_ALIVE)) != 0U) {
+      s_lastIbusMs = nz;
+      s_live.ibusRxCount += dIrx;
+    }
+    if ((hb.act_mask & (GD_PIK_ACT_KLINE_RX | GD_PIK_ACT_KLINE_TX)) != 0U) {
+      s_lastKlineMs = nz;
+      s_live.klineRxCount += dKl;
+    }
+    s_live.framesPerSec = static_cast<uint32_t>(dPrx + dIrx) * 4UL;
+    portEXIT_CRITICAL(&s_stateMux);
+
+    uint8_t rxAct = 0U;
+    uint8_t txAct = 0U;
+    if ((hb.act_mask & (GD_PIK_ACT_PBUS_RX | GD_PIK_ACT_PBUS_ALIVE)) != 0U) rxAct |= GD_ACT_PBUS;
+    if ((hb.act_mask & (GD_PIK_ACT_IBUS_RX | GD_PIK_ACT_IBUS_ALIVE)) != 0U) rxAct |= GD_ACT_IBUS;
+    if ((hb.act_mask & GD_PIK_ACT_KLINE_RX) != 0U)                          rxAct |= GD_ACT_K1;
+    if ((hb.act_mask & GD_PIK_ACT_PBUS_TX) != 0U)                           txAct |= GD_ACT_PBUS;
+    if ((hb.act_mask & GD_PIK_ACT_IBUS_TX) != 0U)                           txAct |= GD_ACT_IBUS;
+    if ((hb.act_mask & GD_PIK_ACT_KLINE_TX) != 0U)                          txAct |= GD_ACT_K1;
+    if (rxAct != 0U) {
+      pulseRxTrafficFlash(rxAct);
+      noteBusActivity(rxAct, 1200U);
+      healBusErrorsOnLiveRx(rxAct);
+    }
+    if (txAct != 0U) {
+      pulseTrafficFlash(txAct);
+      noteBusActivity(txAct, 1200U);
+    }
+    return;
+  }
+
+  auto ingestOneRawCanFrame = [&](const GunkRawCanFrame& f) {
     const uint8_t actBit = (f.bus == GD_BUS_PBUS_500K) ? GD_ACT_PBUS : GD_ACT_IBUS;
     pulseRxTrafficFlash(actBit);
     noteBusActivity(actBit, 1200U);
@@ -946,6 +1054,25 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
       }
       (void)xQueueSend(s_canRxQ[f.bus], &f, 0);
     }
+  };
+
+  if (hdr.cmd == GD_EVT_RAW_CAN_BATCH && payLen >= sizeof(GunkRawCanBatchHdr)) {
+    GunkRawCanBatchHdr bh = {};
+    memcpy(&bh, pay, sizeof(bh));
+    const size_t availFrames = (payLen - sizeof(bh)) / sizeof(GunkRawCanFrame);
+    const size_t nFrames     = (bh.count <= availFrames) ? bh.count : availFrames;
+    for (size_t i = 0U; i < nFrames; ++i) {
+      GunkRawCanFrame f = {};
+      memcpy(&f, pay + sizeof(bh) + i * sizeof(GunkRawCanFrame), sizeof(f));
+      ingestOneRawCanFrame(f);
+    }
+    return;
+  }
+
+  if (hdr.cmd == GD_EVT_RAW_CAN_RX && payLen >= sizeof(GunkRawCanFrame)) {
+    GunkRawCanFrame f = {};
+    memcpy(&f, pay, sizeof(f));
+    ingestOneRawCanFrame(f);
     return;
   }
 
@@ -1406,7 +1533,31 @@ bool GunkDongUsbHost::isWiredUsbReady(char* errOut, size_t errCap) const {
 }
 
 bool GunkDongUsbHost::isFlashTransportReady(char* errOut, size_t errCap) const {
-  return isWiredUsbReady(errOut, errCap);
+  if (!isBleLinkActive()) {
+    return isWiredUsbReady(errOut, errCap);
+  }
+  GunkDongLiveState st = {};
+  getLiveState(st);
+  if (!st.bleConnected || !st.protoReady) {
+    if (errOut && errCap) {
+      snprintf(errOut, errCap, "CONNECT GUNKDONG USB-C OR WIRELESS BLE FIRST");
+    }
+    return false;
+  }
+  if ((st.hbFlags & GD_HB_FLG_ELM_BLE_MODE) != 0U) {
+    if (errOut && errCap) {
+      snprintf(errOut, errCap, "CLOSE PHONE ELM327 APP BEFORE FLASHING");
+    }
+    return false;
+  }
+  const uint16_t mtu = gunkdongBleClientGetMtu();
+  if (mtu < 247U) {
+    if (errOut && errCap) {
+      snprintf(errOut, errCap, "BLE MTU TOO SMALL (%u < 247) - RECONNECT DONGLE", static_cast<unsigned>(mtu));
+    }
+    return false;
+  }
+  return gdBlkxStageFlashReady(errOut, errCap);
 }
 
 void GunkDongUsbHost::recordBusTimeout(uint8_t busBitMask) {
@@ -1837,11 +1988,14 @@ bool GunkDongUsbHost::cableBenchStream(const GdCableStreamReq& req, const uint8_
 bool GunkDongUsbHost::configureCanBus(uint8_t bus, uint32_t bitrate, bool enable,
                                       bool listenOnly, bool streamRaw) {
   if (bus < 2U) s_busListenOnly[bus] = (!enable || listenOnly);
+  // Over BLE, NEVER allow unfiltered raw CAN streaming unless liveDiagRawMode_ / explicit filter is active!
+  const bool effStreamRaw = isBleLinkActive() ? (streamRaw && liveDiagRawMode_) : streamRaw;
+  streamRawReq_ = enable && effStreamRaw;
   GunkBusCfgReq req = {};
   req.bus         = bus;
   req.enable = static_cast<uint8_t>((enable ? 1U : 0U) | (gdResolveRtcBenchOverride(const_cast<volatile bool*>(&benchOverride_)) ? 0x80U : 0U));
   req.listen_only = listenOnly ? 1U : 0U;
-  req.stream_raw  = streamRaw ? 1U : 0U;
+  req.stream_raw  = effStreamRaw ? 1U : 0U;
   req.bitrate     = bitrate;
   req.filter_id   = 0;
   req.filter_mask = 0;
@@ -1850,6 +2004,56 @@ bool GunkDongUsbHost::configureCanBus(uint8_t bus, uint32_t bitrate, bool enable
   GunkStatusRsp sr = {};
   uint16_t got = 0;
   return sendCmdWaitRsp(GD_CMD_BUS_CFG, &req, sizeof(req), GD_RSP_STATUS, &sr, sizeof(sr), got, 400);
+}
+
+bool GunkDongUsbHost::configureRawCanFilter(uint8_t flags, uint8_t maxNotifHz,
+                                            const uint16_t* ids, uint8_t idCount) {
+  GunkRawFilterCfgReq req = {};
+  req.flags        = flags;
+  req.max_notif_hz = (maxNotifHz > 20U) ? 20U : maxNotifHz;
+  req.id_count     = (idCount <= GD_RAW_FILTER_MAX_IDS) ? idCount : GD_RAW_FILTER_MAX_IDS;
+  for (uint8_t i = 0U; i < req.id_count && ids != nullptr; ++i) {
+    req.ids[i] = static_cast<uint16_t>(ids[i] & 0x7FFU);
+  }
+  streamRawReq_ = (flags != 0U);
+  GunkStatusRsp sr = {};
+  uint16_t got = 0;
+  return sendCmdWaitRsp(GD_CMD_RAW_FILTER_CFG, &req, sizeof(req), GD_RSP_STATUS, &sr, sizeof(sr), got, 400) &&
+         (got >= sizeof(sr)) && (sr.status == GD_STATUS_OK);
+}
+
+bool GunkDongUsbHost::disableRawCanStream() {
+  liveDiagRawMode_ = false;
+  streamRawReq_    = false;
+  return configureRawCanFilter(0U, 0U, nullptr, 0U);
+}
+
+void GunkDongUsbHost::setLiveDiagRawMode(bool enable) {
+  liveDiagRawMode_ = enable;
+  if (!isConnected()) {
+    if (!enable) streamRawReq_ = false;
+    return;
+  }
+  if (!enable) {
+    (void)disableRawCanStream();
+    return;
+  }
+  if (isBleLinkActive()) {
+    static const uint16_t kSaab93LiveDiagWhitelist[12] = {
+      0x060U, 0x110U, 0x120U, 0x170U, 0x1A0U, 0x280U,
+      0x290U, 0x300U, 0x320U, 0x370U, 0x380U, 0x460U
+    };
+    (void)configureCanBus(0U, 500000UL, true, false, false);
+    (void)setSwcanMode(3U, false, 0, 0, 0);
+    (void)configureCanBus(1U, 33333UL, true, false, false);
+    (void)configureRawCanFilter(
+        GD_RAW_FLT_ENABLE_PBUS | GD_RAW_FLT_ENABLE_IBUS | GD_RAW_FLT_ALLOW_DIAG | GD_RAW_FLT_USE_EXPLICIT,
+        16U, kSaab93LiveDiagWhitelist, 12U);
+  } else {
+    (void)configureCanBus(0U, 500000UL, true, false, true);
+    (void)setSwcanMode(3U, false, 0, 0, 0);
+    (void)configureCanBus(1U, 33333UL, true, false, true);
+  }
 }
 
 bool GunkDongUsbHost::setSwcanMode(uint8_t mode, bool runHvwuPulse,
@@ -2176,7 +2380,8 @@ bool GunkDongUsbHost::toggleSdLogging(char* statusOut, size_t statusCap) {
 static volatile uint32_t s_rxFlashOnUntilMs[5] = {0, 0, 0, 0, 0};
 
 void GunkDongUsbHost::pulseRxTrafficFlash(uint8_t actMask) {
-  const uint32_t until = millis() + 65UL;
+  // Hold for 320 ms (> 250 ms 4 Hz GD_EVT_PIK_HEARTBEAT interval) so active car buses show steady Emerald
+  const uint32_t until = millis() + 320UL;
   const uint32_t nz    = (until != 0U) ? until : 1U;
   for (uint8_t bit = 0U; bit < 5U; ++bit) {
     if ((actMask & (1U << bit)) != 0U) {
@@ -2197,17 +2402,44 @@ uint8_t GunkDongUsbHost::getRxTrafficFlashMask(uint32_t nowMs) const {
 }
 
 bool GunkDongUsbHost::canConfigure(SaabDiag::BusType bus, uint32_t baudRate) {
+  const bool wantRaw = !isBleLinkActive() || liveDiagRawMode_;
   if (bus == SaabDiag::BusType::PBUS_500K) {
     (void)configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
-    return configureCanBus(0, baudRate ? baudRate : 500000UL, true, false, true);
+    return configureCanBus(0, baudRate ? baudRate : 500000UL, true, false, wantRaw);
   }
   if (bus == SaabDiag::BusType::IBUS_33K3) {
     const uint8_t swMode = (baudRate >= 80000UL) ? 1U : 3U;
     (void)configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
     (void)setSwcanMode(swMode, false, 0, 0, 0);
-    return configureCanBus(1, baudRate ? baudRate : 33333UL, true, false, true);
+    return configureCanBus(1, baudRate ? baudRate : 33333UL, true, false, wantRaw);
   }
   return false;
+}
+
+int GunkDongUsbHost::canIsotpTransceiveHw(SaabDiag::BusType bus, uint16_t reqId, uint16_t respId,
+                                          const uint8_t* txBuf, size_t txLen,
+                                          uint8_t* outRxBuf, size_t maxRx, size_t& outRxLen,
+                                          uint32_t timeoutMs) {
+  outRxLen = 0U;
+  // Over BLE, always offload GMLAN ISO-TP ($1A / $27 / $3B / $10 / $23 / $3D / $3E) to C6 hardware ISO-TP
+  // so Service Wizards & diagnostics run with stream_raw = 0 and zero BLE flood!
+  if (!isBleLinkActive()) {
+    return -1;
+  }
+  if (!txBuf || txLen == 0U || txLen > GD_ISOTP_MAX_LEN || !outRxBuf || maxRx == 0U) {
+    return 0;
+  }
+  const uint8_t gdBus = (bus == SaabDiag::BusType::PBUS_500K) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
+  uint16_t gotLen = 0U;
+  uint8_t  lastNrc = 0U;
+  const bool ok = transceiveHwIsotp(gdBus, reqId, respId, txBuf, static_cast<uint16_t>(txLen),
+                                    outRxBuf, static_cast<uint16_t>((maxRx > 0xFFFFU) ? 0xFFFFU : maxRx),
+                                    gotLen, timeoutMs, /*handleNrc78=*/true, &lastNrc);
+  if (!ok || gotLen == 0U) {
+    return 0;
+  }
+  outRxLen = gotLen;
+  return 1;
 }
 
 bool GunkDongUsbHost::canSendFrame(SaabDiag::BusType bus, uint16_t canId, const uint8_t data[8], uint8_t dlc) {

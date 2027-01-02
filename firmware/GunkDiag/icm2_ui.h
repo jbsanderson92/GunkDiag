@@ -17,6 +17,7 @@ const lgfx::IFont* icm2UiFont30();
 struct UiThemePalette;
 const UiThemePalette& icm2UiActivePalette();
 void icm2UiMarkAllDirty();
+void icm2UiPostNonFaultToast(const char* msg);
 
 // Normal ICM67 boot: true when this boot is a soft return from a standalone app while the car
 // (0x060) is OFF / sleeping -> the UI stays dark and the panel goes straight to SLPIN.
@@ -60,5 +61,17 @@ struct Icm2UiAliveDiag {
     bool     revealPending;
 };
 void icm2UiGetAliveDiag(Icm2UiAliveDiag& out);
+
+struct Icm2UiHilMetrics {
+    bool     homeScreenIs4Btn;
+    uint8_t  rootScreen;
+    uint8_t  curScreen;
+    uint8_t  stackDepth;
+    uint32_t uiBeats;
+    uint32_t windowFrames;
+    uint32_t maxFrameUs;
+    uint32_t avgFrameUs;
+};
+void icm2UiGetHilMetrics(Icm2UiHilMetrics& out, bool resetWindow = false);
 
 #endif // S3_MASTER_ICM2_UI_H

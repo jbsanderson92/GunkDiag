@@ -127,6 +127,18 @@ public:
         return false;
     }
 
+    // Optional hardware-offloaded ISO-TP fast path (returns -1 to fall back to software canSendFrame/canReceiveFrame,
+    // 1 when a positive or 0x7F negative response PDU is written into outRxBuf[0..outRxLen-1], 0 on timeout/failure).
+    virtual int canIsotpTransceiveHw(BusType bus, uint16_t reqId, uint16_t respId,
+                                     const uint8_t* txBuf, size_t txLen,
+                                     uint8_t* outRxBuf, size_t maxRx, size_t& outRxLen,
+                                     uint32_t timeoutMs) {
+        (void)bus; (void)reqId; (void)respId; (void)txBuf; (void)txLen;
+        (void)outRxBuf; (void)maxRx; (void)timeoutMs;
+        outRxLen = 0;
+        return -1;
+    }
+
     // ISO 14230 K-Line / Saab KW82 controls (OBD Pin 7 or Pin 8)
     virtual bool klineSelectPin(uint8_t obdPin) = 0;
     virtual void klineSetTxPinLevel(bool highLevel) = 0; // Direct GPIO bit-bang for 25ms Fast-Init & 5-Baud Init
@@ -510,6 +522,23 @@ public:
 
         // Enforce 1:1 Tech 2 P3_client inter-request turnaround (12 ms P-Bus / 20 ms I-Bus)
         enforceGmlanP3Gap();
+
+        // Hardware-offloaded C6 ISO-TP fast path when active (e.g. BLE with stream_raw = 0)
+        {
+            size_t hwLen = 0U;
+            const int hwRc = hal_.canIsotpTransceiveHw(activeBus_, activeReqId_, activeRespId_,
+                                                       txBuf, txLen, rxBuf, MAX_PDU_LEN, hwLen, effP2Ms);
+            if (hwRc >= 0) {
+                lastRxDoneMs_ = hal_.millisNow();
+                if (hwRc == 0 || hwLen == 0U) return false;
+                rxLen = hwLen;
+                if (hwLen >= 3U && rxBuf[0] == 0x7FU && rxBuf[1] == reqSid) {
+                    lastNrc_ = rxBuf[2];
+                    return false;
+                }
+                return (rxBuf[0] == expPos);
+            }
+        }
 
         // Flush any stale frames sitting in RX queue before transmitting a new request
         hal_.canFlushRx(activeBus_);

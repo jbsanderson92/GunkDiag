@@ -2945,8 +2945,8 @@ void handleCimFwWizResetInWorker(bool freePsram) {
     w.stage          = SD_CIM_FW_STEP1_CONNECT;
     w.psramAllocated = stillAlloc;
     w.targetApplyMod = true;
-    sdCopyStr(w.headline, sizeof(w.headline), "Step 1/4: Connect Wired USB-C to Vehicle");
-    sdCopyStr(w.detail, sizeof(w.detail), "Checks USB-C link, battery >=10.7V & CIM 12842079AA ID");
+    sdCopyStr(w.headline, sizeof(w.headline), "Step 1/4: Connect USB-C or Wireless BLE to Vehicle");
+    sdCopyStr(w.detail, sizeof(w.detail), "Checks link, battery >=10.7V & CIM ID");
     bumpStateSeqLocked();
     xSemaphoreGive(g_stateMux);
 }
@@ -2960,7 +2960,7 @@ void handleCimFwWizStep1ConnectInWorker() {
     w0.compatOk     = false;
     w0.bankCrcsOk   = false;
     sdCopyStr(w0.headline, sizeof(w0.headline), "Step 1/4: Querying CIM on P-Bus 0x245/0x645...");
-    sdCopyStr(w0.detail, sizeof(w0.detail), "Verifying wired USB-C link, battery voltage & $1A DIDs");
+    sdCopyStr(w0.detail, sizeof(w0.detail), "Verifying dongle link, battery voltage & CIM IDs");
     setStatusLocked(true, "WIZARD STEP 1: CONNECTING TO CIM...");
     xSemaphoreGive(g_stateMux);
 
@@ -3253,18 +3253,18 @@ void handleCimWizPreflightInWorker(bool withAutoEep) {
     sdCopyStr(pw0.pfStepLabel[2], sizeof(pw0.pfStepLabel[2]), "3. CIM VIN, P/N & $27 Vault");
     sdCopyStr(pw0.pfStepLabel[3], sizeof(pw0.pfStepLabel[3]), "4. Auto 93LC66A Safety Backup");
     pw0.pfStepState[0] = 1U;
-    sdCopyStr(pw0.pfStepDetail[0], sizeof(pw0.pfStepDetail[0]), "Checking Wired USB-C & VBAT...");
+    sdCopyStr(pw0.pfStepDetail[0], sizeof(pw0.pfStepDetail[0]), "Checking Dongle Link & VBAT...");
     bumpStateSeqLocked();
     xSemaphoreGive(g_stateMux);
 
-    // ---- Gate 1: Wired USB-C Dongle Link Ready & Battery Voltage ----
+    // ---- Gate 1: USB-C or Verified Wireless BLE Link Ready & Battery Voltage ----
     GunkDongLiveState dls{};
     g_dongle.getLiveState(dls);
     VehicleStateSnapshot snap{};
     readSnapshot(snap);
 
     char linkErr[64] = {0};
-    const bool linkReady = g_dongle.isWiredUsbReady(linkErr, sizeof(linkErr));
+    const bool linkReady = g_dongle.isFlashTransportReady(linkErr, sizeof(linkErr));
     uint16_t vbatMv      = (dls.vbatMv > 0U) ? dls.vbatMv : snap.batteryMv;
 
     if (linkReady && vbatMv == 0U) {

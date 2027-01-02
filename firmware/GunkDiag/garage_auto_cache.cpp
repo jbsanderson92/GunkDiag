@@ -80,8 +80,8 @@ bool handheldGarageRecordDetectedVin(const char* vin17, WizardPlatform plat, uin
     }
 
     if (boardHalSdMounted()) {
-        Spi2Guard guard(true);
         (void)sdAutoEnsureGunkyDirs();
+        Spi2Guard guard(true);
         if (!SD.exists(kGarageSdDir)) {
             SD.mkdir(kGarageSdDir);
         }

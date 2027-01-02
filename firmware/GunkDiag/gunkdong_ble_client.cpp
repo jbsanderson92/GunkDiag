@@ -54,7 +54,11 @@
 namespace {
 
 // ---- Tunables -----------------------------------------------------------------------------------
-constexpr uint32_t    kWorkerStackBytes   = 12288U;
+constexpr uint32_t    kWorkerStackBytes   = 16384U;
+constexpr uint32_t    kRxDrainStackBytes  = 8192U;
+constexpr UBaseType_t kRxDrainPrio        = 15;
+constexpr size_t      kBleRxRingCap       = 32768U;   // 32 KB lock-free SPSC notification RX ring (power of 2)
+constexpr size_t      kBleRxRingMask      = kBleRxRingCap - 1U;
 constexpr UBaseType_t kWorkerPrio         = 5;
 constexpr BaseType_t  kWorkerCore         = 0;
 constexpr size_t      kMinFreeInternal    = 64U * 1024U;
@@ -211,6 +215,92 @@ std::atomic<uint32_t>     s_stateGen{0U};
 std::atomic<int>          s_bindIdx{-1};
 StaticTask_t*             s_workerTcb           = nullptr;
 StackType_t*              s_workerStack         = nullptr;
+uint8_t*                  s_bleRxRing           = nullptr;
+std::atomic<uint32_t>     s_bleRxHead{0U};
+std::atomic<uint32_t>     s_bleRxTail{0U};
+std::atomic<uint32_t>     s_bleRxDrops{0U};
+std::atomic<uint32_t>     s_bleNotifTotal{0U};
+std::atomic<TaskHandle_t> s_rxDrainTask{nullptr};
+
+// M-3: Atomic SPSC consumer-side flush generation (bumped on disconnect / USB attach)
+std::atomic<uint32_t> s_bleRxFlushGen{0U};
+
+inline void requestBleRxRingFlush() {
+  s_bleRxFlushGen.fetch_add(1U, std::memory_order_release);
+  TaskHandle_t dh = s_rxDrainTask.load(std::memory_order_relaxed);
+  if (dh != nullptr) {
+    xTaskNotifyGive(dh);
+  }
+}
+
+inline void pushBleRxRingLockFree(const uint8_t* data, size_t len) {
+  s_bleNotifTotal.fetch_add(1U, std::memory_order_relaxed);
+  if (!s_bleRxRing || !data || len == 0U || len > kBleRxRingCap) {
+    s_bleRxDrops.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
+  const uint32_t head = s_bleRxHead.load(std::memory_order_relaxed);
+  const uint32_t tail = s_bleRxTail.load(std::memory_order_acquire);
+  const uint32_t used = head - tail;
+  if ((kBleRxRingCap - used) < static_cast<uint32_t>(len)) {
+    s_bleRxDrops.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
+  const size_t idx   = static_cast<size_t>(head) & kBleRxRingMask;
+  const size_t first = ((kBleRxRingCap - idx) < len) ? (kBleRxRingCap - idx) : len;
+  memcpy(&s_bleRxRing[idx], data, first);
+  if (len > first) {
+    memcpy(&s_bleRxRing[0], data + first, len - first);
+  }
+  s_bleRxHead.store(head + static_cast<uint32_t>(len), std::memory_order_release);
+  TaskHandle_t dh = s_rxDrainTask.load(std::memory_order_relaxed);
+  if (dh != nullptr) {
+    xTaskNotifyGive(dh);
+  }
+}
+
+void bleRxDrainTaskEntry(void*) {
+  uint8_t chunk[512];
+  uint32_t seenFlushGen = s_bleRxFlushGen.load(std::memory_order_acquire);
+  while (true) {
+    const uint32_t curGen = s_bleRxFlushGen.load(std::memory_order_acquire);
+    if (curGen != seenFlushGen) {
+      seenFlushGen = curGen;
+      const uint32_t h = s_bleRxHead.load(std::memory_order_acquire);
+      s_bleRxTail.store(h, std::memory_order_release);
+      g_dongle.resetBleRxDecoder();
+    }
+    uint32_t tail = s_bleRxTail.load(std::memory_order_relaxed);
+    uint32_t head = s_bleRxHead.load(std::memory_order_acquire);
+    if (tail == head) {
+      (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+      continue;
+    }
+    while (tail != head) {
+      const uint32_t midGen = s_bleRxFlushGen.load(std::memory_order_acquire);
+      if (midGen != seenFlushGen) {
+        seenFlushGen = midGen;
+        head = s_bleRxHead.load(std::memory_order_acquire);
+        tail = head;
+        s_bleRxTail.store(tail, std::memory_order_release);
+        g_dongle.resetBleRxDecoder();
+        break;
+      }
+      uint32_t avail = head - tail;
+      if (avail > sizeof(chunk)) avail = sizeof(chunk);
+      const size_t idx   = static_cast<size_t>(tail) & kBleRxRingMask;
+      const size_t first = ((kBleRxRingCap - idx) < avail) ? (kBleRxRingCap - idx) : avail;
+      memcpy(chunk, &s_bleRxRing[idx], first);
+      if (avail > first) {
+        memcpy(chunk + first, &s_bleRxRing[0], avail - first);
+      }
+      tail += avail;
+      s_bleRxTail.store(tail, std::memory_order_release);
+      g_dongle.onBleRxBytes(chunk, avail);
+      head = s_bleRxHead.load(std::memory_order_acquire);
+    }
+  }
+}
 std::atomic<int8_t>       s_rssi{0};
 uint32_t                  s_rssiMs              = 0U;
 char                      s_peerName[32]        = "";
@@ -427,6 +517,10 @@ esp_timer_handle_t       s_reattemptCancelTimer = nullptr;
 std::atomic<bool>        s_connectInFlight{false};
 std::atomic<bool>        s_scanWantPeer{false};
 std::atomic<bool>        s_peerHit{false};
+char                     s_hitAddrStr[20]  = "";
+uint8_t                  s_hitAddrType     = 0U;
+int8_t                   s_hitRssi         = -60;
+char                     s_hitName[28]     = "";
 BLEAdvertisedDevice      s_capturedAdv;
 #if defined(CONFIG_NIMBLE_ENABLED)
 ble_gap_event_listener   s_p4GapListener = {};
@@ -648,34 +742,13 @@ void ensureReattemptCancelTimer() {
 int onP4RawGapEvent(struct ble_gap_event* event, void* arg) {
   (void)arg;
   if (!event) return 0;
+  // STRICT LOCK-FREE NIMBLE CALLBACK: zero mutexes, zero NVS, zero UI, zero Serial/SD I/O!
   switch (event->type) {
-    case BLE_GAP_EVENT_CONNECT: {
-      struct ble_gap_conn_desc desc;
-      if (event->connect.status == 0 && ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
-        p4BleLogf("GAP CONNECT status=0 h=%u itvl=%u(%.2fms) lat=%u supTmo=%u(%ums) peerType=%u peer=%02X:%02X:%02X:%02X:%02X:%02X",
-                  static_cast<unsigned>(event->connect.conn_handle),
-                  static_cast<unsigned>(desc.conn_itvl), static_cast<double>(desc.conn_itvl) * 1.25,
-                  static_cast<unsigned>(desc.conn_latency),
-                  static_cast<unsigned>(desc.supervision_timeout), static_cast<unsigned>(desc.supervision_timeout) * 10U,
-                  static_cast<unsigned>(desc.peer_ota_addr.type),
-                  desc.peer_ota_addr.val[5], desc.peer_ota_addr.val[4], desc.peer_ota_addr.val[3],
-                  desc.peer_ota_addr.val[2], desc.peer_ota_addr.val[1], desc.peer_ota_addr.val[0]);
-      } else {
-        p4BleLogf("GAP CONNECT FAILED status=%d (0x%x) h=%u",
-                  event->connect.status, static_cast<unsigned>(event->connect.status),
-                  static_cast<unsigned>(event->connect.conn_handle));
-      }
+    case BLE_GAP_EVENT_CONNECT:
       break;
-    }
     case BLE_GAP_EVENT_DISCONNECT: {
       s_lastGapDiscReason = static_cast<uint16_t>(event->disconnect.reason);
-      const uint8_t* v = event->disconnect.conn.peer_ota_addr.val;
-      p4BleLogf("GAP DISCONNECT reason=0x%03x (%d) h=%u peerType=%u peer=%02X:%02X:%02X:%02X:%02X:%02X",
-                static_cast<unsigned>(event->disconnect.reason), event->disconnect.reason,
-                static_cast<unsigned>(event->disconnect.conn.conn_handle),
-                static_cast<unsigned>(event->disconnect.conn.peer_ota_addr.type),
-                v[5], v[4], v[3], v[2], v[1], v[0]);
-      if (s_connectInFlight.load() && s_reattemptCancelTimer != nullptr) {
+      if (s_connectInFlight.load(std::memory_order_relaxed) && s_reattemptCancelTimer != nullptr) {
         s_pendingGapAbortReason = (event->disconnect.reason != 0) ? event->disconnect.reason : BLE_HS_ETIMEOUT;
         (void)esp_timer_stop(s_reattemptCancelTimer);
         (void)esp_timer_start_once(s_reattemptCancelTimer, 25000ULL);
@@ -683,12 +756,12 @@ int onP4RawGapEvent(struct ble_gap_event* event, void* arg) {
       break;
     }
     case BLE_GAP_EVENT_NOTIFY_RX: {
-      const uint16_t txH = s_fastCobsTxValHandle.load();
+      const uint16_t txH = s_fastCobsTxValHandle.load(std::memory_order_relaxed);
       if (txH != 0U && event->notify_rx.attr_handle == txH && event->notify_rx.om != nullptr) {
         uint8_t buf[524];
         uint16_t copiedLen = 0U;
         if (ble_hs_mbuf_to_flat(event->notify_rx.om, buf, sizeof(buf), &copiedLen) == 0 && copiedLen > 0U) {
-          g_dongle.onBulkInBytes(buf, copiedLen);
+          pushBleRxRingLockFree(buf, copiedLen);
         }
       }
       break;
@@ -929,21 +1002,19 @@ public:
   }
   void onDisconnect(BLEClient* c) override {
     (void)c;
-    const uint32_t prevStage = s_stage.load();
-    const uint32_t now       = nonzeroMs(millis());
-    s_connected.store(false);
-    s_lastDisconnectMs.store(now);
+    // STRICT LOCK-FREE CALLBACK: atomic state updates only (no Serial/SD/mutex/NVS calls)
+    const uint32_t now = nonzeroMs(millis());
+    s_connected.store(false, std::memory_order_relaxed);
+    s_lastDisconnectMs.store(now, std::memory_order_relaxed);
     s_chrRx = nullptr;
     s_chrTx = nullptr;
 #if defined(CONFIG_NIMBLE_ENABLED)
-    s_fastCobsRxValHandle.store(0U);
-    s_fastCobsTxValHandle.store(0U);
+    s_fastCobsRxValHandle.store(0U, std::memory_order_relaxed);
+    s_fastCobsTxValHandle.store(0U, std::memory_order_relaxed);
 #endif
-    s_autoFailStreak = 0U;           // silent fast re-acquire after settle
+    s_autoFailStreak = 0U;
     s_lastAutoMs     = now;
-    s_stateGen.fetch_add(1U);
-    p4BleLogf("DISCONNECT cb stage=%s lastReason=0x%03x",
-              stageName(prevStage), static_cast<unsigned>(s_lastGapDiscReason));
+    s_stateGen.fetch_add(1U, std::memory_order_relaxed);
   }
 };
 
@@ -953,19 +1024,37 @@ GdBleClientCb s_cliCb;
 class GdPeerScanCb : public BLEAdvertisedDeviceCallbacks {
 public:
   void onResult(BLEAdvertisedDevice dev) override {
-    if (!s_scanWantPeer.load() || s_peerHit.load()) return;
+    if (!s_scanWantPeer.load(std::memory_order_relaxed) || s_peerHit.load(std::memory_order_relaxed)) return;
     if (s_scanTargetAddr[0] == '\0') return;
-    // Strictly match ONLY "Gunk Dongle" prefix advertisements (C6 broadcasts Complete Local Name in primary ADV_IND)
     if (!dev.haveName() || !isGunkDongleName(dev.getName().c_str())) return;
-    const bool addrMatch = (strcasecmp(dev.getAddress().toString().c_str(), s_scanTargetAddr) == 0);
+    char addrBuf[20] = "";
+    const uint8_t* rawAddr = reinterpret_cast<const uint8_t*>(dev.getAddress().getNative());
+    if (rawAddr != nullptr) {
+      snprintf(addrBuf, sizeof(addrBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+               rawAddr[5], rawAddr[4], rawAddr[3], rawAddr[2], rawAddr[1], rawAddr[0]);
+    }
+    const bool addrMatch = (addrBuf[0] != '\0') && (strcasecmp(addrBuf, s_scanTargetAddr) == 0);
     const bool savedFallbackMatch = !addrMatch &&
                                     (strcasecmp(s_scanTargetAddr, s_bondedAddr) == 0) &&
                                     (s_peerName[0] == '\0' || strcasecmp(dev.getName().c_str(), s_peerName) == 0);
     if (!addrMatch && !savedFallbackMatch) return;
-    s_capturedAdv = dev;
-    s_peerHit.store(true);
-    s_scanWantPeer.store(false);
-    if (s_peerSem) xSemaphoreGive(s_peerSem);
+    strncpy(s_hitAddrStr, addrBuf, sizeof(s_hitAddrStr) - 1U);
+    s_hitAddrStr[sizeof(s_hitAddrStr) - 1U] = '\0';
+    s_hitAddrType = dev.getAddressType();
+    const int r   = dev.getRSSI();
+    s_hitRssi     = static_cast<int8_t>((r < -127) ? -127 : ((r > 0) ? 0 : r));
+    strncpy(s_hitName, dev.getName().c_str(), sizeof(s_hitName) - 1U);
+    s_hitName[sizeof(s_hitName) - 1U] = '\0';
+    s_peerHit.store(true, std::memory_order_release);
+    s_scanWantPeer.store(false, std::memory_order_relaxed);
+    if (s_peerSem) {
+      BaseType_t hpw = pdFALSE;
+      if (xPortInIsrContext()) {
+        (void)xSemaphoreGiveFromISR(s_peerSem, &hpw);
+      } else {
+        (void)xSemaphoreGive(s_peerSem);
+      }
+    }
   }
 };
 
@@ -975,7 +1064,7 @@ void onCobsNotifyCb(BLERemoteCharacteristic* chr, uint8_t* data, size_t len, boo
   (void)chr;
   (void)isNotify;
   if (data && len > 0U) {
-    g_dongle.onBulkInBytes(data, len);
+    pushBleRxRingLockFree(data, len);
   }
 }
 
@@ -1247,10 +1336,10 @@ bool passiveBurstFindPeer(const char* targetAddrOverride = nullptr) {
   s_scanTargetAddr[0] = '\0';
   if (hit) {
     p4BleLogf("SCAN hit name=\"%s\" addr=%s addrType=%u rssi=%d (+%lums) -> settle %lums",
-              s_capturedAdv.haveName() ? s_capturedAdv.getName().c_str() : "?",
-              s_capturedAdv.getAddress().toString().c_str(),
-              static_cast<unsigned>(s_capturedAdv.getAddressType()),
-              s_capturedAdv.getRSSI(),
+              s_hitName[0] ? s_hitName : "?",
+              s_hitAddrStr,
+              static_cast<unsigned>(s_hitAddrType),
+              static_cast<int>(s_hitRssi),
               static_cast<unsigned long>(millis() - scanT0),
               static_cast<unsigned long>(kPostScanSettleMs));
     vTaskDelay(pdMS_TO_TICKS(kPostScanSettleMs)); // 80 ms esp_hosted SDIO settle before connect()
@@ -1318,14 +1407,28 @@ bool activeFallbackFindPeer() {
       s_capturedAdv = singleGdDev;
       hit           = true;
     }
+    if (hit) {
+      const String aStr = s_capturedAdv.getAddress().toString();
+      strncpy(s_hitAddrStr, aStr.c_str(), sizeof(s_hitAddrStr) - 1U);
+      s_hitAddrStr[sizeof(s_hitAddrStr) - 1U] = '\0';
+      s_hitAddrType = s_capturedAdv.getAddressType();
+      const int r   = s_capturedAdv.getRSSI();
+      s_hitRssi     = static_cast<int8_t>((r < -127) ? -127 : ((r > 0) ? 0 : r));
+      if (s_capturedAdv.haveName()) {
+        strncpy(s_hitName, s_capturedAdv.getName().c_str(), sizeof(s_hitName) - 1U);
+        s_hitName[sizeof(s_hitName) - 1U] = '\0';
+      } else {
+        s_hitName[0] = '\0';
+      }
+    }
   }
   scan->clearResults();
   if (hit) {
     p4BleLogf("SCAN active-fallback hit name=\"%s\" addr=%s addrType=%u rssi=%d -> settle %lums",
-              s_capturedAdv.haveName() ? s_capturedAdv.getName().c_str() : "?",
-              s_capturedAdv.getAddress().toString().c_str(),
-              static_cast<unsigned>(s_capturedAdv.getAddressType()),
-              s_capturedAdv.getRSSI(),
+              s_hitName[0] ? s_hitName : "?",
+              s_hitAddrStr,
+              static_cast<unsigned>(s_hitAddrType),
+              static_cast<int>(s_hitRssi),
               static_cast<unsigned long>(kPostScanSettleMs));
     vTaskDelay(pdMS_TO_TICKS(kPostScanSettleMs)); // 80 ms esp_hosted SDIO settle before connect()
   }
@@ -1377,7 +1480,7 @@ void autoConnectStep() {
   BLEDevice::setMTU(kWantMtu);
   (void)s_client->setMTU(kWantMtu);
   setStage(ST_CONNECTING);
-  bool connOk = connectWith3500msTimeout(&s_capturedAdv);
+  bool connOk = connectAddrWith3500msTimeout(s_hitAddrStr, s_hitAddrType);
   for (uint8_t retry = 0U; !connOk && retry < 2U && autoEligible(); ++retry) {
     // Clean 220 ms esp_hosted SDIO VHCI settle after reattemptCancelTimerCb
     disconnectPersistentClient();
@@ -1386,7 +1489,7 @@ void autoConnectStep() {
       BLEDevice::setMTU(kWantMtu);
       (void)s_client->setMTU(kWantMtu);
       setStage(ST_CONNECTING);
-      connOk = connectWith3500msTimeout(&s_capturedAdv);
+      connOk = connectAddrWith3500msTimeout(s_hitAddrStr, s_hitAddrType);
     }
   }
   if (!connOk) {
@@ -1396,23 +1499,20 @@ void autoConnectStep() {
     bumpAutoFail();
     return;
   }
-  // Keep String alive on stack so nm is NEVER a dangling pointer into a freed temporary String!
-  const String nmStr = s_capturedAdv.haveName() ? s_capturedAdv.getName() : String();
-  const char*  nm    = (nmStr.length() > 0) ? nmStr.c_str() : nullptr;
-  if (!finalizeConnectedGatt(nm, static_cast<int8_t>(s_capturedAdv.getRSSI()))) {
+  const char* nm = (s_hitName[0] != '\0') ? s_hitName : nullptr;
+  if (!finalizeConnectedGatt(nm, s_hitRssi)) {
     setStage(ST_IDLE);
     bumpAutoFail();
     return;
   }
   // Persist updated factory MAC, addrType, and "Gunk Dongle-XX" name automatically across migrations
-  const String  capAddr = s_capturedAdv.getAddress().toString();
-  const uint8_t capType = s_capturedAdv.getAddressType();
+  const uint8_t capType = s_hitAddrType;
   const char*   capName = (nm && nm[0]) ? nm : s_peerName;
-  if (capAddr.length() > 0 &&
-      (strcasecmp(capAddr.c_str(), s_bondedAddr) != 0 ||
+  if (s_hitAddrStr[0] != '\0' &&
+      (strcasecmp(s_hitAddrStr, s_bondedAddr) != 0 ||
        capType != s_bondedAddrType ||
        (capName && capName[0] && strcasecmp(capName, s_peerName) != 0))) {
-    savePeerNvs(capAddr.c_str(), capType, capName);
+    savePeerNvs(s_hitAddrStr, capType, capName);
   }
   if (s_usbAttached.load() || !s_handheldBleOn.load()) {
     workerDisconnect();
@@ -1427,7 +1527,7 @@ void autoConnectStep() {
   const bool helloOk = g_dongle.isConnected();
   p4BleLogf("HELLO_INFO ok=%d totalStepMs=%lu name=\"%s\" addr=%s addrType=%u mtu=%u",
             helloOk ? 1 : 0, static_cast<unsigned long>(millis() - stepT0),
-            s_peerName, capAddr.c_str(), static_cast<unsigned>(capType),
+            s_peerName, s_hitAddrStr, static_cast<unsigned>(capType),
             static_cast<unsigned>(s_negMtu));
   s_autoFailStreak    = 0U;
   s_passiveMissStreak = 0U;
@@ -1549,7 +1649,10 @@ void workerPickerScan() {
   portEXIT_CRITICAL(&s_pickMux);
 
   p4BleLogf("PICKER scan done found=%d (top=\"%s\" %s)",
-            n, (n > 0) ? found[0].name : "", (n > 0) ? found[0].addr : "");
+            n, (n > 0) ? found[0].name : "NOT_FOUND_OR_BUSY", (n > 0) ? found[0].addr : "");
+  if (n == 0 && s_uiWantsResult.exchange(false)) {
+    postUi(false, "NO DONGLE FOUND (NOT_FOUND_OR_BUSY)");
+  }
   vTaskDelay(pdMS_TO_TICKS(120)); // 120 ms esp_hosted SDIO VHCI settle after scan teardown
   const bool wantAuto = s_autoBindSingle.exchange(false);
   if (wantAuto && n == 1 && found[0].status != GD_PICK_IN_USE &&
@@ -1854,6 +1957,14 @@ void gunkdongBleClientEarlyHeapReserve() {
   if (!s_peerSem) {
     s_peerSem = xSemaphoreCreateBinary();
   }
+  if (!s_bleRxRing) {
+    s_bleRxRing = static_cast<uint8_t*>(
+        heap_caps_calloc(1, kBleRxRingCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_bleRxRing) {
+      s_bleRxRing = static_cast<uint8_t*>(
+          heap_caps_calloc(1, kBleRxRingCap, MALLOC_CAP_8BIT));
+    }
+  }
   if (!s_workerStack) {
     s_workerStack = static_cast<StackType_t*>(
         heap_caps_aligned_alloc(16U, kWorkerStackBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -1882,6 +1993,14 @@ void gunkdongBleClientEarlyHeapReserve() {
 void gunkdongBleClientStartShell() {
 #if GD_P4_BLE_OK
   if (!s_shellArmed.load() || s_worker.load() != nullptr) return;
+  if (s_rxDrainTask.load() == nullptr) {
+    TaskHandle_t dh = nullptr;
+    if (xTaskCreatePinnedToCore(bleRxDrainTaskEntry, "Task_BleRxDrain",
+                                kRxDrainStackBytes / sizeof(StackType_t), nullptr,
+                                kRxDrainPrio, &dh, kWorkerCore) == pdPASS) {
+      s_rxDrainTask.store(dh);
+    }
+  }
   TaskHandle_t h = xTaskCreateStaticPinnedToCore(
       bleWorkerTask, "Task_BleWorker", kWorkerStackBytes / sizeof(StackType_t), nullptr,
       kWorkerPrio, s_workerStack, s_workerTcb, kWorkerCore);
@@ -1956,6 +2075,7 @@ void gunkdongBleClientSetHandheldBleEnabled(bool enabled) {
     if (s_peerSem) (void)xSemaphoreGive(s_peerSem);
 #endif
     s_connected.store(false);
+    requestBleRxRingFlush();
     g_dongle.clearBleLiveState();
     (void)postWorker(kCmdDisconnect);
   } else if (!prev) {
@@ -2217,6 +2337,7 @@ void gunkdongBleClientDisconnect() {
   if (s_peerSem) (void)xSemaphoreGive(s_peerSem);
 #endif
   s_connected.store(false);
+  requestBleRxRingFlush();
   (void)postWorker(kCmdDisconnect);
   s_stateGen.fetch_add(1U);
 }
@@ -2349,8 +2470,11 @@ void gunkdongBleClientService(bool usbAttached) {
   superviseInit();
   const bool wasUsb = s_usbAttached.exchange(usbAttached);
   if (usbAttached) {
-    if (!wasUsb && s_connected.load()) {
-      gunkdongBleClientDisconnect();      // wired USB-C GunkDong -> pure USB mode
+    if (!wasUsb) {
+      requestBleRxRingFlush();            // M-3: immediately flush stale BLE SPSC ring on USB attach!
+      if (s_connected.load()) {
+        gunkdongBleClientDisconnect();    // wired USB-C GunkDong -> pure USB mode
+      }
     }
     return;
   }
@@ -2359,6 +2483,16 @@ void gunkdongBleClientService(bool usbAttached) {
     s_lastAutoMs     = 0U;
     (void)postWorker(kCmdKick);
     s_stateGen.fetch_add(1U);
+  }
+}
+
+void gunkdongBleClientGetRxStats(uint32_t& outNotifsTotal, uint32_t& outRingDrops, bool resetCounts) {
+  if (resetCounts) {
+    outNotifsTotal = s_bleNotifTotal.exchange(0U, std::memory_order_relaxed);
+    outRingDrops   = s_bleRxDrops.exchange(0U, std::memory_order_relaxed);
+  } else {
+    outNotifsTotal = s_bleNotifTotal.load(std::memory_order_relaxed);
+    outRingDrops   = s_bleRxDrops.load(std::memory_order_relaxed);
   }
 }
 

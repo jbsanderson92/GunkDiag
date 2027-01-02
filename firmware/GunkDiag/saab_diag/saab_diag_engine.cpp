@@ -576,6 +576,14 @@ public:
         return transmitTaggedFrame(busId, canId, data, clampedDlc, flags, 180UL);
     }
 
+    int canIsotpTransceiveHw(SaabDiag::BusType bus, uint16_t reqId, uint16_t respId,
+                             const uint8_t* txBuf, size_t txLen,
+                             uint8_t* outRxBuf, size_t maxRx, size_t& outRxLen,
+                             uint32_t timeoutMs) override {
+        return g_dongle.canIsotpTransceiveHw(bus, reqId, respId, txBuf, txLen,
+                                             outRxBuf, maxRx, outRxLen, timeoutMs);
+    }
+
     bool canReceiveFrame(SaabDiag::BusType bus,
                          uint16_t&         outCanId,
                          uint8_t           outData[8],
@@ -794,8 +802,8 @@ struct SaabDiagWorkspace {
         active.cfgEdit.cfgIdx    = -1;
         sec.fwWiz.stage          = SD_CIM_FW_STEP1_CONNECT;
         sec.fwWiz.targetApplyMod = true;
-        sdCopyStr(sec.fwWiz.headline, sizeof(sec.fwWiz.headline), "Step 1/4: Connect Wired USB-C to Vehicle");
-        sdCopyStr(sec.fwWiz.detail, sizeof(sec.fwWiz.detail), "Tap Step 1 to verify USB-C link, voltage & 12842079AA ID");
+        sdCopyStr(sec.fwWiz.headline, sizeof(sec.fwWiz.headline), "Step 1/4: Connect USB-C or Wireless BLE to Vehicle");
+        sdCopyStr(sec.fwWiz.detail, sizeof(sec.fwWiz.detail), "Tap Step 1 to verify link, voltage & CIM ID");
     }
 };
 
@@ -808,7 +816,10 @@ SaabDiag::VehicleEra currentDetectedEraForSas() {
 
 void notifyWorkspaceSecDeny(const char* msg) {
     if (g_ws && g_stateMux) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+            icm2UiPostNonFaultToast("DIAG BUSY");
+            return;
+        }
         sdCopyStr(g_ws->status.statusText, sizeof(g_ws->status.statusText),
                   (msg && msg[0]) ? msg : "UNLOCK SECURITY ACCESS VIA VAULT OR 68K CARD");
         g_ws->status.stateSeq = g_stateSeq.fetch_add(1U, std::memory_order_acq_rel) + 1U;
@@ -2773,16 +2784,24 @@ bool saabDiagEnterSession(const char* hintVin, bool autoScanModules) {
     if (!ensureSaabDiagInitialized()) return false;
     // Pause background ICM67 periodic CAN transmissions cleanly on session entry
     g_sessionActive.store(true, std::memory_order_release);
+    // Enable filtered/token-bucketed BLE live-diag raw mode ONLY in Live Module Diagnostics (autoScanModules == true)
+    g_dongle.setLiveDiagRawMode(autoScanModules);
 
     if (!autoScanModules) {
-        xSemaphoreTake(g_stateMux, portMAX_DELAY);
+        if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+            icm2UiPostNonFaultToast("DIAG BUSY");
+            return false;
+        }
         setStatusLocked(false, "READY");
         xSemaphoreGive(g_stateMux);
         return true;
     }
 
     bool needLoad = false;
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+        icm2UiPostNonFaultToast("DIAG BUSY");
+        return false;
+    }
     needLoad = !g_ws->status.manifestLoaded;
     xSemaphoreGive(g_stateMux);
 
@@ -2796,6 +2815,7 @@ bool saabDiagEnterSession(const char* hintVin, bool autoScanModules) {
 }
 
 void saabDiagExitSession() {
+    g_dongle.setLiveDiagRawMode(false);
     if (!g_ws) {
         g_activeBusMask.store(0U, std::memory_order_release);
         g_sessionActive.store(false, std::memory_order_release);
@@ -2822,6 +2842,7 @@ void saabDiagExitSession() {
 }
 
 void saabDiagExitSessionAndFreePsram() {
+    g_dongle.setLiveDiagRawMode(false);
     if (!g_ws && !g_workerTask) {
         g_activeBusMask.store(0U, std::memory_order_release);
         g_sessionActive.store(false, std::memory_order_release);
@@ -2936,17 +2957,26 @@ void saabDiagRequestWriteCfg3B(uint8_t cfgIdx, uint8_t optIdx, bool forcePreview
 // Security / Marriage / Keys / 93LC66 Backup Public API
 // =============================================================================
 void saabDiagCopySecurityView(SaabDiagSecurityView& out) {
+    static SaabDiagSecurityView s_cachedSec{};
+    static bool                 s_hasCachedSec = false;
     if (!g_ws || !g_stateMux) {
         memset(&out, 0, sizeof(out));
         return;
     }
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (g_ws) {
-        out = g_ws->sec;
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(5)) == pdTRUE) {
+        if (g_ws) {
+            out            = g_ws->sec;
+            s_cachedSec    = out;
+            s_hasCachedSec = true;
+        } else {
+            memset(&out, 0, sizeof(out));
+        }
+        xSemaphoreGive(g_stateMux);
+    } else if (s_hasCachedSec) {
+        out = s_cachedSec;
     } else {
         memset(&out, 0, sizeof(out));
     }
-    xSemaphoreGive(g_stateMux);
 }
 
 size_t saabDiagVinSyncTargetCount() {
@@ -3028,7 +3058,10 @@ bool saabDiagRequestCimSasZeroCal() {
 
 void saabDiagAdvanceAddCimChain(SaabDiagAddCimChainStage nextStage) {
     if (!g_ws || !g_stateMux) return;
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+        icm2UiPostNonFaultToast("DIAG BUSY");
+        return;
+    }
     if (g_ws) {
         g_ws->sec.addCimChainStage = nextStage;
         bumpStateSeqLocked();
@@ -3147,7 +3180,10 @@ bool saabDiagRequestCimFwWizStep4Flash() {
 
 void saabDiagCimPageWizClearOpLog() {
     if (!g_ws || !g_stateMux) return;
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+        icm2UiPostNonFaultToast("DIAG BUSY");
+        return;
+    }
     if (g_ws) {
         SaabDiagCimPageWizView& pw = g_ws->sec.pageWiz;
         pw.opRunning       = false;
@@ -3212,7 +3248,10 @@ bool saabDiagRequestCimLiveEepromRead() {
 
 void saabDiagStageCimNvmAdjustment(uint8_t fieldId, int deltaOrVal) {
     if (!g_ws || !g_stateMux) return;
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(25)) != pdTRUE) {
+        icm2UiPostNonFaultToast("DIAG BUSY");
+        return;
+    }
     if (g_ws) {
         secStageCimNvmAdjustmentLocked(fieldId, deltaOrVal);
         bumpStateSeqLocked();
@@ -3267,6 +3306,8 @@ uint32_t saabDiagStateSeq() {
 }
 
 void saabDiagCopyStatus(SaabDiagStatusView& out) {
+    static SaabDiagStatusView s_cachedStatus{};
+    static bool               s_hasCachedStatus = false;
     memset(&out, 0, sizeof(out));
     out.detectedEra       = SaabDiag::VehicleEra::UNKNOWN;
     out.selectedEraFilter = 0xFFU;
@@ -3274,47 +3315,76 @@ void saabDiagCopyStatus(SaabDiagStatusView& out) {
         sdCopyStr(out.statusText, sizeof(out.statusText), "NOT INITIALIZED");
         return;
     }
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (g_ws) {
-        out = g_ws->status;
-    } else {
-        sdCopyStr(out.statusText, sizeof(out.statusText), "NOT INITIALIZED");
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(5)) == pdTRUE) {
+        if (g_ws) {
+            out               = g_ws->status;
+            s_cachedStatus    = out;
+            s_hasCachedStatus = true;
+        } else {
+            sdCopyStr(out.statusText, sizeof(out.statusText), "NOT INITIALIZED");
+        }
+        xSemaphoreGive(g_stateMux);
+    } else if (s_hasCachedStatus) {
+        out = s_cachedStatus;
     }
-    xSemaphoreGive(g_stateMux);
 }
 
 size_t saabDiagCopyFilteredModules(uint8_t eraFilter, SaabDiagModuleSummary* out, size_t maxOut, int* outManifestIndices) {
     (void)eraFilter;
+    static SaabDiagModuleSummary s_cachedMods[28]{};
+    static int                   s_cachedModIdx[28]{};
+    static size_t                s_cachedModCnt = 0U;
     if (!g_ws || !g_stateMux || !out || maxOut == 0U) return 0U;
     size_t n = 0U;
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    // Strictly live-VIN driven: return 0 modules when no live vehicle VIN is detected
-    if (g_ws && g_ws->status.vehicleDetected && g_ws->status.detectedEra != SaabDiag::VehicleEra::UNKNOWN) {
-        const uint8_t bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(g_ws->status.detectedEra));
-        for (uint8_t i = 0U; i < g_ws->moduleCount && n < maxOut; ++i) {
-            if ((g_ws->modules[i].eraMask & bit) == 0U) continue;
-            if (g_ws->status.presenceChecked && !g_ws->modules[i].presentOnCar) continue;
-            out[n] = g_ws->modules[i];
-            if (outManifestIndices) outManifestIndices[n] = static_cast<int>(i);
-            n++;
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(5)) == pdTRUE) {
+        // Strictly live-VIN driven: return 0 modules when no live vehicle VIN is detected
+        if (g_ws && g_ws->status.vehicleDetected && g_ws->status.detectedEra != SaabDiag::VehicleEra::UNKNOWN) {
+            const uint8_t bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(g_ws->status.detectedEra));
+            for (uint8_t i = 0U; i < g_ws->moduleCount && n < maxOut; ++i) {
+                if ((g_ws->modules[i].eraMask & bit) == 0U) continue;
+                if (g_ws->status.presenceChecked && !g_ws->modules[i].presentOnCar) continue;
+                out[n] = g_ws->modules[i];
+                if (outManifestIndices) outManifestIndices[n] = static_cast<int>(i);
+                if (n < 28U) {
+                    s_cachedMods[n]   = g_ws->modules[i];
+                    s_cachedModIdx[n] = static_cast<int>(i);
+                }
+                n++;
+            }
         }
+        s_cachedModCnt = (n < 28U) ? n : 28U;
+        xSemaphoreGive(g_stateMux);
+        return n;
     }
-    xSemaphoreGive(g_stateMux);
-    return n;
+    const size_t cp = (s_cachedModCnt < maxOut) ? s_cachedModCnt : maxOut;
+    for (size_t i = 0U; i < cp; ++i) {
+        out[i] = s_cachedMods[i];
+        if (outManifestIndices) outManifestIndices[i] = s_cachedModIdx[i];
+    }
+    return cp;
 }
 
 bool saabDiagCopyActiveModule(SaabDiagActiveModuleView& out) {
+    static SaabDiagActiveModuleView s_cachedActive{};
+    static bool                     s_hasCachedActive = false;
     if (!g_ws || !g_stateMux) {
         out.loaded = false;
         return false;
     }
-    xSemaphoreTake(g_stateMux, portMAX_DELAY);
-    if (g_ws) {
-        out = g_ws->active;
+    if (xSemaphoreTake(g_stateMux, pdMS_TO_TICKS(5)) == pdTRUE) {
+        if (g_ws) {
+            out               = g_ws->active;
+            s_cachedActive    = out;
+            s_hasCachedActive = true;
+        } else {
+            out.loaded = false;
+        }
+        xSemaphoreGive(g_stateMux);
+    } else if (s_hasCachedActive) {
+        out = s_cachedActive;
     } else {
         out.loaded = false;
     }
-    xSemaphoreGive(g_stateMux);
     return out.loaded;
 }
 

@@ -66,6 +66,10 @@ struct CimExtraOpts {
     bool    noIcm        = false;
     bool    pushStartOn  = true; // CIM-Native Push-to-Start ([ Start Engine ] when Key == ON & 0 RPM)
     bool    fob4thStartOn= true; // 5s 4th-Button Fob Hold Crank (while Key == ON & 0 RPM, mutes Panic)
+    uint8_t r5TrigMode   = CIM_RS_TRIG_OFF;  // [EXPERIMENTAL] UEC R5 Parked Remote Start (Default OFF!)
+    uint8_t r5HoldMode   = CIM_RS_HOLD_5S;   // 0=5s, 1=8s, 2=10s (9.5s PCF7946 margin)
+    uint8_t r5IdleMode   = CIM_RS_IDLE_15M;  // 1=5m, 2=10m, 3=15m (Def), 4=20m, 5=30m (2-Cycle Max)
+    bool    r5HwConfirmed= false;            // Mandatory: 2003-2006 Auto + UEC Fuse 24 + Relay R5 + 15 A, >= 45 V Schottky, e.g. 15SQ045 / MBR1545
 
     bool operator==(const CimExtraOpts& o) const {
         return sclDelete == o.sclDelete &&
@@ -78,20 +82,27 @@ struct CimExtraOpts {
                comfortFlash == o.comfortFlash &&
                noIcm == o.noIcm &&
                pushStartOn == o.pushStartOn &&
-               fob4thStartOn == o.fob4thStartOn;
+               fob4thStartOn == o.fob4thStartOn &&
+               r5TrigMode == o.r5TrigMode &&
+               r5HoldMode == o.r5HoldMode &&
+               r5IdleMode == o.r5IdleMode &&
+               r5HwConfirmed == o.r5HwConfirmed;
     }
     bool operator!=(const CimExtraOpts& o) const { return !(*this == o); }
 };
 
 struct UecExtraOpts {
-    uint8_t cornerMode   = 1U; // 0=OFF, 1=Steering + Blinker (<28 mph), 2=Blinker Only (<28 mph)
-    uint8_t bulbMode     = GUNK_BULB_HALOGEN_STOCK; // 0=Stock Halogen, 1=Smart LED (Cold OFF + ~75mA ON), 2=Full LED (All Checks OFF)
-    uint8_t nightVoltIdx = 1U; // 0=12.2V, 1=12.6V, 2=13.0V, 3=13.4V
-    uint8_t drlVoltIdx   = 3U; // 0=9.5V, 1=10.5V, 2=11.5V, 3=12.6V, 4=100% DC Lock (Xenon/LED)
+    uint8_t cornerMode      = 1U; // 0=OFF, 1=Steering + Blinker (<28 mph), 2=Blinker Only (<28 mph)
+    uint8_t bulbMode        = GUNK_BULB_HALOGEN_STOCK; // 0=Stock Halogen, 1=Smart LED (Cold OFF + ~75mA ON), 2=Full LED (All Checks OFF)
+    uint8_t nightVoltIdx    = 1U; // 0=12.2V, 1=12.6V, 2=13.0V, 3=13.4V
+    uint8_t drlVoltIdx      = 3U; // 0=9.5V, 1=10.5V, 2=11.5V, 3=12.6V, 4=100% DC Lock (Xenon/LED)
+    bool    r5RemoteStartEn = false; // [EXPERIMENTAL] Relay R5 750ms Watchdog + 32m Cap (Default OFF!)
+    bool    r5HwConfirmed   = false;
 
     bool operator==(const UecExtraOpts& o) const {
         return cornerMode == o.cornerMode && bulbMode == o.bulbMode &&
-               nightVoltIdx == o.nightVoltIdx && drlVoltIdx == o.drlVoltIdx;
+               nightVoltIdx == o.nightVoltIdx && drlVoltIdx == o.drlVoltIdx &&
+               r5RemoteStartEn == o.r5RemoteStartEn && r5HwConfirmed == o.r5HwConfirmed;
     }
     bool operator!=(const UecExtraOpts& o) const { return !(*this == o); }
 };
@@ -762,7 +773,7 @@ static bool secIsCompatibleCim12842079Pn(uint32_t endPnNum, uint32_t swPnNum, ui
 }
 
 static bool verifyLiveCim12842079PnGateHandheld() {
-    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, true);
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
     char pnCB[20]{}, pnC1[20]{}, pnC2[20]{}, pnCC[20]{};
     const bool okCB = readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xCBU, pnCB, sizeof(pnCB));
     const bool okC1 = readAsciiDid(GD_BUS_PBUS_500K, 0x245U, 0xC1U, pnC1, sizeof(pnC1));
@@ -2116,13 +2127,17 @@ bool flashOnePassModuleByIndex(int modIdx) {
     auto buildUecBlkFromStaged = [&](const UecExtraOpts& u) -> GunkModOptionBlock {
         const uint8_t vreg = (u.drlVoltIdx >= 4U) ? GUNK_VREG_DC_100_LOCK
                            : ((u.nightVoltIdx >= 2U) ? GUNK_VREG_NIGHT_13V4 : GUNK_VREG_BULB_SAVER_12V6);
+        const bool r5On = u.r5RemoteStartEn && u.r5HwConfirmed;
         GunkModOptionBlock b = gunk_fw::makeUecOptionBlock(
             u.cornerMode != 0U, 28U, true, 25U, true,
-            u.bulbMode, u.bulbMode, u.bulbMode, vreg);
-        b.param7 = static_cast<uint8_t>(u.nightVoltIdx & 0x03U);
-        b.param8 = static_cast<uint8_t>((u.cornerMode & 0x03U) | ((u.drlVoltIdx & 0x07U) << 2U) | 0x80U);
+            u.bulbMode, u.bulbMode, u.bulbMode, vreg, r5On);
+        b.param8 = static_cast<uint8_t>((u.cornerMode & 0x03U) |
+                                        ((u.drlVoltIdx & 0x07U) << 2U) |
+                                        ((u.nightVoltIdx & 0x03U) << 5U) |
+                                        0x80U);
+        b.param7 = r5On ? kUecOptP7R5ArmMagic : static_cast<uint8_t>(u.nightVoltIdx & 0x03U);
         finalizeGunkOptionBlock(b, kGunkModIdUec,
-                                (u.cornerMode != 0U) || (u.bulbMode != 0U) || (vreg != 0U));
+                                (u.cornerMode != 0U) || (u.bulbMode != 0U) || (vreg != 0U) || r5On);
         return b;
     };
     auto buildRecBlkFromStaged = [&](const RecExtraOpts& r) -> GunkModOptionBlock {
@@ -2358,13 +2373,14 @@ void runAsyncJob(void (*fn)(int), int arg) {
 }
 
 // Sub-250ms Two-Stage READ CAR + On-CIM DID 0xF8 Gunked Sweep & Auto-Heal
-void jobCheckCarModules(int) {
+void jobCheckCarModules(int arg) {
+    const bool silentAuto = (arg != 0);
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     if (!((ls.usbAttached || ls.bleConnected) && ls.protoReady) || ls.vbatMv < 8000U) {
         s_v25.carProfileLoaded = false;
         setStatusMsg(gunk_vtis::kLiveCarGateBlockMsg);
-        toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
+        if (!silentAuto) toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
 
@@ -2390,7 +2406,7 @@ void jobCheckCarModules(int) {
     if (!fast.ok || fast.scan.cim_online == 0U) {
         s_v25.carProfileLoaded = false;
         setStatusMsg(gunk_vtis::kLiveCarGateBlockMsg);
-        toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
+        if (!silentAuto) toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
         return;
     }
 
@@ -2446,19 +2462,19 @@ void jobCheckCarModules(int) {
         }
     }
 
-    // Background Auto-SAS on working /tech2/gunk_tech2_work.bin whenever live VIN is read with key ON!
+    // Background Auto-SAS on existing working /tech2/gunk_tech2_work.bin whenever live VIN is read with key ON!
+    // Never probe an empty SD slot or clone a 32 MB master image during background Auto-READ CAR.
     if (fast.scan.ign_on != 0U && strlen(s_v25.carVin) == 17U) {
-        if ((boardHalSdMounted() || boardHalReprobeSdNow())) {
+        if (boardHalSdMounted()) {
             Spi2Guard guard(true);
-            char workCard[64] = "";
-            if (sasEnsureWorkingTech2CardNoLock(workCard, sizeof(workCard))) {
+            if (SD.exists(SAS_WORKING_CARD_PATH)) {
                 uint8_t ssa714[gunk_vtis::kTech2SsaRecordBytes]{};
-                if (sasReadSsaNoLock(workCard, ssa714)) {
+                if (sasReadSsaNoLock(SAS_WORKING_CARD_PATH, ssa714)) {
                     gunk_vtis::SasGrantSummary sasSum{};
                     if (gunk_vtis::authorizeOfflineSsa714(
                             ssa714, s_v25.carVin, makeHandheldVtisKeySolverCb(),
                             nullptr, true, sasSum)) {
-                        File wf = SD.open(workCard, "r+");
+                        File wf = SD.open(SAS_WORKING_CARD_PATH, "r+");
                         if (wf && wf.size() >= (gunk_vtis::kTech2SsaOffset + sizeof(ssa714))) {
                             wf.seek(gunk_vtis::kTech2SsaOffset);
                             (void)wf.write(ssa714, sizeof(ssa714));
@@ -2490,7 +2506,9 @@ void jobCheckCarModules(int) {
                  (s_v25.carPlatformCode == 2U) ? "9460" : "9440",
                  onlineCnt, customCnt);
     }
-    toastMsg(msg);
+    if (!silentAuto) {
+        toastMsg(msg);
+    }
 }
 
 void jobFlashModuleOrAll(int arg) {
@@ -2528,7 +2546,15 @@ void jobDetectWheelButtonReadOnly(int forDown) {
     setStatusMsg(forDown ? "Press Steering Wheel Button for Downshift (-)..."
                          : "Press Steering Wheel Button for Upshift (+)...");
     (void)g_dongle.pulseHvwu(160U);
-    (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, true);
+    const bool bleSniff = g_dongle.isBleLinkActive();
+    if (bleSniff) {
+        const uint16_t kWheelId290 = 0x290U;
+        (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, false);
+        (void)g_dongle.configureRawCanFilter(
+            GD_RAW_FLT_ENABLE_IBUS | GD_RAW_FLT_USE_EXPLICIT, 16U, &kWheelId290, 1U);
+    } else {
+        (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, true);
+    }
     g_dongle.clearSniffer();
 
     uint8_t gotBtn = CIM_WBTN_OFF;
@@ -2542,6 +2568,9 @@ void jobDetectWheelButtonReadOnly(int forDown) {
                 if (b != CIM_WBTN_OFF) { gotBtn = b; break; }
             }
         }
+    }
+    if (bleSniff) {
+        (void)g_dongle.disableRawCanStream();
     }
     if (gotBtn == CIM_WBTN_OFF) {
         toastMsg("NO STEERING WHEEL BUTTON DETECTED");
@@ -2692,18 +2721,31 @@ void jobReadExtraModSettings(int subMod) {
             c.dnBtn     = (blk.param5 != blk.param4) ? blk.param5 : CIM_WBTN_OFF;
         }
         c.tcmTrigger        = (blk.param7 <= 3U) ? blk.param7 : CIM_TCM_BTN_OFF;
+        c.pushStartOn       = (blk.param8 == 0U) || ((blk.param8 & kCimOptP8PushStartEn) != 0U);
+        c.fob4thStartOn     = (blk.param8 == 0U) || ((blk.param8 & kCimOptP8Fob4thStartEn) != 0U);
+        {
+            const CimR5RemoteStartConfig r5 = decodeCimR5RemoteStartConfig(blk);
+            c.r5HwConfirmed = r5.hwChecklistConfirmed;
+            c.r5TrigMode    = r5.enabled ? r5.triggerMode : CIM_RS_TRIG_OFF;
+            c.r5HoldMode    = r5.holdSecMode;
+            c.r5IdleMode    = r5.idleMinMode;
+        }
         s_v25.cimBase       = c;
         s_v25.cimStaged     = c;
         s_v25.cimSyncedOnce = true;
         toastMsg("READ CURRENT STEERING & KEY SETTINGS");
     } else if (subMod == 1) {
         UecExtraOpts u{};
+        u.r5RemoteStartEn = isUecR5RemoteStartEnabled(blk);
+        u.r5HwConfirmed   = u.r5RemoteStartEn;
         if ((blk.param8 & 0x80U) != 0U) {
             u.cornerMode   = static_cast<uint8_t>(blk.param8 & 0x03U);
             if (u.cornerMode > 2U) u.cornerMode = 1U;
             u.drlVoltIdx   = static_cast<uint8_t>((blk.param8 >> 2U) & 0x07U);
             if (u.drlVoltIdx > 4U) u.drlVoltIdx = 3U;
-            u.nightVoltIdx = static_cast<uint8_t>(blk.param7 & 0x03U);
+            u.nightVoltIdx = u.r5RemoteStartEn
+                                 ? static_cast<uint8_t>((blk.param8 >> 5U) & 0x03U)
+                                 : static_cast<uint8_t>(blk.param7 & 0x03U);
         } else {
             u.cornerMode   = ((blk.flags & 0x01U) != 0U) ? 1U : 0U;
             u.nightVoltIdx = (blk.param6 == GUNK_VREG_NIGHT_13V4) ? 3U : 1U;
@@ -3012,6 +3054,10 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
     GunkModOptionBlock blk{};
     if (subMod == 0) {
         const CimExtraOpts& c = s_v25.cimStaged;
+        if (c.r5TrigMode != CIM_RS_TRIG_OFF && !c.r5HwConfirmed) {
+            toastMsg("CONFIRM FUSE 24 + R5 + 15A DIODE (->R11:86)");
+            return;
+        }
         const uint8_t effUp = (c.mautoMode == CIM_MAUTO_UI_OFF) ? CIM_WBTN_OFF : c.upBtn;
         const uint8_t effDn = (c.mautoMode == CIM_MAUTO_UI_OFF) ? CIM_WBTN_OFF : c.dnBtn;
         if (effUp != CIM_WBTN_OFF && effUp == effDn) {
@@ -3028,17 +3074,32 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
         blk.param8 = static_cast<uint8_t>((c.pushStartOn ? kCimOptP8PushStartEn : 0U) |
                                           (c.fob4thStartOn ? kCimOptP8Fob4thStartEn : 0U) |
                                           (5U << 4U));
+        CimR5RemoteStartConfig r5{};
+        r5.enabled              = (c.r5TrigMode != CIM_RS_TRIG_OFF) && c.r5HwConfirmed;
+        r5.hwChecklistConfirmed = c.r5HwConfirmed;
+        r5.triggerMode          = (c.r5TrigMode == CIM_RS_TRIG_OFF) ? CIM_RS_TRIG_5X_LOCK : c.r5TrigMode;
+        r5.holdSecMode          = c.r5HoldMode;
+        r5.idleMinMode          = c.r5IdleMode;
+        encodeCimR5RemoteStartConfig(blk, r5);
         finalizeGunkOptionBlock(blk, kGunkModIdCim, c.comfortOn);
     } else if (subMod == 1) {
         const UecExtraOpts& u = s_v25.uecStaged;
+        if (u.r5RemoteStartEn && !u.r5HwConfirmed) {
+            toastMsg("CONFIRM FUSE 24 + R5 + 15A DIODE (->R11:86)");
+            return;
+        }
         const uint8_t vreg = (u.drlVoltIdx >= 4U) ? GUNK_VREG_DC_100_LOCK
                            : ((u.nightVoltIdx >= 2U) ? GUNK_VREG_NIGHT_13V4 : GUNK_VREG_BULB_SAVER_12V6);
+        const bool r5On = u.r5RemoteStartEn && u.r5HwConfirmed;
         blk = gunk_fw::makeUecOptionBlock(u.cornerMode != 0U, 28U, true, 25U, true,
-                                          u.bulbMode, u.bulbMode, u.bulbMode, vreg);
-        blk.param7 = static_cast<uint8_t>(u.nightVoltIdx & 0x03U);
-        blk.param8 = static_cast<uint8_t>((u.cornerMode & 0x03U) | ((u.drlVoltIdx & 0x07U) << 2U) | 0x80U);
+                                          u.bulbMode, u.bulbMode, u.bulbMode, vreg, r5On);
+        blk.param8 = static_cast<uint8_t>((u.cornerMode & 0x03U) |
+                                          ((u.drlVoltIdx & 0x07U) << 2U) |
+                                          ((u.nightVoltIdx & 0x03U) << 5U) |
+                                          0x80U);
+        blk.param7 = r5On ? kUecOptP7R5ArmMagic : static_cast<uint8_t>(u.nightVoltIdx & 0x03U);
         finalizeGunkOptionBlock(blk, kGunkModIdUec,
-                                (u.cornerMode != 0U) || (u.bulbMode != 0U) || (vreg != 0U));
+                                (u.cornerMode != 0U) || (u.bulbMode != 0U) || (vreg != 0U) || r5On);
     } else if (subMod == 2) {
         const RecExtraOpts& r = s_v25.recStaged;
         const uint8_t vreg = (r.rearVoltIdx >= 2U) ? GUNK_VREG_NIGHT_13V4 : GUNK_VREG_BULB_SAVER_12V6;
@@ -3068,6 +3129,88 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
     memcpy(&req3B[2], &blk, 16U);
     if (handheldIsotpTransceive(bus, tx, rxId, req3B, 18U, rx, sizeof(rx), rxLen, 900U) &&
         rxLen >= 2U && rx[0] == 0x7BU) {
+        // Cooperative Dual-Module R5 Sync between Steering (CIM) and Front Fusebox (UEC)
+        if (subMod == 0 || subMod == 1) {
+            const bool wantR5 = (subMod == 0)
+                ? ((s_v25.cimStaged.r5TrigMode != CIM_RS_TRIG_OFF) && s_v25.cimStaged.r5HwConfirmed)
+                : (s_v25.uecStaged.r5RemoteStartEn && s_v25.uecStaged.r5HwConfirmed);
+            const uint8_t pBus   = (subMod == 0) ? GD_BUS_IBUS_SWCAN : GD_BUS_PBUS_500K;
+            const uint16_t pTx   = (subMod == 0) ? 0x24FU : 0x245U;
+            const uint16_t pRxId = pTx + 0x400U;
+            if (pBus == GD_BUS_IBUS_SWCAN) {
+                (void)g_dongle.pulseHvwu(160U);
+                (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, !g_dongle.isBleLinkActive());
+            } else {
+                (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+            }
+            const uint8_t reqP1A[2] = {0x1AU, kGunkOptDid};
+            uint8_t prx[32]{};
+            uint16_t prxLen = 0U;
+            GunkModOptionBlock pBlk{};
+            bool pSynced = false;
+            if (handheldIsotpTransceive(pBus, pTx, pRxId, reqP1A, 2U, prx, sizeof(prx), prxLen, 800U) &&
+                prxLen >= 18U && prx[0] == 0x5AU && prx[1] == kGunkOptDid &&
+                validateGunkOptionBlock(&prx[2], 16U, &pBlk)) {
+                if (subMod == 0) {
+                    setUecR5RemoteStartEnabled(pBlk, wantR5);
+                    finalizeGunkOptionBlock(pBlk, kGunkModIdUec, ((pBlk.mod_id_en & 0x80U) != 0U) || wantR5);
+                } else {
+                    CimR5RemoteStartConfig r5 = decodeCimR5RemoteStartConfig(pBlk);
+                    r5.enabled              = wantR5;
+                    r5.hwChecklistConfirmed = wantR5;
+                    if (wantR5 && r5.triggerMode == CIM_RS_TRIG_OFF) r5.triggerMode = CIM_RS_TRIG_5X_LOCK;
+                    encodeCimR5RemoteStartConfig(pBlk, r5);
+                    finalizeGunkOptionBlock(pBlk, kGunkModIdCim, (pBlk.mod_id_en & 0x80U) != 0U);
+                }
+                const uint16_t pAlgo = (subMod == 0) ? 0xFF00U : 0x0365U;
+                const uint16_t pAlt  = (subMod == 0) ? 0x034FU : 0U;
+                if (unlockModule27Handheld(pBus, pTx, pRxId, pAlgo, pAlt)) {
+                    uint8_t pReq3B[18]{0x3BU, kGunkOptDid};
+                    memcpy(&pReq3B[2], &pBlk, 16U);
+                    if (handheldIsotpTransceive(pBus, pTx, pRxId, pReq3B, 18U, prx, sizeof(prx), prxLen, 900U) &&
+                        prxLen >= 2U && prx[0] == 0x7BU) {
+                        pSynced = true;
+                        s_v25.gunked[(subMod == 0) ? 2 : 0] = true;
+                    }
+                }
+            }
+            if (wantR5 && !pSynced) {
+                // Fail-safe rollback so neither module stays half-armed!
+                if (bus == GD_BUS_PBUS_500K) {
+                    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+                } else {
+                    (void)g_dongle.pulseHvwu(160U);
+                    (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, !g_dongle.isBleLinkActive());
+                }
+                GunkModOptionBlock rb = blk;
+                if (subMod == 0) {
+                    CimR5RemoteStartConfig offCfg{};
+                    offCfg.enabled = false;
+                    encodeCimR5RemoteStartConfig(rb, offCfg);
+                } else {
+                    setUecR5RemoteStartEnabled(rb, false);
+                }
+                uint8_t rb3B[18]{0x3BU, kGunkOptDid};
+                memcpy(&rb3B[2], &rb, 16U);
+                (void)unlockModule27Handheld(bus, tx, rxId, f7PrimaryAlgo, f7AltAlgo);
+                (void)handheldIsotpTransceive(bus, tx, rxId, rb3B, 18U, rx, sizeof(rx), rxLen, 900U);
+                s_v25.cimStaged.r5TrigMode = CIM_RS_TRIG_OFF;
+                s_v25.uecStaged.r5RemoteStartEn = false;
+                s_v25.flashWriteActive = false;
+                flashFlightEndJob(false, "r5_partner_not_upgraded");
+                toastMsg("UPGRADE BOTH STEERING & FRONT FUSEBOX FIRST");
+                return;
+            }
+            s_v25.uecStaged.r5RemoteStartEn = wantR5;
+            s_v25.uecStaged.r5HwConfirmed   = wantR5 || s_v25.uecStaged.r5HwConfirmed;
+            s_v25.uecBase.r5RemoteStartEn   = wantR5;
+            s_v25.uecBase.r5HwConfirmed     = s_v25.uecStaged.r5HwConfirmed;
+            if (!wantR5) s_v25.cimStaged.r5TrigMode = CIM_RS_TRIG_OFF;
+            else if (s_v25.cimStaged.r5TrigMode == CIM_RS_TRIG_OFF) s_v25.cimStaged.r5TrigMode = CIM_RS_TRIG_5X_LOCK;
+            s_v25.cimStaged.r5HwConfirmed   = wantR5 || s_v25.cimStaged.r5HwConfirmed;
+            s_v25.cimBase.r5TrigMode        = s_v25.cimStaged.r5TrigMode;
+            s_v25.cimBase.r5HwConfirmed     = s_v25.cimStaged.r5HwConfirmed;
+        }
         s_v25.flashWriteActive = false;
         flashFlightEndJob(true, "applied_f7_ok");
         if (gIdx >= 0 && gIdx < 7) s_v25.gunked[gIdx] = true;
@@ -3086,6 +3229,99 @@ void jobApplyConfirmedExtraModSettings(int subMod) {
         flashFlightEndJob(false, "3b_f7_rejected");
         toastMsg("INSTALL CUSTOM UPGRADE ON THIS MODULE FIRST");
     }
+}
+
+void jobTestUecR5Relay2s(int) {
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_IBUS_SWCAN, 0x24FU, 0x64FU, false, false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
+    ScopedHandheldExclusiveWriteLock busSilence;
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    if (ls.liveRpm > 0U || ls.liveSpeedKph10 > 0U) {
+        toastMsg("ENGINE MUST BE OFF FOR 2S RELAY R5 TEST");
+        return;
+    }
+    (void)g_dongle.pulseHvwu(160U);
+    (void)g_dongle.configureCanBus(GD_BUS_IBUS_SWCAN, 33333UL, true, false, !g_dongle.isBleLinkActive());
+    if (!unlockModule27Handheld(GD_BUS_IBUS_SWCAN, 0x24FU, 0x64FU, 0xFF00U, 0x034FU)) {
+        toastMsg("FRONT FUSEBOX SECURITY UNLOCK FAILED");
+        return;
+    }
+    const GunkRemoteStartDiagCmd cmd = makeRemoteStartDiagCmd(GUNK_RS_OP_UEC_R5_TEST_2S);
+    uint8_t pdu[10]{0x3BU, kGunkRemoteStartDid};
+    memcpy(&pdu[2], &cmd, sizeof(cmd));
+    uint8_t rx[32]{};
+    uint16_t rxLen = 0U;
+    if (handheldIsotpTransceive(GD_BUS_IBUS_SWCAN, 0x24FU, 0x64FU, pdu, sizeof(pdu), rx, sizeof(rx), rxLen, 900U) &&
+        rxLen >= 2U && rx[0] == 0x7BU) {
+        toastMsg("R5 RELAY ACTIVE FOR 2.0S (AUTO-OFF AT 2S)");
+        return;
+    }
+    const uint8_t r1A[2] = {0x1AU, kGunkRemoteStartDid};
+    if (handheldIsotpTransceive(GD_BUS_IBUS_SWCAN, 0x24FU, 0x64FU, r1A, 2U, rx, sizeof(rx), rxLen, 650U) &&
+        rxLen >= 10U && rx[0] == 0x5AU) {
+        GunkRemoteStartDiagStatus st{};
+        memcpy(&st, &rx[2], sizeof(st));
+        toastMsg(gunkRsAbortCodeLabelA(st.abortCode));
+        return;
+    }
+    toastMsg("R5 TEST BLOCKED - CHECK HOOD CLOSED & ENGINE OFF");
+}
+
+void jobToggleCimParkedRemoteStart(int) {
+    char gateErr[64]{};
+    if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_PBUS_500K, 0x245U, 0x645U, false, false, gateErr, sizeof(gateErr))) {
+        toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        return;
+    }
+    ScopedHandheldExclusiveWriteLock busSilence;
+    (void)g_dongle.configureCanBus(GD_BUS_PBUS_500K, 500000UL, true, false, !g_dongle.isBleLinkActive());
+    const uint8_t r1A[2] = {0x1AU, kGunkRemoteStartDid};
+    uint8_t rx[32]{};
+    uint16_t rxLen = 0U;
+    bool statusKnown = false;
+    bool active = false;
+    if (handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, r1A, 2U, rx, sizeof(rx), rxLen, 650U) &&
+        rxLen >= 10U && rx[0] == 0x5AU) {
+        GunkRemoteStartDiagStatus st{};
+        memcpy(&st, &rx[2], sizeof(st));
+        statusKnown = true;
+        active = (st.state >= GUNK_CIM_RS_WAKE_WAIT_BUS && st.state <= GUNK_CIM_RS_RUNNING_GUARDED);
+    }
+    if (!unlockModule27Handheld(GD_BUS_PBUS_500K, 0x245U, 0x645U, 0x0365U)) {
+        toastMsg("STEERING SECURITY UNLOCK FAILED");
+        return;
+    }
+    // M-13: If $1A 0xFC status read failed/timed out (!statusKnown), ALWAYS send REMOTE_STOP (never blind START)!
+    const bool wantStop = (!statusKnown) || active;
+    const GunkRemoteStartDiagCmd cmd = makeRemoteStartDiagCmd(wantStop ? GUNK_RS_OP_REMOTE_STOP : GUNK_RS_OP_REMOTE_START);
+    uint8_t pdu[10]{0x3BU, kGunkRemoteStartDid};
+    memcpy(&pdu[2], &cmd, sizeof(cmd));
+    if (!handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, pdu, sizeof(pdu), rx, sizeof(rx), rxLen, 900U) ||
+        rxLen < 2U || rx[0] != 0x7BU) {
+        toastMsg("REQUIRES 2003-2006 AUTO STEERING UPGRADE");
+        return;
+    }
+    delay(80);
+    if (handheldIsotpTransceive(GD_BUS_PBUS_500K, 0x245U, 0x645U, r1A, 2U, rx, sizeof(rx), rxLen, 650U) &&
+        rxLen >= 10U && rx[0] == 0x5AU) {
+        GunkRemoteStartDiagStatus st{};
+        memcpy(&st, &rx[2], sizeof(st));
+        if (wantStop || st.abortCode == GUNK_RS_ABORT_USER_STOP) {
+            toastMsg("REMOTE START STOPPED - RELAY R5 OPEN");
+            return;
+        }
+        if (st.state >= GUNK_CIM_RS_WAKE_WAIT_BUS && st.state <= GUNK_CIM_RS_RUNNING_GUARDED) {
+            toastMsg("REMOTE START ACTIVE (UNLOCK + KEY ON TO DRIVE)");
+            return;
+        }
+        toastMsg(gunkRsAbortCodeLabelA(st.abortCode));
+        return;
+    }
+    toastMsg(wantStop ? "REMOTE START STOP SENT" : "REMOTE START COMMAND SENT");
 }
 
 void refreshIskVaultCache() {
@@ -3785,10 +4021,13 @@ void gunkV245NotifyCarProfileLoaded(const char* vin17, uint16_t modelYear, uint8
 }
 
 void gunkV245PollAutoReadCarTick(uint32_t nowMs) {
+    static bool     s_autoTriedThisWake = false;
+    static uint32_t s_lastAutoTryMs     = 0U;
     GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     const bool linkUp = g_dongle.isUsbConnected() || ls.bleConnected;
     if (!linkUp || ls.vbatMv < 6000U) {
+        s_autoTriedThisWake = false;
         if (s_v25.carProfileLoaded) {
             s_v25.carProfileLoaded = false;
             s_v25.carVin[0]        = '\0';
@@ -3796,12 +4035,17 @@ void gunkV245PollAutoReadCarTick(uint32_t nowMs) {
         }
         return;
     }
-    static uint32_t s_lastAutoTryMs = 0U;
-    if (!s_v25.carProfileLoaded && !s_v25.busy && !s_v25.flashWriteActive &&
-        ls.vbatMv >= 11000U && (ls.ignKeyOn || ls.pbusOnline || ls.ibusOnline) &&
+    const bool pbusOrIgnAwake = ls.ignKeyOn || ls.pbusOnline || ls.pbusActive;
+    if (!pbusOrIgnAwake) {
+        s_autoTriedThisWake = false;
+        return;
+    }
+    if (!s_v25.carProfileLoaded && !s_autoTriedThisWake && !s_v25.busy && !s_v25.flashWriteActive &&
+        ls.vbatMv >= 11000U &&
         (s_lastAutoTryMs == 0U || (nowMs - s_lastAutoTryMs) >= 7500UL)) {
-        s_lastAutoTryMs = nowMs ? nowMs : 1U;
-        runAsyncJob(jobCheckCarModules, 0);
+        s_autoTriedThisWake = true;
+        s_lastAutoTryMs     = nowMs ? nowMs : 1U;
+        runAsyncJob(jobCheckCarModules, 1);
     }
 }
 
@@ -4259,6 +4503,18 @@ int gunkV245BuildExtraModRows(GunkV245MenuRowOut* outRows, int maxRows) {
         pushRow(outRows, n, maxRows, "Push-to-Start ([ Start Engine ] Btn)", c.pushStartOn ? "ON" : "OFF");
         pushRow(outRows, n, maxRows, "Key Fob 4th-Button Hold Start (5s)", c.fob4thStartOn ? "ON" : "OFF");
         pushRow(outRows, n, maxRows, "Start Engine Now (Key Must Be ON)", "START", true);
+        static constexpr const char* kRsTrigNames[4] = {"OFF (Default)", "5x Fob LOCK", "Long 4th-Btn", "Both Triggers"};
+        static constexpr const char* kRsHoldNames[3] = {"5s (Default)", "8s", "10s"};
+        char idleLbl[20];
+        const uint8_t idleM = cimRsIdleModeToMinutes(c.r5IdleMode);
+        snprintf(idleLbl, sizeof(idleLbl), (idleM == 15U) ? "15 Min (Def)" : ((idleM == 30U) ? "30 Min (2-Cyc)" : "%u Min"),
+                 static_cast<unsigned>(idleM));
+        pushRow(outRows, n, maxRows, "[EXP] UEC R5 Remote Start", kRsTrigNames[c.r5TrigMode % 4U]);
+        pushRow(outRows, n, maxRows, "[EXP] 4th-Btn Hold Time", kRsHoldNames[c.r5HoldMode % 3U]);
+        pushRow(outRows, n, maxRows, "[EXP] Idle Auto-Shutoff", idleLbl);
+        pushRow(outRows, n, maxRows, "[EXP] Fuse 24 + R5 + 15A Diode (->R11:86)", c.r5HwConfirmed ? "CONFIRMED" : "NO (Locked)");
+        pushRow(outRows, n, maxRows, "[EXP] Test R5 Relay (2s Off)", "2S TEST", true);
+        pushRow(outRows, n, maxRows, "[EXP] Remote Start / Stop", "RUN/STOP", true);
         pushRow(outRows, n, maxRows, "Save Settings to Steering Unit", dirty ? "SAVE*" : "SAVE", true);
         return n;
     }
@@ -4276,6 +4532,9 @@ int gunkV245BuildExtraModRows(GunkV245MenuRowOut* outRows, int maxRows) {
         pushRow(outRows, n, maxRows, "Front Bulb Type (LED / Halogen)", kBulbNames[u.bulbMode % 3U]);
         pushRow(outRows, n, maxRows, "Headlight Night Voltage", kNightVoltNames[u.nightVoltIdx % 4U]);
         pushRow(outRows, n, maxRows, "Daytime Running Light Saver", kDrlVoltNames[u.drlVoltIdx % 5U]);
+        pushRow(outRows, n, maxRows, "[EXP] UEC R5 Remote Start", u.r5RemoteStartEn ? "ON (750ms+32m)" : "OFF (Default)");
+        pushRow(outRows, n, maxRows, "[EXP] Fuse 24 + R5 + 15A Diode (->R11:86)", u.r5HwConfirmed ? "CONFIRMED" : "NO (Locked)");
+        pushRow(outRows, n, maxRows, "[EXP] Test R5 Relay (2s Off)", "2S TEST", true);
         pushRow(outRows, n, maxRows, "Save Settings to Front Fusebox", dirty ? "SAVE*" : "SAVE", true);
     } else if (sub == 2) {
         const RecExtraOpts& r = s_v25.recStaged;
@@ -4434,6 +4693,40 @@ bool gunkV245ActivateExtraModRow(int rowIdx, bool& outWantApplyConfirmModal) {
             gunkV245TriggerStartEngineNow();
             return true;
         } else if (rowIdx == 14) {
+            const uint8_t nxt = static_cast<uint8_t>((c.r5TrigMode + 1U) % 4U);
+            if (nxt != CIM_RS_TRIG_OFF && !c.r5HwConfirmed) {
+                toastMsg("CONFIRM FUSE 24 + R5 + 15A DIODE (->R11:86)");
+            } else {
+                c.r5TrigMode = nxt;
+                s_v25.uecStaged.r5RemoteStartEn = (nxt != CIM_RS_TRIG_OFF);
+                if (nxt == CIM_RS_TRIG_4TH_HOLD || nxt == CIM_RS_TRIG_BOTH) {
+                    setStatusMsg("Note: Panic alarm disabled while 4th-Button trigger is armed & locked");
+                }
+            }
+        } else if (rowIdx == 15) {
+            c.r5HoldMode = static_cast<uint8_t>((c.r5HoldMode + 1U) % 3U);
+        } else if (rowIdx == 16) {
+            static constexpr uint8_t kNextIdle[6] = {
+                CIM_RS_IDLE_20M, CIM_RS_IDLE_10M, CIM_RS_IDLE_15M, CIM_RS_IDLE_20M, CIM_RS_IDLE_30M, CIM_RS_IDLE_5M
+            };
+            c.r5IdleMode = kNextIdle[c.r5IdleMode <= 5U ? c.r5IdleMode : 3U];
+        } else if (rowIdx == 17) {
+            c.r5HwConfirmed = !c.r5HwConfirmed;
+            s_v25.uecStaged.r5HwConfirmed = c.r5HwConfirmed;
+            if (!c.r5HwConfirmed) {
+                c.r5TrigMode = CIM_RS_TRIG_OFF;
+                s_v25.uecStaged.r5RemoteStartEn = false;
+            }
+            setStatusMsg(c.r5HwConfirmed
+                             ? "Confirmed: 03-06 Auto + Fuse 24 + R5 + 15A >=45V Schottky (15SQ045/MBR1545 ->R11:86)"
+                             : "Experimental R5 Remote Start Locked (Default OFF)");
+        } else if (rowIdx == 18) {
+            runAsyncJob(jobTestUecR5Relay2s, 0);
+            return true;
+        } else if (rowIdx == 19) {
+            runAsyncJob(jobToggleCimParkedRemoteStart, 0);
+            return true;
+        } else if (rowIdx == 20) {
             outWantApplyConfirmModal = true;
             return true;
         }
@@ -4448,7 +4741,25 @@ bool gunkV245ActivateExtraModRow(int rowIdx, bool& outWantApplyConfirmModal) {
         }
         else if (rowIdx == 4) u.nightVoltIdx = static_cast<uint8_t>((u.nightVoltIdx + 1U) % 4U);
         else if (rowIdx == 5) u.drlVoltIdx   = static_cast<uint8_t>((u.drlVoltIdx + 1U) % 5U);
-        else if (rowIdx == 6) { outWantApplyConfirmModal = true; return true; }
+        else if (rowIdx == 6) {
+            if (!u.r5RemoteStartEn && !u.r5HwConfirmed) {
+                toastMsg("CONFIRM FUSE 24 + R5 + 15A DIODE (->R11:86)");
+            } else {
+                u.r5RemoteStartEn = !u.r5RemoteStartEn;
+                if (!u.r5RemoteStartEn) s_v25.cimStaged.r5TrigMode = CIM_RS_TRIG_OFF;
+                else if (s_v25.cimStaged.r5TrigMode == CIM_RS_TRIG_OFF) s_v25.cimStaged.r5TrigMode = CIM_RS_TRIG_5X_LOCK;
+            }
+        }
+        else if (rowIdx == 7) {
+            u.r5HwConfirmed = !u.r5HwConfirmed;
+            s_v25.cimStaged.r5HwConfirmed = u.r5HwConfirmed;
+            if (!u.r5HwConfirmed) {
+                u.r5RemoteStartEn = false;
+                s_v25.cimStaged.r5TrigMode = CIM_RS_TRIG_OFF;
+            }
+        }
+        else if (rowIdx == 8) { runAsyncJob(jobTestUecR5Relay2s, 0); return true; }
+        else if (rowIdx == 9) { outWantApplyConfirmModal = true; return true; }
     } else if (sub == 2) {
         RecExtraOpts& r = s_v25.recStaged;
         if (rowIdx == 2)      r.chmsl3xTap  = !r.chmsl3xTap;
@@ -4553,18 +4864,19 @@ void gunkV245FormatExtraApplyConfirm(char* outSubtitle, size_t subCap,
         if (!c.comfortOn) strcpy(blTxt, "OFF");
         else snprintf(blTxt, sizeof(blTxt), "%ux", static_cast<unsigned>(c.comfortFlash));
         static constexpr const char* kShortTrig[4] = {"OFF", "Fog2x=S", "Fog2x/3x", "Cruise"};
-        snprintf(outDetail, detCap, "Sport:%s(Chime:%s) | Blink:%s | NoRadio:%s",
+        snprintf(outDetail, detCap, "Sport:%s | Blink:%s | [EXP]R5:%s(%um)",
                  kShortTrig[c.tcmTrigger % 4U],
-                 c.tcmChime ? "ON" : "OFF",
                  blTxt,
-                 c.noIcm ? "ON" : "OFF");
+                 (c.r5TrigMode != CIM_RS_TRIG_OFF && c.r5HwConfirmed) ? "ON" : "OFF",
+                 static_cast<unsigned>(cimRsIdleModeToMinutes(c.r5IdleMode)));
     } else if (sub == 1) {
         const UecExtraOpts& u = s_v25.uecStaged;
         snprintf(outSubtitle, subCap, "SAVE SETTINGS TO FRONT FUSEBOX?");
         snprintf(outQuestion, qCap, "Corner:%s | %s",
                  kUecCornerNames[u.cornerMode % 3U], kBulbNames[u.bulbMode % 3U]);
-        snprintf(outDetail, detCap, "Night:%s | DRL:%s",
-                 kNightVoltNames[u.nightVoltIdx % 4U], kDrlVoltNames[u.drlVoltIdx % 5U]);
+        snprintf(outDetail, detCap, "Night:%s | DRL:%s | [EXP]R5:%s",
+                 kNightVoltNames[u.nightVoltIdx % 4U], kDrlVoltNames[u.drlVoltIdx % 5U],
+                 (u.r5RemoteStartEn && u.r5HwConfirmed) ? "ON" : "OFF");
     } else if (sub == 2) {
         const RecExtraOpts& r = s_v25.recStaged;
         snprintf(outSubtitle, subCap, "SAVE SETTINGS TO REAR FUSEBOX?");

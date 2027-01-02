@@ -40,11 +40,11 @@ constexpr uint8_t kFt6336Addr       = 0x38;
 constexpr uint8_t kGt911AddrPrimary = 0x5D;
 constexpr uint8_t kGt911AddrBackup  = 0x14;
 constexpr int     kI2cTimeoutMs     = 60;
+constexpr int     kTouchI2cTimeoutMs = 12; // Strictly <= 15 ms touch I2C timeout
 
-// Sitronix ST7796S MADCTL values paired with Waveshare's official 0xB6 = {0x80, 0x22, 0x3B} (SS=1):
-//   - 0xE8 (MY | MX | MV | BGR): swap_xy(true) + mirror(true, true)  -> Un-mirrored 480x320, USB-C ports on LEFT
-//   - 0x28 (MV | BGR):           swap_xy(true) + mirror(false, false)-> Un-mirrored 480x320, USB-C ports on RIGHT
-// (0x68 / 0xA8 single-axis mirror values flip parity against SS=1 and mirror the ST7796 panel.)
+// Sitronix ST7796S MADCTL values paired with Waveshare's official 0xB6 = {0x80, 0x22, 0x3B} (SS=1, GS=0):
+//   - 0xA8 (MY | MV | BGR): swap_xy(true) + MY=1, MX=0 -> Un-mirrored 480x320 landscape, USB-C ports on LEFT
+//   - 0x68 (MX | MV | BGR): swap_xy(true) + MY=0, MX=1 -> Un-mirrored 480x320 landscape, USB-C ports on RIGHT (180-deg flip)
 constexpr uint8_t kSt7796MadctlUsbLeft  = 0xA8U;
 constexpr uint8_t kSt7796MadctlUsbRight = 0x68U;
 
@@ -300,6 +300,64 @@ bool i2cReadReg16(i2c_master_dev_handle_t dev, uint16_t reg, uint8_t* dst, size_
   if (!lock.ok) return false;
   const uint8_t addr[2] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF) };
   return (i2c_master_transmit_receive(dev, addr, sizeof(addr), dst, len, kI2cTimeoutMs) == ESP_OK);
+}
+
+static std::atomic<uint8_t>  s_touchI2cFailStreak{0U};
+static std::atomic<uint32_t> s_touchI2cErrors{0U};
+static std::atomic<uint32_t> s_touchI2cRecoveries{0U};
+static std::atomic<bool>     s_touchI2cOk{true};
+
+void noteTouchI2cResultLocked(bool ok) {
+  if (ok) {
+    s_touchI2cFailStreak.store(0U, std::memory_order_relaxed);
+    s_touchI2cOk.store(true, std::memory_order_relaxed);
+    return;
+  }
+  s_touchI2cErrors.fetch_add(1U, std::memory_order_relaxed);
+  const uint8_t streak = static_cast<uint8_t>(s_touchI2cFailStreak.fetch_add(1U, std::memory_order_relaxed) + 1U);
+  if (streak >= 3U) {
+    // 3-strike automatic I2C0 bus recovery (<= 15 ms bounded)
+    s_touchI2cFailStreak.store(0U, std::memory_order_relaxed);
+    if (s_i2cBus != nullptr) {
+      if (i2c_master_bus_reset(s_i2cBus) == ESP_OK) {
+        s_touchI2cRecoveries.fetch_add(1U, std::memory_order_relaxed);
+        const bool probeOk = (s_touchAddr != 0U) &&
+                             (i2c_master_probe(s_i2cBus, s_touchAddr, kTouchI2cTimeoutMs) == ESP_OK);
+        s_touchI2cOk.store(probeOk, std::memory_order_relaxed);
+        return;
+      }
+    }
+    s_touchI2cOk.store(false, std::memory_order_relaxed);
+  }
+}
+
+bool touchI2cReadReg8Bounded(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t* dst, size_t len) {
+  if (!dev || !dst || len == 0U) return false;
+  I2cLockGuard lock(pdMS_TO_TICKS(10));
+  if (!lock.ok) return false; // Contended by PMIC/IO -> skip frame without penalizing touch health
+  const bool ok = (i2c_master_transmit_receive(dev, &reg, 1, dst, len, kTouchI2cTimeoutMs) == ESP_OK);
+  noteTouchI2cResultLocked(ok);
+  return ok;
+}
+
+bool touchI2cReadReg16Bounded(i2c_master_dev_handle_t dev, uint16_t reg, uint8_t* dst, size_t len) {
+  if (!dev || !dst || len == 0U) return false;
+  I2cLockGuard lock(pdMS_TO_TICKS(10));
+  if (!lock.ok) return false;
+  const uint8_t addr[2] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF) };
+  const bool ok = (i2c_master_transmit_receive(dev, addr, sizeof(addr), dst, len, kTouchI2cTimeoutMs) == ESP_OK);
+  noteTouchI2cResultLocked(ok);
+  return ok;
+}
+
+bool touchI2cWriteReg16Bounded(i2c_master_dev_handle_t dev, uint16_t reg, uint8_t val) {
+  if (!dev) return false;
+  I2cLockGuard lock(pdMS_TO_TICKS(10));
+  if (!lock.ok) return false;
+  const uint8_t buf[3] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF), val };
+  const bool ok = (i2c_master_transmit(dev, buf, sizeof(buf), kTouchI2cTimeoutMs) == ESP_OK);
+  noteTouchI2cResultLocked(ok);
+  return ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -605,9 +663,9 @@ bool initSt7796Spi80Mhz() {
 
   // Exact Waveshare ST7796 IPS register sequence (matching ws_p4_35_ref Arduino_ST7796.h & lv_st7796.c):
   //   0xB6 = {0x80, 0x22, 0x3B} (SS=1, GS=0)
-  // Paired with un-mirrored landscape MADCTL:
-  //   0xE8 (MY | MX | MV | BGR = swap_xy + mirror(true, true))  -> left-side USB-C ports upright
-  //   0x28 (MV | BGR           = swap_xy + mirror(false, false))-> 180-deg landscape flip
+  // Paired with un-mirrored landscape MADCTL (kSt7796MadctlUsbLeft/Right):
+  //   0xA8 (MY | MV | BGR) -> left-side USB-C ports upright
+  //   0x68 (MX | MV | BGR) -> right-side USB-C ports (180-deg landscape flip)
   lcdCmdData8(0x3A, 0x55); // RGB565 16-bit
   lcdCmdData8(0xF0, 0xC3);
   lcdCmdData8(0xF0, 0x96);
@@ -702,9 +760,9 @@ inline void mapPortraitTouchToLandscape(uint16_t rawX, uint16_t rawY, int16_t& o
   // Portrait FT6336/GT911 coordinates (matching ws_p4_35_ref 03_Drawing_board.ino):
   //   rawX in 0..319 (portrait left -> right)
   //   rawY in 0..479 (portrait top  -> bottom / USB-C end)
-  // Paired with 0xB6 = {0x80, 0x22, 0x3B}:
-  //   - MADCTL = 0xE8 (USB-C left):  lx = 479 - rawY, ly = rawX
-  //   - MADCTL = 0x28 (USB-C right): lx = rawY,       ly = 319 - rawX
+  // Paired with 0xB6 = {0x80, 0x22, 0x3B} (SS=1, GS=0):
+  //   - MADCTL = 0xA8 (USB-C left):  lx = 479 - rawY, ly = rawX
+  //   - MADCTL = 0x68 (USB-C right): lx = rawY,       ly = 319 - rawX
   int32_t lx = s_flip180 ? static_cast<int32_t>(rawY) : (479 - static_cast<int32_t>(rawY));
   int32_t ly = s_flip180 ? (319 - static_cast<int32_t>(rawX)) : static_cast<int32_t>(rawX);
   if (lx < 0) lx = 0; else if (lx >= GD_LCD_W) lx = GD_LCD_W - 1;
@@ -1225,6 +1283,13 @@ bool boardHalGetLandscapeFlip() {
 
 static uint8_t s_lastTouchIds[5] = {0U, 1U, 2U, 3U, 4U};
 
+bool boardHalGetTouchI2cDiag(uint32_t* outRecoveries, uint32_t* outErrors) {
+  if (outRecoveries) *outRecoveries = s_touchI2cRecoveries.load(std::memory_order_relaxed);
+  if (outErrors)     *outErrors     = s_touchI2cErrors.load(std::memory_order_relaxed);
+  return (s_touchKind != P4TouchKind::NONE) && (s_touchDev != nullptr) &&
+         s_touchI2cOk.load(std::memory_order_relaxed);
+}
+
 uint8_t boardHalLastTouchId(uint8_t idx) {
   return (idx < 5U) ? s_lastTouchIds[idx] : idx;
 }
@@ -1234,19 +1299,12 @@ uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
   if (maxPts > 5U) maxPts = 5U;
 
   if (s_touchKind == P4TouchKind::FT6336) {
-    // FT6336 (0x38) 2-point capacitive controller: read exact 11 B (Regs 0x02..0x0C) in ONE I2C transaction:
-    //   raw[0]     = Reg 0x02 TD_STATUS (low nibble = 0..2 active touches)
-    //   raw[1..4]  = Regs 0x03..0x06 Point 0 (P1_XH, P1_XL, P1_YH, P1_YL)
-    //   raw[5..6]  = Regs 0x07..0x08 Point 0 weight/misc
-    //   raw[7..10] = Regs 0x09..0x0C Point 1 (P2_XH, P2_XL, P2_YH, P2_YL)
     uint8_t raw[11] = {};
-    if (!i2cReadReg8(s_touchDev, 0x02, raw, 11U)) return 0U;
+    if (!touchI2cReadReg8Bounded(s_touchDev, 0x02, raw, 11U)) return 0U;
     const uint8_t reported = raw[0] & 0x0FU;
     if (reported == 0U || reported > 2U) {
       return 0U;
     }
-    // Always inspect BOTH Point 0 (0x03..0x06) and Point 1 (0x09..0x0C) when TD_STATUS >= 1
-    // so lifting Finger 0 while holding Finger 1 never drops Point 1!
     uint8_t validCnt = 0U;
     for (uint8_t i = 0; i < 2U && validCnt < maxPts; ++i) {
       const uint8_t* p = raw + 1U + i * 6U; // i=0 -> Reg 0x03, i=1 -> Reg 0x09
@@ -1264,15 +1322,15 @@ uint8_t boardHalReadTouchPoints(int16_t* outX, int16_t* outY, uint8_t maxPts) {
     return validCnt;
   } else {
     uint8_t st = 0;
-    if (!i2cReadReg16(s_touchDev, 0x814E, &st, 1)) return 0U;
+    if (!touchI2cReadReg16Bounded(s_touchDev, 0x814E, &st, 1)) return 0U;
     const uint8_t cnt = st & 0x0FU;
     if ((st & 0x80U) == 0U || cnt == 0U || cnt > 5U) {
-      if ((st & 0x80U) != 0U) (void)i2cWriteReg16(s_touchDev, 0x814E, 0);
+      if ((st & 0x80U) != 0U) (void)touchI2cWriteReg16Bounded(s_touchDev, 0x814E, 0);
       return 0U;
     }
     uint8_t pt[5 * 8] = {};
-    const bool ok = i2cReadReg16(s_touchDev, 0x814F, pt, cnt * 8U);
-    (void)i2cWriteReg16(s_touchDev, 0x814E, 0);
+    const bool ok = touchI2cReadReg16Bounded(s_touchDev, 0x814F, pt, cnt * 8U);
+    (void)touchI2cWriteReg16Bounded(s_touchDev, 0x814E, 0);
     if (!ok) return 0U;
     const uint8_t lim = (cnt < maxPts) ? cnt : maxPts;
     for (uint8_t i = 0; i < lim; ++i) {

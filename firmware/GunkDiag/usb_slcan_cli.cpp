@@ -16,6 +16,7 @@
 #include "cim_12842079_gunk_patches.h"
 #include "gunk_boot_crc_guard.h"
 #include "gunk_v245_handheld.h"
+#include "icm2_ui.h"
 #include "p4_ota_vault_rx.h"
 #include "flasher/flasher_pkg.h"
 #include "flasher/flasher_transport.h"
@@ -1046,7 +1047,7 @@ void handleLine(const char* s, size_t len, char term) {
             bool cimPatchOk = false;
             bool nonCimPatchOk = false;
             (void)gunkV245SelfTestOnboardGpackPatches(cimPatchOk, nonCimPatchOk);
-            Serial.printf("[HIL_HEALTH] fw=%s part=%s rst=%d freeInt=%lu freePsram=%lu minHwmB=%lu axpOk=%d reg50=0x%02X reg62=0x%02X reg64=0x%02X axpPolls=%lu axpI2cErr=%lu sec0365=0x%04X sec4Ok=%d cimPatchOk=%d nonCimPatchOk=%d flightAlert=%d\n",
+            Serial.printf("[HIL_HEALTH] fw=%s part=%s rst=%d freeInt=%lu freePsram=%lu minHwmB=%lu axpOk=%d reg50=0x%02X reg62=0x%02X reg64=0x%02X axpPolls=%lu axpI2cErr=%lu sec0365=%s sec4Ok=%d cimPatchOk=%d nonCimPatchOk=%d flightAlert=%d\n",
                           GUNKDIAG_FW_VERSION_STR,
                           pLbl,
                           static_cast<int>(esp_reset_reason()),
@@ -1059,7 +1060,7 @@ void handleLine(const char* s, size_t len, char term) {
                           static_cast<unsigned>(r64),
                           static_cast<unsigned long>(axpPolls),
                           static_cast<unsigned long>(axpErr),
-                          static_cast<unsigned>(k0365),
+                          ok0365 ? "REDACTED" : "FAIL",
                           sec4Ok ? 1 : 0,
                           cimPatchOk ? 1 : 0,
                           nonCimPatchOk ? 1 : 0,
@@ -1264,12 +1265,143 @@ void handleLine(const char* s, size_t len, char term) {
                           static_cast<double>(kbps),
                           dryRun ? 1 : 0,
                           err[0] ? err : "none");
+        } else if (strncasecmp(sub, "ui_metrics", 10) == 0) {
+            const bool wantReset = (strstr(sub, "reset") != nullptr);
+            static uint32_t s_metricWindowT0Ms     = 0U;
+            static uint32_t s_metricBaseBleNotifs  = 0U;
+            const uint32_t nowMs = millis();
+
+            uint32_t bleNotifsTotal = 0U, bleRingDrops = 0U;
+            gunkdongBleClientGetRxStats(bleNotifsTotal, bleRingDrops, false);
+            if (wantReset || s_metricWindowT0Ms == 0U) {
+                if (wantReset) {
+                    uint32_t dummyN = 0U, dummyD = 0U;
+                    gunkdongBleClientGetRxStats(dummyN, dummyD, true);
+                    bleNotifsTotal = 0U;
+                    bleRingDrops   = 0U;
+                }
+                s_metricWindowT0Ms    = (nowMs != 0U) ? nowMs : 1U;
+                s_metricBaseBleNotifs = bleNotifsTotal;
+            }
+            const uint32_t winMs     = (nowMs > s_metricWindowT0Ms) ? (nowMs - s_metricWindowT0Ms) : 0U;
+            const uint32_t winNotifs = bleNotifsTotal - s_metricBaseBleNotifs;
+            const float notifPerSec  = (winMs >= 200U)
+                                           ? (static_cast<float>(winNotifs) * 1000.0f / static_cast<float>(winMs))
+                                           : 0.0f;
+
+            Icm2UiHilMetrics uim{};
+            icm2UiGetHilMetrics(uim, wantReset);
+
+            uint32_t touchRec = 0U, touchErr = 0U;
+            const bool touchOk = boardHalGetTouchI2cDiag(&touchRec, &touchErr);
+
+            GunkDongLiveState ls{};
+            g_dongle.getLiveState(ls);
+
+            Serial.printf("[HIL_UI_METRICS] home_screen_is_4btn=%d root_scr=%u cur_scr=%u depth=%u "
+                          "ble_notif_per_sec=%.2f ble_notifs_win=%lu win_ms=%lu ble_notifs_total=%lu ble_ring_drops=%lu "
+                          "max_frame_ms=%.2f avg_frame_ms=%.2f ui_frames=%lu ui_beats=%lu "
+                          "touch_i2c_ok=%d touch_i2c_recoveries=%lu touch_i2c_err=%lu "
+                          "pbus_active=%d ibus_active=%d pbus_rx=%lu ibus_rx=%lu vbat_mv=%u "
+                          "stream_raw=%d live_diag_raw=%d ble_conn=%d\n",
+                          uim.homeScreenIs4Btn ? 1 : 0,
+                          static_cast<unsigned>(uim.rootScreen),
+                          static_cast<unsigned>(uim.curScreen),
+                          static_cast<unsigned>(uim.stackDepth),
+                          static_cast<double>(notifPerSec),
+                          static_cast<unsigned long>(winNotifs),
+                          static_cast<unsigned long>(winMs),
+                          static_cast<unsigned long>(bleNotifsTotal),
+                          static_cast<unsigned long>(bleRingDrops),
+                          static_cast<double>(uim.maxFrameUs) * 0.001,
+                          static_cast<double>(uim.avgFrameUs) * 0.001,
+                          static_cast<unsigned long>(uim.windowFrames),
+                          static_cast<unsigned long>(uim.uiBeats),
+                          touchOk ? 1 : 0,
+                          static_cast<unsigned long>(touchRec),
+                          static_cast<unsigned long>(touchErr),
+                          ls.pbusActive ? 1 : 0,
+                          ls.ibusActive ? 1 : 0,
+                          static_cast<unsigned long>(ls.pbusRxCount),
+                          static_cast<unsigned long>(ls.ibusRxCount),
+                          static_cast<unsigned>(ls.vbatMv),
+                          g_dongle.isStreamRawRequested() ? 1 : 0,
+                          g_dongle.isLiveDiagRawMode() ? 1 : 0,
+                          ls.bleConnected ? 1 : 0);
+        } else if (strncasecmp(sub, "live_diag_raw", 13) == 0) {
+            const bool en = (strstr(sub, "on") != nullptr || strstr(sub, "1") != nullptr);
+            g_dongle.setLiveDiagRawMode(en);
+            Serial.printf("[HIL_LIVE_DIAG_RAW] enabled=%d stream_raw=%d\n",
+                          g_dongle.isLiveDiagRawMode() ? 1 : 0,
+                          g_dongle.isStreamRawRequested() ? 1 : 0);
+        } else if (strcasecmp(sub, "isotp_cim_check") == 0) {
+            const uint32_t t0 = millis();
+            uint8_t rx[64]{};
+            uint16_t rxLen = 0U;
+            uint8_t nrc = 0U;
+
+            // 1. Multi-Frame $1A 0x90 VIN query on 0x245 -> 0x645
+            const uint8_t reqVin[2] = { 0x1AU, 0x90U };
+            const bool okVin = g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                                          reqVin, 2U, rx, sizeof(rx), rxLen, 1200U, true, &nrc) &&
+                               (rxLen >= 19U) && (rx[0] == 0x5AU) && (rx[1] == 0x90U);
+            char vinStr[18] = "";
+            if (okVin) {
+                memcpy(vinStr, &rx[2], 17U);
+                vinStr[17] = '\0';
+            }
+
+            // 2. Single-Frame $1A 0xC1 Part Number query on 0x245 -> 0x645
+            const uint8_t reqPn[2] = { 0x1AU, 0xC1U };
+            rxLen = 0U;
+            const bool okPn = g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                                         reqPn, 2U, rx, sizeof(rx), rxLen, 1000U, true, &nrc) &&
+                              (rxLen >= 6U) && (rx[0] == 0x5AU) && (rx[1] == 0xC1U);
+            const uint32_t pnVal = okPn ? ((static_cast<uint32_t>(rx[2]) << 24U) |
+                                           (static_cast<uint32_t>(rx[3]) << 16U) |
+                                           (static_cast<uint32_t>(rx[4]) << 8U)  |
+                                            static_cast<uint32_t>(rx[5])) : 0UL;
+
+            // 3. $27 0x01 RequestSeed -> secVaultCalcSeedKey(0x0365) -> $27 0x02 SendKey
+            const uint8_t reqSeed[2] = { 0x27U, 0x01U };
+            rxLen = 0U;
+            uint16_t seed = 0U, key = 0U;
+            bool ok27 = false;
+            if (g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                           reqSeed, 2U, rx, sizeof(rx), rxLen, 1000U, true, &nrc) &&
+                rxLen >= 4U && rx[0] == 0x67U && rx[1] == 0x01U) {
+                seed = static_cast<uint16_t>((static_cast<uint16_t>(rx[2]) << 8U) | rx[3]);
+                if (secVaultCalcSeedKey(seed, 0x0365U, key) && key != 0U) {
+                    const uint8_t reqKey[4] = {
+                        0x27U, 0x02U,
+                        static_cast<uint8_t>((key >> 8U) & 0xFFU),
+                        static_cast<uint8_t>(key & 0xFFU)
+                    };
+                    rxLen = 0U;
+                    ok27 = g_dongle.transceiveHwIsotp(GD_BUS_PBUS_500K, 0x245U, 0x645U,
+                                                      reqKey, 4U, rx, sizeof(rx), rxLen, 1000U, true, &nrc) &&
+                           rxLen >= 2U && rx[0] == 0x67U && rx[1] == 0x02U;
+                }
+            }
+            const uint32_t elapsedMs = millis() - t0;
+            Serial.printf("[HIL_ISOTP_CIM] ok=%d okVin=%d vin=%s okPn=%d pn=%lu ok27=%d seed=0x%04X key=%s elapsed_ms=%lu stream_raw=%d\n",
+                          (okVin && okPn && ok27) ? 1 : 0,
+                          okVin ? 1 : 0,
+                          vinStr[0] ? vinStr : "none",
+                          okPn ? 1 : 0,
+                          static_cast<unsigned long>(pnVal),
+                          ok27 ? 1 : 0,
+                          static_cast<unsigned>(seed),
+                          ok27 ? "REDACTED" : "NONE",
+                          static_cast<unsigned long>(elapsedMs),
+                          g_dongle.isStreamRawRequested() ? 1 : 0);
         } else if (strcasecmp(sub, "sanitize") == 0) {
+            g_dongle.setLiveDiagRawMode(false);
             flashFlightClearBootAlert();
             const esp_partition_t* ota0 = esp_partition_find_first(
                 ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
             if (ota0) (void)esp_ota_set_boot_partition(ota0);
-            Serial.println("[HIL_SANITIZE] ok=1 part=ota_0");
+            Serial.println("[HIL_SANITIZE] ok=1 part=ota_0 stream_raw=0");
         } else {
             Serial.printf("[HIL_ERR] Unknown hiltest subcommand: %s\n", sub);
         }

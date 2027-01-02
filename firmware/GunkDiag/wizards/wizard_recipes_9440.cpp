@@ -9,6 +9,7 @@
 #include "../dtc_decoder.h"
 #include "../flasher/flasher_engine.h"
 #include "../flasher/flasher_pkg.h"
+#include "../gunkdong_blkx_host.h"
 #include "../gunkdong_usb_host.h"
 #include "../saab_diag/SaabDiagVM.h"
 #include "../saab_diag/cim_93lc66_codec.h"
@@ -369,6 +370,66 @@ static bool gdReadGmlanA9BothUudtUsdt(uint8_t gdBus, uint16_t reqId, uint16_t re
     if (reqId >= 0x7E0U && reqId <= 0x7E7U)      uudtId = static_cast<uint16_t>(reqId - 0x1F8U);
     else if (reqId >= 0x240U && reqId <= 0x25FU) uudtId = static_cast<uint16_t>(reqId + 0x300U);
 
+    auto pushTuple = [&](uint16_t raw, uint8_t ft, uint8_t st) {
+        if (raw == 0x0000U || outCnt >= maxOut) return;
+        for (size_t k = 0U; k < outCnt; ++k) {
+            if (outList[k].raw == raw && outList[k].ft == ft) { outList[k].st = st; return; }
+        }
+        outList[outCnt++] = { raw, ft, st };
+    };
+
+    if (g_dongle.isBleLinkActive()) {
+        // Silence-by-default over BLE: offload $A9 81 + UUDT burst capture to C6 BLKX (stream_raw = 0!)
+        struct BurstCtx {
+            GmlanA9DtcTuple* outList;
+            size_t           maxOut;
+            size_t*          outCnt;
+            bool*            heard;
+        } bctx = { outList, maxOut, &outCnt, &heard };
+        auto onBurst = [](const GdBlkxCanRec& rec, void* vctx) {
+            auto* c = static_cast<BurstCtx*>(vctx);
+            if (!c || rec.dlc < 3U || rec.data[0] != 0x81U) return;
+            *(c->heard) = true;
+            const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(rec.data[1]) << 8U) | rec.data[2]);
+            if (raw == 0x0000U || *(c->outCnt) >= c->maxOut || rec.dlc < 5U) return;
+            for (size_t k = 0U; k < *(c->outCnt); ++k) {
+                if (c->outList[k].raw == raw && c->outList[k].ft == rec.data[3]) {
+                    c->outList[k].st = rec.data[4];
+                    return;
+                }
+            }
+            c->outList[(*(c->outCnt))++] = { raw, rec.data[3], rec.data[4] };
+        };
+
+        (void)g_dongle.configureCanBus(gdBus, isPbus ? 500000UL : 33333UL, true, false, false);
+        GdBlkxIsoParams bp{};
+        bp.bus            = gdBus;
+        bp.txId           = reqId;
+        bp.rxId           = respId;
+        bp.p2Ms           = isPbus ? 450U : 650U;
+        bp.p2StarMs       = 5000UL;
+        bp.flags          = GD_BLKX_RQF_ANY_SID;
+        bp.burstCanId     = uudtId;
+        bp.burstQuietMs   = isPbus ? 80U : 150U;
+        bp.burstMaxFrames = 96U;
+        const uint8_t reqA9[3] = { 0xA9U, 0x81U, stMask };
+        uint8_t rsp[260]{};
+        GdBlkxIsoResult bres{};
+        if (gdBlkxIsotpRequest(bp, reqA9, 3U, rsp, sizeof(rsp), bres, onBurst, &bctx)) {
+            if (bres.respLen >= 1U) {
+                heard = true;
+                if (rsp[0] == 0xE9U) {
+                    const size_t p0 = (bres.respLen >= 2U && rsp[1] == 0x81U) ? 2U : 1U;
+                    for (size_t p = p0; (p + 3U) < bres.respLen; p += 4U) {
+                        pushTuple(static_cast<uint16_t>((static_cast<uint16_t>(rsp[p]) << 8U) | rsp[p + 1U]),
+                                  rsp[p + 2U], rsp[p + 3U]);
+                    }
+                }
+            }
+        }
+        return heard;
+    }
+
     (void)g_dongle.configureHwIsotp(gdBus, reqId, respId, false, true, 0x00U, false, 2000U);
     (void)g_dongle.configureCanBus(gdBus, isPbus ? 500000UL : 33333UL, true, false, true);
     g_dongle.canFlushRx(sBus);
@@ -385,13 +446,6 @@ static bool gdReadGmlanA9BothUudtUsdt(uint8_t gdBus, uint16_t reqId, uint16_t re
         uint32_t cand = now + addMs;
         if (static_cast<int32_t>(cand - maxDeadline) > 0) cand = maxDeadline;
         if (static_cast<int32_t>(cand - deadline) > 0)    deadline = cand;
-    };
-    auto pushTuple = [&](uint16_t raw, uint8_t ft, uint8_t st) {
-        if (raw == 0x0000U || outCnt >= maxOut) return;
-        for (size_t k = 0U; k < outCnt; ++k) {
-            if (outList[k].raw == raw && outList[k].ft == ft) { outList[k].st = st; return; }
-        }
-        outList[outCnt++] = { raw, ft, st };
     };
 
     uint8_t  usdtBuf[260]{};
@@ -826,14 +880,16 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
     }
 
     if (!ls.protoReady) {
-        ops.setBanner("GunkDong USB-C disconnected");
+        ops.setBanner("GunkDong link disconnected");
         return false;
     }
-    if ((id == WIZ_RCP_9440_CIM || id == WIZ_RCP_9440_ISM_SCL ||
-         id == WIZ_RCP_9440_T8_ECM || id == WIZ_RCP_9440_START_KEYS) &&
-        !g_dongle.isUsbConnected()) {
-        ops.setBanner("WIRED USB-C REQUIRED FOR CIM / IMMO WRITES");
-        return false;
+    if (id == WIZ_RCP_9440_CIM || id == WIZ_RCP_9440_ISM_SCL ||
+        id == WIZ_RCP_9440_T8_ECM || id == WIZ_RCP_9440_START_KEYS) {
+        char xportErr[72] = {};
+        if (!g_dongle.isFlashTransportReady(xportErr, sizeof(xportErr))) {
+            ops.setBanner(xportErr[0] ? xportErr : "CONNECT USB-C OR PAIRED BLE5 (MTU>=247) FOR CIM / IMMO WRITES");
+            return false;
+        }
     }
 
     // Special Hub 0: Clear & Re-sweep on Step 4 if user stepped Next from Triage

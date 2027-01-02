@@ -103,6 +103,7 @@ bool              gunkdongBleClientWriteCobs(const uint8_t* wireBytes, size_t wi
 
 // Called from GunkDongUsbHost::usbClientTaskLoop(): pauses BLE while wired USB-C is attached.
 void              gunkdongBleClientService(bool usbAttached);
+void              gunkdongBleClientGetRxStats(uint32_t& outNotifsTotal, uint32_t& outRingDrops, bool resetCounts = false);
 
 // ---- Boot-time diagnostic breadcrumb helpers ----------------------------------------------------
 void              gunkdongBleClientBootDiagCapture();

@@ -237,6 +237,12 @@ public:
                         uint32_t timeoutMs = 300);
   bool configureCanBus(uint8_t bus, uint32_t bitrate, bool enable = true,
                        bool listenOnly = false, bool streamRaw = true);
+  bool configureRawCanFilter(uint8_t flags, uint8_t maxNotifHz = 16U,
+                             const uint16_t* ids = nullptr, uint8_t idCount = 0U);
+  bool disableRawCanStream();
+  void setLiveDiagRawMode(bool enable);
+  bool isLiveDiagRawMode() const { return liveDiagRawMode_; }
+  bool isStreamRawRequested() const { return streamRawReq_; }
   bool setSwcanMode(uint8_t mode, bool runHvwuPulse = false,
                     uint16_t pulseMs = 5, uint16_t settleMs = 150, uint32_t wakeCanId = 0x100);
   bool sendRawCan(uint8_t bus, uint32_t canId, const uint8_t* data, uint8_t dlc, bool ext29 = false);
@@ -276,6 +282,10 @@ public:
   bool canSendFrame(SaabDiag::BusType bus, uint16_t canId, const uint8_t data[8], uint8_t dlc = 8) override;
   bool canReceiveFrame(SaabDiag::BusType bus, uint16_t& outCanId, uint8_t outData[8], uint8_t& outDlc, uint32_t timeoutMs) override;
   bool canSendSwcanWakeup(SaabDiag::BusType bus, uint16_t wakeupId) override;
+  int  canIsotpTransceiveHw(SaabDiag::BusType bus, uint16_t reqId, uint16_t respId,
+                            const uint8_t* txBuf, size_t txLen,
+                            uint8_t* outRxBuf, size_t maxRx, size_t& outRxLen,
+                            uint32_t timeoutMs) override;
 
   bool klineSelectPin(uint8_t obdPin) override;
   void klineSetTxPinLevel(bool highLevel) override;
@@ -286,10 +296,12 @@ public:
   bool klineFiveBaudInitHw(uint8_t obdPin, uint8_t targetAddr, uint32_t baudRate,
                            uint8_t& outKw1, uint8_t& outKw2) override;
 
-  // Internal USB Host task entry points
+  // Internal USB Host & BLE RX task entry points (M-3: isolated per-transport COBS decoders)
   void usbLibTaskLoop();
   void usbClientTaskLoop();
   void onBulkInBytes(const uint8_t* data, size_t len);
+  void onBleRxBytes(const uint8_t* data, size_t len);
+  void resetBleRxDecoder();
   void onUsbDisconnect();
 
 private:
@@ -300,9 +312,11 @@ private:
   void handleDecodedFrame(const uint8_t* raw, size_t len);
   void recordSnifferAndSnoop(const GunkRawCanFrame& f);
 
-  volatile bool benchOverride_ = false;
-  volatile bool sdLogActive_   = false;
-  char          sdLogPath_[64] = {};
+  volatile bool benchOverride_   = false;
+  volatile bool sdLogActive_     = false;
+  volatile bool liveDiagRawMode_ = false;
+  volatile bool streamRawReq_    = false;
+  char          sdLogPath_[64]   = {};
   uint8_t       activeKlinePin_= 7;
   uint32_t      activeKlineBaud_= 10400;
 };

@@ -502,7 +502,7 @@ bool IcmRouter::send(uint8_t dstNode, uint8_t msgType, uint8_t flags,
             const uint8_t swMode = (targetRate >= 80000UL) ? 1U : 3U;
             (void)g_dongle.setSwcanMode(swMode, false, 0U, 0U, 0U);
         }
-        ok = g_dongle.configureCanBus(gdBus, targetRate, true, false, true);
+        ok = g_dongle.configureCanBus(gdBus, targetRate, true, false, !g_dongle.isBleLinkActive());
 
         IcmCanBitratePayload rep{};
         rep.bus_id  = req.bus_id;

@@ -981,15 +981,15 @@ void sduiDrawSecSub(StripCanvas& c, ScreenId scr, const SaabDiagUiCache& d, cons
                     char s1Sub[68];
                     if (!usbOk) {
                         snprintf(s1Sub, sizeof(s1Sub), "%s",
-                                 usbErr[0] ? usbErr : "Plug in wired USB-C cable to diagnostic dongle");
+                                 usbErr[0] ? usbErr : "Connect USB-C or Wireless BLE diagnostic dongle");
                     } else if (fw.compatOk) {
-                        snprintf(s1Sub, sizeof(s1Sub), "USB-C OK · %.2fV · PN %s (%s) · VIN %s",
+                        snprintf(s1Sub, sizeof(s1Sub), "LINK OK · %.2fV · PN %s (%s) · VIN %s",
                                  static_cast<double>(fw.vbatMv) / 1000.0,
                                  fw.endModelPn[0] ? fw.endModelPn : "CIM",
                                  fw.swCalPn[0] ? fw.swCalPn : "12842079AA",
                                  fw.vin[0] ? fw.vin : "-");
                     } else {
-                        strcpy(s1Sub, "Checks wired USB-C, battery voltage & $1A 12842079AA ID");
+                        strcpy(s1Sub, "Checks USB-C / Wireless BLE, battery voltage & CIM ID");
                     }
                     const char* s1Bdg = !usbOk ? "USB-C"
                                       : (fw.running && fw.stage == SD_CIM_FW_STEP1_CONNECT) ? "PROBING"
