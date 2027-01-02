@@ -71,7 +71,7 @@ inline void gdStoreRtcBenchOverride(volatile bool* memberPtr, bool enable) {
 
 volatile uint8_t         s_uiWantedPolicy  = 0U;   // 0=QuietMain, 1=PassiveStats, 2=ActiveSubmenu
 volatile bool            s_uiExclusiveAct  = false;
-volatile bool            s_uiPolicyManaged = false; // false in Tech2 / Standalone; true when icm2_ui runs
+volatile bool            s_uiPolicyManaged = true;  // Silence-by-default on main-shell cold boot; overridden only by standalone/Tech2
 uint8_t                  s_appliedPolicy   = 0xFFU;
 bool                     s_appliedCarConn  = false;
 bool                     s_exclArmed       = false;
@@ -693,6 +693,8 @@ void GunkDongUsbHost::usbClientTaskLoop() {
       lastHbPollMs    = 0;
       if (wasReady) {
         wasReady = false;
+        liveDiagRawMode_ = false;
+        streamRawReq_    = false;
         clearBleLiveState();
         errorLogRecord(GD_EVT_WARN, "DONGLE", "Gunk Dongle Disconnected", "USB-C OTG / BLE link dropped");
       }
@@ -787,6 +789,8 @@ void GunkDongUsbHost::usbClientTaskLoop() {
               (void)setDiagLock(false, false);
             }
             if (!carNow) {
+              liveDiagRawMode_ = false;
+              streamRawReq_    = false;
               (void)configureCanBus(0, 500000UL, false, true, false);
               (void)configureCanBus(1, 33333UL, false, true, false);
               (void)setSwcanMode(0, false, 0, 0, 0);
@@ -803,6 +807,8 @@ void GunkDongUsbHost::usbClientTaskLoop() {
           // Keep transceivers asleep if unplugged (!carNow); arm active TX/RX + rawStream ONCE when carNow!
           s_appliedPolicy = 0xFFU;
           if (!carNow) {
+            liveDiagRawMode_ = false;
+            streamRawReq_    = false;
             if (s_exclArmed || s_appliedCarConn) {
               s_exclArmed      = false;
               s_appliedCarConn = false;
@@ -813,7 +819,7 @@ void GunkDongUsbHost::usbClientTaskLoop() {
           } else if (!s_exclArmed) {
             s_exclArmed      = true;
             s_appliedCarConn = true;
-            const bool rawStream = (linkKind != 2U);
+            const bool rawStream = (linkKind != 2U) && liveDiagRawMode_;
             (void)configureCanBus(0, 500000UL, true, false, rawStream);
             (void)setSwcanMode(3, false, 0, 0, 0);
             (void)configureCanBus(1, 33333UL, true, false, rawStream);
@@ -1213,7 +1219,7 @@ void GunkDongUsbHost::handleDecodedFrame(const uint8_t* raw, size_t len) {
     s_live.autoCooldownSec = t.auto_cooldown_sec;
     s_live.activeLedRgb    = t.active_led_rgb;
     s_live.ign060Word      = t.ign060_word;
-    if (t.ign060_word != 0U) s_live.ignKeyOn = true;
+    s_live.ignKeyOn        = (t.ign060_word != 0U) && (t.pbus_active != 0U || t.ibus_active != 0U);
     if (t.rpm > 0U) {
       s_lastEcmMs    = now;
       s_live.liveRpm = t.rpm;
@@ -1501,6 +1507,12 @@ void GunkDongUsbHost::getLiveState(GunkDongLiveState& out) const {
   out.ecmTrafficSeen = (s_lastEcmMs   != 0U) && ((now - s_lastEcmMs)   < 2500UL);
   if (!out.pbusActive && !out.ibusActive) {
     out.framesPerSec = 0;
+  }
+  if (!out.pbusOnline && !out.ibusOnline) {
+    out.ignKeyOn       = false;
+    out.ign060Word     = 0U;
+    out.liveRpm        = 0U;
+    out.liveSpeedKph10 = 0U;
   }
   if (!out.ecmTrafficSeen && (now - s_lastEcmMs) >= 2500UL) {
     out.liveRpm = 0;

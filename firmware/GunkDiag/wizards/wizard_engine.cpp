@@ -476,6 +476,17 @@ struct WizardPsramWorkspace {
 SemaphoreHandle_t     s_wizMux = nullptr;
 WizardPsramWorkspace* s_ws     = nullptr;
 TaskHandle_t          s_worker = nullptr;
+volatile uint8_t      s_muted28BusMask = 0U;
+
+void forceWizardBusTeardown() {
+    g_dongle.setLiveDiagRawMode(false);
+    (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+    wizardRestoreAllMuted28Buses();
+    (void)g_dongle.closeKline();
+    setFlashSafeOverride(false);
+    (void)g_dongle.setDiagLock(false, false);
+}
 
 void ensureMux() {
     if (!s_wizMux) s_wizMux = xSemaphoreCreateMutex();
@@ -648,17 +659,15 @@ void taskWizardWorker(void* param) {
         const bool ok = is9440Recipe(localView.recipeId)
                             ? wizardExec9440Transaction(localView.recipeId, localView.selectedOption, isRest, localView, kWorkerOps)
                             : wizardExecKlineTransaction(localView.recipeId, localView.selectedOption, isRest, localView, kWorkerOps);
-        setFlashSafeOverride(false);
-        (void)g_dongle.setDiagLock(false, false);
-        if (ok) {
-            powerlossDisarmJob();
-        }
+        forceWizardBusTeardown();
+        powerlossDisarmJob();
         localView.txDone = true;
         localView.txOk   = ok;
     } else if (job == WJOB_STEP6_VERIFY_CLEAN) {
         const bool ok = is9440Recipe(localView.recipeId)
                             ? wizardExec9440VerifyAndClean(localView.recipeId, localView.selectedOption, localView, kWorkerOps)
                             : wizardExecKlineVerifyAndClean(localView.recipeId, localView.selectedOption, localView, kWorkerOps);
+        forceWizardBusTeardown();
         localView.verifyDone = true;
         localView.verifyOk   = ok;
     } else if (job == WJOB_SPECIAL_SCAN_CLEAR_RESWEEP ||
@@ -673,6 +682,12 @@ void taskWizardWorker(void* param) {
         } else {
             (void)wizardExecKlineSpecialAction(localView.recipeId, code, arg, localView, kWorkerOps);
         }
+        if (job != WJOB_SPECIAL_ACTUATOR || static_cast<WizardActMode>(arg) == WIZ_ACT_OFF || static_cast<WizardActMode>(arg) == WIZ_ACT_PULSE) {
+            forceWizardBusTeardown();
+        }
+    }
+    if (job == WJOB_STEP2_READ_BACKUP || job == WJOB_AUTOVIN) {
+        forceWizardBusTeardown();
     }
 
     if (xSemaphoreTake(s_wizMux, portMAX_DELAY) == pdTRUE) {
@@ -743,8 +758,8 @@ void updateLiveGatesLocked(const VehicleStateSnapshot& st) {
 
     const uint16_t reqMv = (r.minMv >= 10500U) ? r.minMv : 10500U;
     v.gateIgnOk  = linkOk && liveBus && carProf && (!(r.gateMask & WIZ_REQ_IGN_ON) || effIgn);
-    v.gateRpmOk  = !(r.gateMask & WIZ_REQ_ENG_OFF)   || (effRpm <= 50U);
-    v.gateParkOk = !(r.gateMask & WIZ_REQ_PARK)      || (effSpd <= 5U);
+    v.gateRpmOk  = !(r.gateMask & WIZ_REQ_ENG_OFF)   || (effRpm == 0U);
+    v.gateParkOk = !(r.gateMask & WIZ_REQ_PARK)      || (effSpd == 0U);
     v.gateVbatOk = linkOk && (effMv >= reqMv);
     v.gateAtfOk  = !(r.gateMask & WIZ_REQ_ATF_65_95) || (st.atfC >= 65 && st.atfC <= 95);
     v.gateSecOk  = !(r.gateMask & WIZ_REQ_SEC_VAULT) || secVaultEnsureLoaded(nullptr, 0U);
@@ -947,18 +962,46 @@ bool wizardSessionOpen(WizardRecipeId id, const VehicleStateSnapshot& st) {
     return true;
 }
 
+void wizardNoteMuted28Bus(uint8_t gdBus) {
+    if (gdBus < 2U) {
+        __atomic_fetch_or(&s_muted28BusMask, static_cast<uint8_t>(1U << gdBus), __ATOMIC_RELAXED);
+    }
+}
+
+void wizardClearMuted28Bus(uint8_t gdBus) {
+    if (gdBus < 2U) {
+        __atomic_fetch_and(&s_muted28BusMask, static_cast<uint8_t>(~(1U << gdBus)), __ATOMIC_RELAXED);
+    }
+}
+
+void wizardRestoreAllMuted28Buses() {
+    const uint8_t mask = __atomic_exchange_n(&s_muted28BusMask, 0U, __ATOMIC_ACQ_REL);
+    if (mask == 0U || !g_dongle.isConnected()) return;
+    const uint8_t tp20[8] = { 0xFEU, 0x01U, 0x20U, 0U, 0U, 0U, 0U, 0U };
+    for (uint8_t b = 0U; b < 2U; ++b) {
+        if ((mask & (1U << b)) != 0U) {
+            (void)g_dongle.sendRawCan(b, 0x101U, tp20, 8U, false);
+            vTaskDelay(pdMS_TO_TICKS(12));
+            (void)g_dongle.sendRawCan(b, 0x101U, tp20, 8U, false);
+        }
+    }
+}
+
+bool wizardSessionIsBusBusy() {
+    return s_worker != nullptr;
+}
+
 void wizardSessionClose() {
     ensureMux();
     if (s_ws) {
         s_ws->abortReq = true;
     }
-    // Wait briefly if background worker is finishing an active transaction
-    for (uint8_t w = 0U; w < 60U && s_worker != nullptr; ++w) {
+    // Wait up to 3.5s so any active transaction finishes cleanly and releases s_worker
+    for (uint16_t w = 0U; w < 235U && s_worker != nullptr; ++w) {
         vTaskDelay(pdMS_TO_TICKS(15));
     }
-    setFlashSafeOverride(false);
 
-    if (xSemaphoreTake(s_wizMux, pdMS_TO_TICKS(200)) == pdTRUE) {
+    if (xSemaphoreTake(s_wizMux, pdMS_TO_TICKS(400)) == pdTRUE) {
         if (s_ws && s_worker == nullptr) {
             // Release any active actuator cleanly before freeing PSRAM
             if (s_ws->view.actMode != WIZ_ACT_OFF) {
@@ -973,6 +1016,8 @@ void wizardSessionClose() {
         }
         xSemaphoreGive(s_wizMux);
     }
+    forceWizardBusTeardown();
+    powerlossDisarmJob();
 }
 
 bool wizardSessionIsOpen() {
@@ -1137,6 +1182,22 @@ void wizardStepNext(const VehicleStateSnapshot& st) {
                     break;
 
                 case WIZ_STEP_3_PROMPT: {
+                    GunkDongLiveState lls{};
+                    g_dongle.getLiveState(lls);
+                    const uint16_t effRpm = (st.rpm > 0U) ? st.rpm : lls.liveRpm;
+                    const uint16_t effSpd = (st.speedKph10 > 0U) ? st.speedKph10 : lls.liveSpeedKph10;
+                    const bool isReadOnlyStep4 =
+                        (v.recipeId == WIZ_RCP_SCAN_9440 && v.selectedOption != 0U) ||
+                        (v.recipeId == WIZ_RCP_SCAN_KLINE && v.selectedOption != 0U) ||
+                        (v.recipeId == WIZ_RCP_CIM_KEY_BACKUP_9440) ||
+                        (v.recipeId == WIZ_RCP_CIM_FULL_SNAP_9440) ||
+                        (v.recipeId == WIZ_RCP_9440_START_KEYS && v.selectedOption >= 2U) ||
+                        (v.recipeId == WIZ_RCP_KL_START_KEYS && v.selectedOption >= 1U);
+                    if (!isReadOnlyStep4 && (effRpm != 0U || effSpd != 0U)) {
+                        snprintf(v.statusBanner, sizeof(v.statusBanner),
+                                 "STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+                        break;
+                    }
                     char gateReason[64]{};
                     if (!v.allGatesPass || !gunkV245CheckLiveCarUiPreGate(false, gateReason, sizeof(gateReason))) {
                         snprintf(v.statusBanner, sizeof(v.statusBanner), "%s",

@@ -259,6 +259,10 @@ public:
 
   // Pin 7 / Pin 8 K-Line commands
   bool configureKline(uint8_t obdPin, uint32_t baud = 10400, bool echoStrip = true, uint16_t p4Us = 5000);
+  bool closeKline() {
+    klineFlushRx();
+    return isConnected() ? configureKline(0U, 10400UL, true, 5000U) : true;
+  }
   bool initKlineSession(uint8_t obdPin, GunkKlineInitMode mode, uint8_t targetAddr,
                         const uint8_t* startReq, uint8_t startReqLen, GunkKlineInitRsp& outRsp);
   bool sendKlineData(uint8_t obdPin, const uint8_t* data, uint16_t len, uint16_t rxWindowMs = 250);

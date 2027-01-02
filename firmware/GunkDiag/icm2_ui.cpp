@@ -2432,12 +2432,36 @@ void emitUiAudioTick(bool holdComplete = false) {
 #endif
 }
 
+static bool isRetiredHeadUnitScreen(ScreenId scr) {
+    return scr == SCR_HOME ||
+           scr == SCR_DASH_CTRL ||
+           scr == SCR_WIN_CTRL ||
+           scr == SCR_SET_DATETIME ||
+           scr == SCR_SYS_VEHICLE ||
+           scr == SCR_SET_SYSTEM ||
+           scr == SCR_SET_SOUND ||
+           scr == SCR_SET_CLIMATE ||
+           scr == SCR_SET_ALARM ||
+           scr == SCR_SET_RAIN ||
+           scr == SCR_TH_MAIN_GAUGES ||
+           scr == SCR_TH_GAUGE_TEST ||
+           scr == SCR_TH_SID ||
+           scr == SCR_TH_SID_CUSTOM ||
+           scr == SCR_TH_REVERSE ||
+           scr == SCR_SYS_BUS_MODE ||
+           scr == SCR_EXTRA_ICM2_OBUS ||
+           scr == SCR_OBUS_INFO ||
+           scr == SCR_SPECIAL_EXTRA_BLINK ||
+           scr == SCR_SYS_OVERTEMP;
+}
+
 bool isHandheldFlashOrUploadLocked(ScreenId scr, const VehicleStateSnapshot& st) {
     if (flasherEngine().isRunning() || flasherBusSessionActive() || isFlashSafeActive()) return true;
     if (::gunkV245IsWorkerBusy()) return true;
     if (saabDiagCimIsWriteTransmitting() || ledEnableInProcIsWriteActive()) return true;
     if (tcmModUiIsScreen(scr) && tcmModUiCapturesNav(scr)) return true;
-    if ((scr == SCR_WIZARD_RUN || scr == SCR_CIM_WIZ_PAGE) && saabDiagBusSessionActive()) return true;
+    if (scr == SCR_CIM_WIZ_PAGE && cimAdjustUiKeepAwake(scr)) return true;
+    if (scr == SCR_WIZARD_RUN && wizardSessionIsBusBusy()) return true;
     if (st.dtcClearRunning) return true;
     return false;
 }
@@ -3329,8 +3353,7 @@ void refreshSasUiInfo() {
 }
 
 void pushScreen(ScreenId next, const VehicleStateSnapshot* st = nullptr) {
-    if (next == SCR_HOME) next = SCR_SETTINGS; // L-16: retired SCR_HOME guard
-    if (g_ui.depth >= 10U) return;
+    if (isRetiredHeadUnitScreen(next) || g_ui.depth >= 10U) return;
     releaseAllMomentaryControls(millis(), false, nullptr);
     g_ui.homeBackTapCount = 0U;
     if (next == SCR_SECURITY_ACCESS) {
@@ -3400,13 +3423,6 @@ void pushScreen(ScreenId next, const VehicleStateSnapshot* st = nullptr) {
         setupEmuQueryStatus(s_setupEmuInfo);
     } else if (next == SCR_SYS_ERROR_LOG) {
         errorLogMarkAllRead();
-    } else if (next == SCR_SET_DATETIME && st != nullptr && st->rtcStat >= 1U) {
-        g_ui.editYear   = (st->rtcYear >= 2020U && st->rtcYear <= 2099U) ? st->rtcYear : 2026U;
-        g_ui.editMonth  = (st->rtcMonth >= 1U && st->rtcMonth <= 12U) ? st->rtcMonth : 1U;
-        g_ui.editDay    = (st->rtcDay >= 1U && st->rtcDay <= 31U) ? st->rtcDay : 1U;
-        g_ui.editHour   = (st->rtcHour >= 0 && st->rtcHour <= 23) ? static_cast<uint8_t>(st->rtcHour) : 12U;
-        g_ui.editMinute = (st->rtcMin >= 0 && st->rtcMin <= 59) ? static_cast<uint8_t>(st->rtcMin) : 0U;
-        clampEditDay();
     }
     if (g_ui.depth > 0U && curFrame().screen == SCR_SAAB_DIAG_ACTUATORS && next != SCR_SAAB_DIAG_ACTUATORS) {
         saabDiagUiOnLeaveScreen(SCR_SAAB_DIAG_ACTUATORS);
@@ -3461,6 +3477,10 @@ void popScreen() {
     if (leaving == SCR_QDTC_DTC) {
         s_qdtcAutoScanPending   = false;   // < BACK / swipe-back returns in place (BLE stays up; no reboot)
         g_ui.dtcClearArmUntilMs = 0U;
+        (void)g_dongle.closeKline();
+        g_dongle.setLiveDiagRawMode(false);
+    } else if (leaving == SCR_SDM_AIRBAG_V25) {
+        (void)g_dongle.closeKline();
     } else if (leaving == SCR_EXTRA_ICM2_OBUS) {
         g_ui.virginArmUntilMs = 0U;
     } else if (leaving == SCR_WIZARD_RUN) {
@@ -3502,37 +3522,17 @@ void popScreen() {
 }
 
 static bool isHandheldIcm2CtrlSubmenuOpen() {
-    if (g_ui.shellApp != UI_SHELL_NONE) return false;
-    const ScreenId s = curFrame().screen;
-    return (s == SCR_DASH_CTRL || s == SCR_WIN_CTRL || s == SCR_SYS_VEHICLE ||
-            s == SCR_SET_SYSTEM || s == SCR_SET_CLIMATE);
+    return false;
 }
 
 void sendDashButton(IcmDashButtonId id, IcmDashButtonAction act, uint16_t pulseMs = 250U, uint8_t brt = 0U) {
-    if (id == ICM_BTN_ESP_OFF) return; // Never broadcast ESP from handheld
-    if (!isHandheldIcm2CtrlSubmenuOpen() || !g_dongle.isCarConnectedNow()) return;
-    gdEnqueueHandheldDashBtn(static_cast<uint8_t>(id), static_cast<uint8_t>(act), pulseMs, brt);
+    (void)id; (void)act; (void)pulseMs; (void)brt;
 }
 
 void sendCustom310() {
-    if (!isHandheldIcm2CtrlSubmenuOpen() || !g_dongle.isCarConnectedNow()) return;
-    const uint8_t uCfg  = (g_ui.unitModeIdx == 0U) ? 0x10U : 0x20U;
-    const uint8_t lMask = (g_ui.lockModeIdx == 1U) ? 0x10U : 0x00U;
-    gdEnqueueHandheldCustom310(uCfg, lMask, static_cast<uint8_t>(g_ui.climateAcMode % 3U), g_ux.tempUnitF ? 1U : 0U);
 }
 
 void sendRtcSync() {
-    UiOutboundCmd cmd{};
-    cmd.type = UI_CMD_RTC_SET;
-    cmd.data.rtcSet.year           = g_ui.editYear;
-    cmd.data.rtcSet.month          = g_ui.editMonth;
-    cmd.data.rtcSet.day            = g_ui.editDay;
-    cmd.data.rtcSet.hour           = g_ui.editHour;
-    cmd.data.rtcSet.minute         = g_ui.editMinute;
-    cmd.data.rtcSet.second         = 0U;
-    cmd.data.rtcSet.sync_bcm_0x670 = 1U;
-    pushUiCommand(cmd);
-    showToast("SYNCED RTC + 0x670");
 }
 
 void sendSidAction(SidUiAction act, uint8_t pageIdx = 0U, int8_t deltaVal = 0) {
@@ -3540,15 +3540,14 @@ void sendSidAction(SidUiAction act, uint8_t pageIdx = 0U, int8_t deltaVal = 0) {
 }
 
 void toggleGlobalTempUnit() {
-    g_ux.tempUnitF = g_ux.tempUnitF ? 0U : 1U;
+    g_ux.tempUnitF    = g_ux.tempUnitF ? 0U : 1U;
+    g_ux.speedUnitKmh = g_ux.tempUnitF ? 0U : 1U;
+    g_ui.unitModeIdx  = g_ux.tempUnitF ? 2U : 0U;
     uxCommit();
-    sendSidAction(SID_ACT_SYNC_PREFS);
-    // Sync outbound 0x310 unit bits (s3_master.ino transmits 0x310 ONLY when Bus Mode is ACTIVE; silent in PASSIVE)
-    sendCustom310();
-    gdPushAutonomousCfgToDongle(false);
+    commitSettingsNvsNow();
     g_ui.rowsNeedCheck = true;
     markDirtyAll();
-    showToast(g_ux.tempUnitF ? "TEMP UNITS: F" : "TEMP UNITS: C", 1100UL);
+    showToast(g_ux.tempUnitF ? "UNITS: MPH / F" : "UNITS: km/h / C", 1100UL);
 }
 
 void sendSidSpeedWarnEnable(bool enabled) {
@@ -3616,22 +3615,13 @@ uint8_t packBlinkCountByte() {
 }
 
 void sendSpecialCfg() {
-    gdPushAutonomousCfgToDongle(false);
 }
 
 void sendCrankCmd(IcmCrankAction act) {
-    UiOutboundCmd cmd{};
-    cmd.type = UI_CMD_CRANK;
-    cmd.data.crankCmd.action      = static_cast<uint8_t>(act);
-    cmd.data.crankCmd.hold_seq    = g_ui.launchHoldSeq++;
-    cmd.data.crankCmd.hold_ttl_ms = (act == ICM_CRANK_HOLD) ? static_cast<uint16_t>(PUSH_START_CMD_TTL_MS) : 0U;
-    pushUiCommand(cmd);
+    (void)act;
 }
 
 void sendTrunkReleaseCmd() {
-    UiOutboundCmd cmd{};
-    cmd.type = UI_CMD_TRUNK_RELEASE;
-    pushUiCommand(cmd);
 }
 
 void stopDashStartCrank() {
@@ -5529,6 +5519,7 @@ enum SystemMenuRowId : uint8_t {
     SYS_ROW_BUS_MODE = 0,
     SYS_ROW_HANDHELD_SETTINGS,
     SYS_ROW_DONGLE_SETTINGS,
+    SYS_ROW_FW_VAULT_STATUS,
     SYS_ROW_ERROR_LOG,
     SYS_ROW_HW_STATUS,
     SYS_ROW_ABOUT
@@ -5544,19 +5535,27 @@ int buildSystemMenuRowIds(SystemMenuRowId* outIds, int maxIds) {
     };
     push(SYS_ROW_HANDHELD_SETTINGS);
     push(SYS_ROW_DONGLE_SETTINGS);
-    push(SYS_ROW_ERROR_LOG);
+    push(SYS_ROW_FW_VAULT_STATUS);
     push(SYS_ROW_HW_STATUS);
+    push(SYS_ROW_ERROR_LOG);
     push(SYS_ROW_ABOUT);
     return n;
 }
 
 enum HandheldSettingsRowId : uint8_t {
     HSET_ROW_BLUETOOTH = 0,
-    HSET_ROW_OVERTEMP,
+    HSET_ROW_BT_PAIR,
+    HSET_ROW_BRIGHTNESS,
+    HSET_ROW_ORIENTATION,
+    HSET_ROW_THERMAL_SLEEP,
+    HSET_ROW_UNITS,
+    HSET_ROW_MICROSD,
+    HSET_ROW_FW_VAULT,
     HSET_ROW_ERR_TOAST,
     HSET_ROW_SD_UPD,
     HSET_ROW_USB_UPD,
     HSET_ROW_SETUP_EMU_ACCESS,
+    HSET_ROW_ABOUT,
     HSET_ROW_COUNT
 };
 
@@ -5568,9 +5567,6 @@ enum ThemeCatRowId : uint8_t {
     THCAT_AUTODIM,
     THCAT_TOUCH_NAV,
     THCAT_MENU_FONT,
-    THCAT_SPEED_WARN,
-    THCAT_MAIN_GAUGES,
-    THCAT_GAUGE_TEST,
     THCAT_CTRL_LAYOUT,
     THCAT_TEMP_UNITS,
     THCAT_COUNT
@@ -5594,9 +5590,6 @@ int buildThemeCatRowIds(ThemeCatRowId* outIds, int maxIds) {
     push(THCAT_AUTODIM);
     push(THCAT_TOUCH_NAV);
     push(THCAT_MENU_FONT);
-    push(THCAT_SPEED_WARN);
-    push(THCAT_MAIN_GAUGES);
-    push(THCAT_GAUGE_TEST);
     push(THCAT_CTRL_LAYOUT);
     push(THCAT_TEMP_UNITS);
     return n;
@@ -5996,23 +5989,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
     const bool useImp = (g_ui.unitModeIdx != 0U);
 
     switch (scr) {
-        case SCR_HOME: {
-            HomeRowId hids[HOME_ROW_COUNT]{};
-            const int hcnt = buildHomeRowIds(hids, HOME_ROW_COUNT);
-            for (int i = 0; i < hcnt; ++i) {
-                switch (hids[i]) {
-                    case HOME_ROW_CONNECT_DONGLE: add("Connect Dongle", "", true); break;
-                    case HOME_ROW_TRIP:           add("Trip Computer", "", true); break;
-                    case HOME_ROW_SYS_INFO:       add("System Info", "", true); break;
-                    case HOME_ROW_VEHICLE:        add("Vehicle Status", st.doorMask ? "AJAR" : "", true); break;
-                    case HOME_ROW_GUNK:           add("Gunk", "", true); break;
-                    case HOME_ROW_SETTINGS:       add("Settings", "", true); break;
-                    case HOME_ROW_DASH:           add("Dash Control", "", true); break;
-                    default:                      break;
-                }
-            }
+        case SCR_HOME:
             break;
-        }
 
         case SCR_BLE_DONGLE_PICKER: {
             GdBlePickerEntry pe[GD_BLE_PICKER_MAX]{};
@@ -6701,20 +6679,11 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                     case THCAT_MENU_FONT:
                         add("Menu Font Size", uxMenuFontSizeName(g_ux.menuFontSize));
                         break;
-                    case THCAT_SPEED_WARN:
-                        add("Speed Warning", g_ui.sidSpeedWarnEnabled ? "ON" : "OFF", true);
-                        break;
-                    case THCAT_MAIN_GAUGES:
-                        add("Main Gauges", isHomeGaugesVisible() ? "" : "OFF", true);
-                        break;
-                    case THCAT_GAUGE_TEST:
-                        add("Gauge Test Mode", isGaugeTestMode() ? "ON" : "", true);
-                        break;
                     case THCAT_CTRL_LAYOUT:
                         add("Controller Layout", ctrlLayoutPresetName(clc.preset), true);
                         break;
                     case THCAT_TEMP_UNITS:
-                        add("Temp Units", g_ux.tempUnitF ? "\xC2\xB0" "F" : "\xC2\xB0" "C");
+                        add("Units", g_ux.tempUnitF ? "MPH / \xC2\xB0" "F" : "km/h / \xC2\xB0" "C");
                         break;
                     default:
                         break;
@@ -6809,68 +6778,11 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             break;
 
         case SCR_TH_REVERSE:
+        case SCR_TH_SID:
+        case SCR_TH_SID_CUSTOM:
+        case SCR_TH_MAIN_GAUGES:
+        case SCR_TH_GAUGE_TEST:
             break;
-
-        case SCR_TH_SID: {
-            if (!g_ui.sidSpeedWarnEnabled || g_ux.sidWarnMode == 0U) {
-                snprintf(vbuf, sizeof(vbuf), "OFF");
-            } else if (g_ux.speedUnitKmh != 0U) {
-                snprintf(vbuf, sizeof(vbuf), "%u km/h", static_cast<unsigned>(g_ux.speedLimitKmh));
-            } else {
-                snprintf(vbuf, sizeof(vbuf), "%u MPH", static_cast<unsigned>(uxSpeedLimitMph()));
-            }
-            add("Speed Warn Limit", vbuf);
-            add("Speed Warn Alert", uxSidWarnName(g_ux.sidWarnMode));
-            add("Limit Units", g_ux.speedUnitKmh ? "km/h" : "MPH");
-            break;
-        }
-
-        case SCR_TH_SID_CUSTOM: {
-            CustomSidConfig csid{};
-            customSidGetConfig(csid);
-            static const char* const kSlotLabels[CSID_SLOT_COUNT] = {
-                "Top Left Slot",
-                "Top Center Slot",
-                "Top Right Slot",
-                "Row 2 Left Slot",
-                "Row 2 Center Slot",
-                "Row 2 Right Slot"
-            };
-            add("Label Format", (csid.labeledFormat != 0U) ? "LABELED" : "COMPACT");
-            for (uint8_t s = 0U; s < CSID_SLOT_COUNT; ++s) {
-                add(kSlotLabels[s], customSidTokenName(csid.slots[s]));
-            }
-            snprintf(vbuf, sizeof(vbuf), "POS %u / %u",
-                     static_cast<unsigned>((s_csidTagCursor % CSID_TAG_MAX_LEN) + 1U),
-                     static_cast<unsigned>(CSID_TAG_MAX_LEN));
-            add("Custom Tag Cursor", vbuf);
-            const char curCh = csid.customTag[s_csidTagCursor % CSID_TAG_MAX_LEN];
-            if (curCh == ' ') snprintf(vbuf, sizeof(vbuf), "SPACE");
-            else              snprintf(vbuf, sizeof(vbuf), "'%c'", curCh);
-            add("Custom Tag Char", vbuf);
-            addK("Reset Custom SID", "RESET", ROW_ACTION);
-            break;
-        }
-
-        case SCR_TH_MAIN_GAUGES: {
-            add("Show Main Gauges", (g_mainGauges.showGauges != 0U) ? "ON" : "OFF");
-            for (uint8_t s = 0U; s < HOME_GAUGE_CARD_COUNT; ++s) {
-                const uint8_t gid = g_mainGauges.slotOrder[s] % HOME_GAUGE_CARD_COUNT;
-                const bool    on  = (g_mainGauges.enabledMask & (1U << gid)) != 0U;
-                add(homeGaugeName(gid), on ? "ON" : "OFF");
-            }
-            addK("Reset Default Order", "RESET", ROW_ACTION);
-            break;
-        }
-
-        case SCR_TH_GAUGE_TEST: {
-            const bool running = isGaugeTestMode();
-            addK("Single Sweep", (running && g_ui.gaugeSingleSweep) ? "RUNNING" : "RUN", ROW_ACTION);
-            addK("Continuous Demo", (running && !g_ui.gaugeSingleSweep) ? "STOP" : "START", ROW_ACTION);
-            addK("LCD Color / Pixel Test", "RUN", ROW_ACTION);
-            addK("Auto-Cancel", "SPEED > 0", ROW_INFO);
-            break;
-        }
 
         case SCR_TH_AUDIO: {
             const AudioEngineSettings ac = audioEngineGetSettings();
@@ -6901,6 +6813,9 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                             !conn ? "OFFLINE" : (ls.bleConnected && !ls.usbAttached ? "BLE 5.0" : "USB-C"),
                             true);
                         break;
+                    case SYS_ROW_FW_VAULT_STATUS:
+                        add("Firmware & Vault Status", secNvsHasStoredVault() ? "READY" : "INFO", true);
+                        break;
                     case SYS_ROW_ERROR_LOG: {
                         const size_t unread = errorLogUnreadAlertCount();
                         const size_t active = errorLogActiveAlertCount();
@@ -6910,14 +6825,13 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
                         add("Error & Event Log", vbuf, true);
                         break;
                     }
-                    case SYS_ROW_BUS_MODE:
-                        add("Bus Mode", "", true);
-                        break;
                     case SYS_ROW_HW_STATUS:
                         add("Dongle & HW Status", "", true);
                         break;
                     case SYS_ROW_ABOUT:
-                        add("About", "v3.0.0", true);
+                        add("About & Credits", "v3.0.0", true);
+                        break;
+                    default:
                         break;
                 }
             }
@@ -6926,7 +6840,13 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
 
         case SCR_SYS_HANDHELD_SETTINGS: {
             add("Bluetooth", gunkdongBleClientHandheldBleEnabled() ? "ON" : "OFF");
-            add("Engine & Temp Alerts", "", true);
+            add("Bluetooth Pairing", "", true);
+            add("Display Brightness", "", true);
+            add("Screen Orientation", boardHalGetLandscapeFlip() ? "180 DEG" : "NORMAL");
+            add("Thermal Screen Sleep", screenHeatModeShortLabel(g_ux.otMode));
+            add("Units", g_ux.tempUnitF ? "MPH / \xC2\xB0" "F" : "km/h / \xC2\xB0" "C");
+            add("MicroSD / USB SD Drive", gdSdGetStats().mounted ? "READY" : "NO CARD", true);
+            add("Firmware & Vault Status", secNvsHasStoredVault() ? "READY" : "INFO", true);
             add("ERR Toast Alerts", "", true);
             {
                 char fwBadge[24] = "NO FILE";
@@ -6935,7 +6855,7 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             }
             add("UART-C Download Mode", "ROM BOOT", true);
             add("Set-Up Emu & Access", secNvsHasStoredVault() ? "READY" : "SETUP", true);
-            add("About, Credits & Licenses", "v3.0.0", true);
+            add("About & Credits", "v3.0.0", true);
             break;
         }
 
@@ -7068,44 +6988,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             break;
         }
 
-        case SCR_SYS_BUS_MODE: {
-            BusModeRowId ids[8]{};
-            const int cnt = buildBusModeRowIds(ids, 8);
-            const bool isActive = (g_ui.debugMode != ICM_DBG_ON_PASSIVE);
-            const bool isMarried = (st.statusBits & ICM_TEL_MARRIED_045) != 0U;
-            for (int i = 0; i < cnt; ++i) {
-                switch (ids[i]) {
-                    case BM_ROW_BUS_MODE:
-                        add("Bus Mode", isActive ? "ACTIVE" : "PASSIVE");
-                        break;
-                    case BM_ROW_FAKE_ICM:
-                        add("Virtual Head-Unit Gateway", (g_ui.debugMode == ICM_DBG_ON_FAKE) ? "ON" : "OFF");
-                        break;
-                    case BM_ROW_ICM2_OBUS: {
-                        const char* sub = (g_ui.debugMode == ICM_DBG_ON_FAKE)
-                                              ? "FAKE MARRIED"
-                                              : ((g_ui.busTxFlags & ICM_BUSTX_MARRIAGE_045)
-                                                     ? (isMarried ? "MARRIED" : "VIRGIN")
-                                                     : "CUSTOM");
-                        add("ICM2 / O-Bus Options", sub, true);
-                        break;
-                    }
-                    case BM_ROW_ESP_BTN:
-                        add("ESP / Traction Button", g_ux.espBtnPassive ? "ON" : "OFF");
-                        break;
-                    case BM_ROW_BLINKERS:
-                        add("Blinkers", g_ux.blinkersMaster ? "ON" : "OFF");
-                        break;
-                    case BM_ROW_OPEN_BLINKERS:
-                        add("Open Blinker Settings", "", true);
-                        break;
-                    case BM_ROW_PUSH_START:
-                        add("Push Start", (g_ui.specialFlags & ICM_SPEC_PUSH_START) ? "ON" : "OFF");
-                        break;
-                }
-            }
+        case SCR_SYS_BUS_MODE:
             break;
-        }
 
         case SCR_SYS_ERR_TOAST: {
             add("Filter", uxErrFilterName(g_ux.errFilter));
@@ -7120,23 +7004,8 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
             break;
         }
 
-        case SCR_SYS_OVERTEMP: {
-            const bool useF = (g_ux.tempUnitF != 0U);
-            add("Engine Coolant Alert", g_engAlert.coolantOn ? "ON" : "OFF");
-            if (useF) snprintf(vbuf, sizeof(vbuf), "%u\xC2\xB0" "F", static_cast<unsigned>(g_engAlert.coolantLimitF));
-            else      snprintf(vbuf, sizeof(vbuf), "%d\xC2\xB0" "C", fToCRound(static_cast<int>(g_engAlert.coolantLimitF)));
-            addK("Coolant Limit", vbuf, ROW_STEPPER);
-            add("Low Coolant Level Alert", g_engAlert.lowCoolantLvlOn ? "ON" : "OFF");
-            add("Low Oil Pressure Alert", g_engAlert.lowOilPressOn ? "ON" : "OFF");
-            add("Trans ATF Temp Alert", g_engAlert.atfOn ? "ON" : "OFF");
-            if (useF) snprintf(vbuf, sizeof(vbuf), "%u\xC2\xB0" "F", static_cast<unsigned>(g_engAlert.atfLimitF));
-            else      snprintf(vbuf, sizeof(vbuf), "%d\xC2\xB0" "C", fToCRound(static_cast<int>(g_engAlert.atfLimitF)));
-            addK("ATF Temp Limit", vbuf, ROW_STEPPER);
-            add("Alert Outputs", alertOutputsLabel(g_engAlert.alertOutputs));
-            add("Screen Heat Auto-Dim", screenHeatModeShortLabel(g_ux.otMode));
-            addK("Test Warning Popup", "TEST", ROW_ACTION);
+        case SCR_SYS_OVERTEMP:
             break;
-        }
 
         case SCR_SYS_HW_STATUS: {
             const GunkDongSnapshot ds = g_dongle.snapshot();
@@ -7183,98 +7052,14 @@ int buildMenuRows(ScreenId scr, const VehicleStateSnapshot& st, MenuRow* rows, i
         }
 
         case SCR_SYS_VEHICLE:
-            add("Vehicle Preferences", "", true);
-            add("Date & Time", "", true);
-            add("Sound & Signals", "", true);
-            add("Climate System", "", true);
-            add("Theft Alarm", "", true);
-            add("Rain Sensor", "", true);
-            add("Window Controls", "", true);
-            break;
-
-        case SCR_SET_SYSTEM: {
-            static const char* UNITS[3] = { "Metric", "Imperial", "US" };
-            static const char* LOCKS[2] = { "All Doors", "Driver 1st" };
-            static const char* SCALES[3]= { "0-260 km/h", "0-140 km/h", "Both" };
-            static const char* LANGS[2] = { "US English", "UK English" };
-            add("Units", UNITS[g_ui.unitModeIdx % 3U]);
-            add("Door Locking", LOCKS[g_ui.lockModeIdx % 2U]);
-            add("Speed Scale Sel.", SCALES[g_ui.speedScaleIdx % 3U]);
-            add("Language", LANGS[g_ui.langIdx % 2U]);
-            add("Service Info", (st.statusBits & ICM_TEL_SERVICE_ACK) ? "ACK OK" : "Reset Ind.");
-            break;
-        }
-
+        case SCR_SET_SYSTEM:
         case SCR_SET_DATETIME:
-            snprintf(vbuf, sizeof(vbuf), "%02u", static_cast<unsigned>(g_ui.editHour));
-            add("Hour", vbuf);
-            snprintf(vbuf, sizeof(vbuf), "%02u", static_cast<unsigned>(g_ui.editMinute));
-            add("Minute", vbuf);
-            snprintf(vbuf, sizeof(vbuf), "%04u", static_cast<unsigned>(g_ui.editYear));
-            add("Year", vbuf);
-            snprintf(vbuf, sizeof(vbuf), "%02u", static_cast<unsigned>(g_ui.editMonth));
-            add("Month", vbuf);
-            snprintf(vbuf, sizeof(vbuf), "%02u", static_cast<unsigned>(g_ui.editDay));
-            add("Day", vbuf);
-            add("Format", g_ui.clock24h ? "24H" : "12H");
-            add("Sync DS1339 & BCM", "0x670 TX");
-            break;
-
-        case SCR_SET_SOUND: {
-            static const char* VOL[4] = { "Off", "Low", "Medium", "High" };
-            add("Speed Dependent", VOL[g_ui.soundSpdVol % 4U]);
-            add("TA / Alarm Volume", VOL[g_ui.soundTaVol % 4U]);
-            add("Chime Speaker", ENABLE_CHIME_SPEAKER ? "ON" : "STUB (OFF)");
-            break;
-        }
-
-        case SCR_SET_CLIMATE: {
-            static const char* AC[3] = { "Auto", "Manual", "A/C Off" };
-            add("A/C Mode", AC[g_ui.climateAcMode % 3U]);
-            add("Dual / Single Zone", g_ui.climateZone ? "Single" : "Dual");
-            add("Rear Defroster", g_ui.climateDefrost ? "Auto" : "Manual");
-            snprintf(vbuf, sizeof(vbuf), "Level %u", static_cast<unsigned>(g_ui.climateSeatHt));
-            add("Heated Seats", vbuf);
-            break;
-        }
-
+        case SCR_SET_SOUND:
+        case SCR_SET_CLIMATE:
         case SCR_SET_ALARM:
-            add("Theft Alarm", g_ui.alarmMode ? "Door only" : "Full alarm");
-            break;
-
-        case SCR_SET_RAIN: {
-            static const char* RS[3] = { "Low", "Medium", "High" };
-            add("Rain Sensitivity", RS[g_ui.rainSens % 3U]);
-            break;
-        }
-
-        case SCR_EXTRA_ICM2_OBUS: {
-            auto busFeatLabel = [&](uint8_t bit) -> const char* {
-                return ((g_ui.busTxFlags & bit) != 0U) ? "ON" : "OFF";
-            };
-            const bool isMarried = (st.statusBits & ICM_TEL_MARRIED_045) != 0U;
-            const bool vArmed    = isMarried && (g_ui.virginArmUntilMs != 0U) &&
-                                   (static_cast<int32_t>(millis() - g_ui.virginArmUntilMs) < 0);
-            add("Audio / O-Bus Emu", busFeatLabel(ICM_BUSTX_VIRTUAL_OBUS));
-            add("ICM2 Marriage TX", busFeatLabel(ICM_BUSTX_MARRIAGE_045));
-            add("ICM2 I-Bus TX", busFeatLabel(ICM_BUSTX_ICM2_PERIODIC));
-            add("I-Bus 12V Wake", busFeatLabel(ICM_BUSTX_HV_WAKE_100));
-            add("T8 Card-7 Poll", busFeatLabel(ICM_BUSTX_T8_CARD7_POLL));
-            const char* icmStVal = (g_ui.debugMode == ICM_DBG_ON_FAKE)
-                                       ? ((g_ui.busTxFlags & ICM_BUSTX_MARRIAGE_045) ? "FAKE MARRIED" : "FAKE (TX OFF)")
-                                       : (vArmed ? "TAP TO RESET"
-                                                 : (isMarried ? "MARRIED (DIVORCE)" : "UNMARRIED"));
-            add("ICM2 Status", icmStVal);
-            add("O-Bus Poll Status", "", true);
-            break;
-        }
-
-        case SCR_SPECIAL_EXTRA_BLINK:   // SYSTEM > Bus Mode > Blink Extras
-            add("Turn Fog (Front)", (g_ui.specialFlags & ICM_SPEC_EXTRA_FRONT_FOG) ? "ON" : "OFF");
-            add("Turn Fog (Rear)", (g_ui.specialFlags & ICM_SPEC_EXTRA_REAR_FOG) ? "ON" : "OFF");
-            add("High Middle 3-Blink", (g_ui.specialFlags & ICM_SPEC_CHMSL_3BLINK) ? "ON" : "OFF");
-            add("Extra Brake Blink", (g_ui.specialFlags & ICM_SPEC_EXTRA_REAR_BRAKE) ? "ON" : "OFF");
-            add("Extra Reverse Blink", (g_ui.specialFlags & ICM_SPEC_EXTRA_REAR_REVERSE) ? "ON" : "OFF");
+        case SCR_SET_RAIN:
+        case SCR_EXTRA_ICM2_OBUS:
+        case SCR_SPECIAL_EXTRA_BLINK:
             break;
 
         case SCR_FLASHER_SETTINGS:
@@ -7702,9 +7487,69 @@ void triggerStandaloneHandoffNow(UiPendingAction act) {
 }
 
 void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
-    // Note: UI_ACT_LAUNCH_TECH2 (Gunk68K Card Emulator) is exempt from carReqAct so users can
-    // couch-boot and browse the 32 MB card offline (with Virtual Bus Co-Processor active and
-    // live USB-C / BLE hot-attach whenever GunkDong connects).
+    // Hardware transport / MicroSD pre-checks BEFORE carReqAct or boot_handoff reboot so a wireless
+    // BLE user never reboots into a USB-only standalone mode or missing-SD dead screen!
+    if (act == UI_ACT_LAUNCH_FLASHER) {
+        if (!g_dongle.isUsbConnected()) {
+            showToast("CONNECT WIRED USB-C FOR CUSTOM FLASHER", 2400UL);
+            return;
+        }
+        if (!boardHalEnsureSd() || SD_MMC.cardType() == CARD_NONE) {
+            showToast("INSERT MICROSD WITH FLASH FILES", 2400UL);
+            return;
+        }
+    } else if (act == UI_ACT_LAUNCH_TCM_MOD) {
+        if (!g_dongle.isUsbConnected()) {
+            showToast("CONNECT WIRED USB-C FOR TCM SETUP", 2400UL);
+            return;
+        }
+    } else if (act == UI_ACT_LAUNCH_WIS || act == UI_ACT_LAUNCH_WIS_TRACE) {
+        if (flasherEngine().isRunning() || flasherBusSessionActive() || saabDiagBusSessionActive() ||
+            gunkV245IsWorkerBusy() || usbSdAppIsActive()) {
+            showToast("SD BUSY");
+            return;
+        }
+        const bool haveWis = boardHalEnsureSd() && (SD_MMC.cardType() != CARD_NONE) &&
+                             (SD_MMC.exists("/GUNKYstuff/WIS/models.tsv") ||
+                              SD_MMC.exists("/wis/models.tsv") ||
+                              SD_MMC.exists("/WIS/models.tsv"));
+        if (!haveWis) {
+            showToast("INSERT MICROSD WITH WIS DATA", 2400UL);
+            return;
+        }
+        openConfirm(UI_CONFIRM_LAUNCH, act, (act == UI_ACT_LAUNCH_WIS) ? "WORKSHOP WIS" : "WIS FAULT TRACE");
+        return;
+    } else if (act == UI_ACT_LAUNCH_TECH2) {
+#if !GUNKDIAG_HAS_TECH2_RUNNER
+        showToast("RUN GUNK68K IN GUNK DONGLE SUITE ON WINDOWS", 3000UL);
+        return;
+#else
+        const char* t2Reason = nullptr;
+        if (!icm2CheckTech2LaunchAllowed(st, millis(), t2Reason)) {
+            icm2_notify_error(ERR_SRC_CAN_BUS, 0xE1U, t2Reason ? t2Reason : "GUNK68K BLOCKED: PARK CAR", true);
+            return;
+        }
+        if (!boardHalEnsureSd() || SD_MMC.cardType() == CARD_NONE) {
+            showToast("INSERT MICROSD WITH GUNK68K CARD", 2400UL);
+            return;
+        }
+        const bool haveEprom = SD_MMC.exists("/GUNKYstuff/TECH2/eprom.bin") ||
+                               SD_MMC.exists("/tech2/eprom.bin") ||
+                               SD_MMC.exists("/eprom.bin");
+        const bool haveCard  = SD_MMC.exists("/GUNKYstuff/TECH2/tech2.bin") ||
+                               SD_MMC.exists("/tech2/gunk_tech2_work.bin") ||
+                               SD_MMC.exists("/tech2/tech2.bin") ||
+                               SD_MMC.exists("/tech2.bin");
+        if (!haveEprom || !haveCard) {
+            showToast("INSERT MICROSD WITH GUNK68K CARD", 2400UL);
+            return;
+        }
+        openConfirm(UI_CONFIRM_LAUNCH, act, "GUNK68K VM");
+        return;
+#endif
+    }
+
+    // Note: UI_ACT_LAUNCH_TECH2 (Gunk68K Card Emulator) is handled above so users can couch-boot offline.
     const bool carReqAct = (act == UI_ACT_LAUNCH_SAAB_DIAG ||
                             act == UI_ACT_LAUNCH_FLASHER ||
                             act == UI_ACT_LAUNCH_TCM_MOD ||
@@ -7719,27 +7564,25 @@ void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
     const char* blockReason = nullptr;
     switch (act) {
         case UI_ACT_LAUNCH_SAAB_DIAG:
-        case UI_ACT_LAUNCH_MARRIAGE:
-        case UI_ACT_LAUNCH_KEYS:
-        {
             if (sdBusy)                                     { showToast("FLASHER / DIAG BUSY"); return; }
             if (usbSdAppIsActive())                         { showToast("CLOSE USB SD DRIVE FIRST"); return; }
             if (st.ptMode != PT_OFF || isFlashSafeActive()) { showToast("STOP USB PASSTHROUGH FIRST"); return; }
-            triggerStandaloneHandoffNow(act);
+            saabDiagUiEnter(st);
             return;
-        }
-        case UI_ACT_LAUNCH_TECH2:
-#if !GUNKDIAG_HAS_TECH2_RUNNER
-            showToast("RUN GUNK68K IN GUNK DONGLE SUITE ON WINDOWS", 3200UL);
+        case UI_ACT_LAUNCH_MARRIAGE:
+        case UI_ACT_LAUNCH_KEYS:
+            if (sdBusy)                                     { showToast("FLASHER / DIAG BUSY"); return; }
+            if (usbSdAppIsActive())                         { showToast("CLOSE USB SD DRIVE FIRST"); return; }
+            if (st.ptMode != PT_OFF || isFlashSafeActive()) { showToast("STOP USB PASSTHROUGH FIRST"); return; }
+            (void)cimAdjustUiOpen(st);
             return;
-#else
-            if (!icm2CheckTech2LaunchAllowed(st, millis(), blockReason)) {
-                icm2_notify_error(ERR_SRC_CAN_BUS, 0xE1U, blockReason ? blockReason : "GUNK68K BLOCKED: PARK CAR", true);
-                return;
-            }
-            openConfirm(UI_CONFIRM_LAUNCH, act, "GUNK68K VM");
+        case UI_ACT_LAUNCH_HCD:
+            if (st.speedKph10 > 0U)                         { showToast("STOP CAR FIRST (SPEED 0)", 1800UL); return; }
+            if (sdBusy)                                     { showToast("FLASHER / DIAG BUSY"); return; }
+            if (usbSdAppIsActive())                         { showToast("CLOSE USB SD DRIVE FIRST"); return; }
+            if (st.ptMode != PT_OFF || isFlashSafeActive()) { showToast("STOP USB PASSTHROUGH FIRST"); return; }
+            (void)ledEnableUiOpen(st);
             return;
-#endif
         case UI_ACT_LAUNCH_FLASHER:
             if (!icm2CheckFlasherLaunchAllowed(st, millis(), blockReason)) {
                 icm2_notify_error(ERR_SRC_CAN_BUS, 0xE2U, blockReason ? blockReason : "FLASHER BLOCKED", true);
@@ -7755,11 +7598,6 @@ void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
             if (usbSdAppIsActive())                         { showToast("CLOSE USB SD DRIVE FIRST"); return; }
             if (st.ptMode != PT_OFF || isFlashSafeActive()) { showToast("STOP USB PASSTHROUGH FIRST"); return; }
             triggerStandaloneHandoffNow(act);
-            return;
-        case UI_ACT_LAUNCH_WIS:
-        case UI_ACT_LAUNCH_WIS_TRACE:
-            if (sdBusy || usbSdAppIsActive()) { showToast("SD BUSY"); return; }
-            openConfirm(UI_CONFIRM_LAUNCH, act, (act == UI_ACT_LAUNCH_WIS) ? "WORKSHOP WIS" : "WIS FAULT TRACE");
             return;
         case UI_ACT_LAUNCH_GAME_MICROTHEFT:
         case UI_ACT_LAUNCH_GAME_LARA:
@@ -7885,13 +7723,6 @@ void requestLaunch(UiPendingAction act, const VehicleStateSnapshot& st) {
                                               : (act == UI_ACT_LAUNCH_GAME_DOOM) ? "Freedoom" : "CubeBoy (8-Bit)");
             return;
         }
-        case UI_ACT_LAUNCH_HCD:
-            if (st.speedKph10 > 0U)                         { showToast("STOP CAR FIRST (SPEED 0)", 1800UL); return; }
-            if (sdBusy)                                     { showToast("FLASHER / DIAG BUSY"); return; }
-            if (usbSdAppIsActive())                         { showToast("CLOSE USB SD DRIVE FIRST"); return; }
-            if (st.ptMode != PT_OFF || isFlashSafeActive()) { showToast("STOP USB PASSTHROUGH FIRST"); return; }
-            triggerStandaloneHandoffNow(act);
-            return;
         case UI_ACT_S3_USB_DL:
             if (st.speedKph10 > 0U)         { showToast("STOP CAR FIRST (SPEED 0)", 1800UL); return; }
             if (sdBusy)                     { showToast("FLASHER / DIAG BUSY"); return; }
@@ -8120,39 +7951,6 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
 
     switch (f.screen) {
         case SCR_HOME:
-            switch (homeRowIdAt(idx)) {
-                case HOME_ROW_CONNECT_DONGLE:
-                    if (!gunkdongBleClientHandheldBleEnabled()) {
-                        gunkdongBleClientSetHandheldBleEnabled(true);
-                    }
-                    pushScreen(SCR_BLE_DONGLE_PICKER);
-                    break;
-                case HOME_ROW_TRIP:
-                    if (!g_dongle.isCarConnectedNow() && !isGaugeTestMode()) { showToast("NOT CONNECTED TO CAR"); }
-                    else { pushScreen(SCR_TRIP); }
-                    break;
-                case HOME_ROW_SYS_INFO:
-                    if (!g_dongle.isCarConnectedNow() && !isGaugeTestMode()) { showToast("NOT CONNECTED TO CAR"); }
-                    else { pushScreen(SCR_SYS_INFO); }
-                    break;
-                case HOME_ROW_VEHICLE:
-                    if (!g_dongle.isCarConnectedNow() && !isGaugeTestMode()) { showToast("NOT CONNECTED TO CAR"); }
-                    else { pushScreen(SCR_VEHICLE); }
-                    break;
-                case HOME_ROW_GUNK:           pushScreen(SCR_SETTINGS); break;     // Bannerless 4-tile hub (APPS | GAMES | THEME | SYSTEM)
-                case HOME_ROW_SETTINGS:
-                    if (!g_dongle.isCarConnectedNow() && !isGaugeTestMode()) { showToast("NOT CONNECTED TO CAR"); }
-                    else { pushScreen(SCR_SYS_VEHICLE); }
-                    break;
-                case HOME_ROW_DASH:
-                    if (!g_dongle.isCarConnectedNow() && !isGaugeTestMode()) { showToast("NOT CONNECTED TO CAR"); }
-                    else if (gdCheckVehicleFeatureAllowed(true, false)) {
-                        pushScreen(SCR_DASH_CTRL);
-                    }
-                    break;
-                default:
-                    break;
-            }
             break;
 
         case SCR_BLE_DONGLE_PICKER: {
@@ -8187,38 +7985,8 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
 
         case SCR_OBUS_INFO:
-            break;
-
         case SCR_DASH_CTRL:
-            if (!gdCheckVehicleFeatureAllowed(true, false)) break;
-            if      (idx == DASH_HIT_BRT_DOWN)   triggerDashSwitch(DASH_SW_DIM_DOWN, st);
-            else if (idx == DASH_HIT_BRT_UP)     triggerDashSwitch(DASH_SW_DIM_UP, st);
-            else if (idx == DASH_HIT_NIGHTPANEL) triggerDashSwitch(DASH_SW_NIGHT_PANEL, st);
-            else if (idx == DASH_HIT_ESP)        triggerDashSwitch(DASH_SW_ESP_OFF, st);
-            else if (idx == DASH_HIT_CUSTOMIZE)  triggerDashSwitch(DASH_SW_CUSTOM_MENU, st);
-            else if (idx == DASH_HIT_CLEAR)      triggerDashSwitch(DASH_SW_CLEAR, st);
-            else if (idx == DASH_HIT_SELECT)     triggerDashSwitch(DASH_SW_SELECT, st);
-            else if (idx <= 10)                  showToast("PRESS & HOLD WINDOW");
-            else if (idx == 11)                  showToast(dashPushStartEnabled() ? "HOLD START TO CRANK" : "ENABLE PUSH START IN SETTINGS", 2000UL);
-            else if (idx == 12) {
-                if (st.speedMph > TRUNK_MAX_SPEED_MPH || st.speedKph10 > TRUNK_MAX_SPEED_KPH10) {
-                    showToast("SPEED > 5 MPH");
-                } else if (!st.c2LinkOk && !g_dongle.isCarConnectedNow() && !isGaugeTestMode()) {
-                    icm2_notify_error(ERR_SRC_C6_LINK, TRUNK_AE_CAN_ID, "C6_2 I-BUS OFFLINE", true);
-                    showToast("ERR: BUS OFFLINE", 2000UL);
-                    markDirtySidDock();
-                } else {
-                    g_ui.trunkTxVisUntilMs = nowMs + 350UL;
-                    sendTrunkReleaseCmd();
-                    if (isGaugeTestMode()) {
-                        showToast("TRUNK SENT", 1600UL);
-                    }
-                }
-            }
-            break;
-
         case SCR_WIN_CTRL:
-            showToast("PRESS & HOLD WINDOW");
             break;
 
         // ---- SETTINGS 4-tile hub -> categories ---------------------------------------------------
@@ -8323,6 +8091,21 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             const int cnt = buildAppsMenuRowIds(ids, 24);
             if (idx >= 0 && idx < cnt) {
                 const AppMenuRowId selApp = ids[idx];
+                if (selApp == APP_ROW_MODULE_FLASHER) {
+                    if (!g_dongle.isUsbConnected()) {
+                        showToast("CONNECT WIRED USB-C FOR CUSTOM FLASHER", 2400UL);
+                        break;
+                    }
+                    if (!boardHalEnsureSd() || SD_MMC.cardType() == CARD_NONE) {
+                        showToast("INSERT MICROSD WITH FLASH FILES", 2400UL);
+                        break;
+                    }
+                } else if (selApp == APP_ROW_TCM_ADJUST) {
+                    if (!g_dongle.isUsbConnected()) {
+                        showToast("CONNECT WIRED USB-C FOR TCM SETUP", 2400UL);
+                        break;
+                    }
+                }
                 const bool allowedOffline = (selApp == APP_ROW_SD_CARD ||
                                              selApp == APP_ROW_ESPTECH32 ||
                                              selApp == APP_ROW_SECURITY_ACCESS ||
@@ -8924,9 +8707,6 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                     showToast(fmsg, 1400UL);
                     break;
                 }
-                case THCAT_SPEED_WARN:   pushScreen(SCR_TH_SID); break;
-                case THCAT_MAIN_GAUGES:  pushScreen(SCR_TH_MAIN_GAUGES); break;
-                case THCAT_GAUGE_TEST:   pushScreen(SCR_TH_GAUGE_TEST); break;
                 case THCAT_CTRL_LAYOUT:  pushScreen(SCR_TH_CTRL_LAYOUT); break;
                 case THCAT_TEMP_UNITS:
                     toggleGlobalTempUnit();
@@ -9011,37 +8791,6 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
         }
 
         case SCR_TH_MAIN_GAUGES:
-            if (idx == 0) {
-                g_mainGauges.showGauges = (g_mainGauges.showGauges != 0U) ? 0U : 1U;
-                saveMainGaugesNvs();
-                syncTouchModeForCurrentScreen();
-                g_ui.rowsNeedCheck = true;
-                markDirtyAll();
-                showToast((g_mainGauges.showGauges != 0U) ? "MAIN GAUGES: ON" : "MAIN GAUGES: OFF", 1200UL);
-            } else if (idx >= 1 && idx <= static_cast<int>(HOME_GAUGE_CARD_COUNT)) {
-                const uint8_t slot = static_cast<uint8_t>(idx - 1);
-                const uint8_t gid  = g_mainGauges.slotOrder[slot] % HOME_GAUGE_CARD_COUNT;
-                g_mainGauges.enabledMask ^= static_cast<uint8_t>(1U << gid);
-                (void)resolveActiveHomeGaugeId();
-                saveMainGaugesNvs();
-                commitSettingsNvsNow();
-                syncTouchModeForCurrentScreen();
-                g_ui.rowsNeedCheck = true;
-                markDirtyAll();
-                char msg[32];
-                snprintf(msg, sizeof(msg), "%s: %s", homeGaugeName(gid),
-                         ((g_mainGauges.enabledMask & (1U << gid)) != 0U) ? "ON" : "OFF");
-                showToast(msg, 1100UL);
-            } else if (idx == static_cast<int>(HOME_GAUGE_CARD_COUNT) + 1) {
-                mainGaugesSetDefaults(g_mainGauges);
-                g_ui.homeGaugeCard = 0U;
-                saveMainGaugesNvs();
-                commitSettingsNvsNow();
-                syncTouchModeForCurrentScreen();
-                g_ui.rowsNeedCheck = true;
-                markDirtyAll();
-                showToast("GAUGES RESET TO DEFAULT", 1400UL);
-            }
             break;
 
         case SCR_TH_COLORS:
@@ -9097,94 +8846,9 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
 
         case SCR_TH_REVERSE:
-            break;
-
-        case SCR_TH_SID: {
-            if (idx == 0) {
-                toggleSidSpeedWarnMaster();
-            } else if (idx == 1) {
-                g_ux.sidWarnMode         = static_cast<uint8_t>((g_ux.sidWarnMode + 1U) % 4U);
-                g_ui.sidSpeedWarnEnabled = (g_ux.sidWarnMode != 0U);
-                uxCommit();
-                g_ui.sidBtnFlashUntilMs  = nowMs + 600UL;
-                commitSettingsNvsNow();
-                g_ui.rowsNeedCheck = true;
-                markDirtyList(SCR_TH_SID);
-            } else if (idx == 2) {
-                if (g_ux.speedUnitKmh == 0U) {
-                    const int rawK = static_cast<int>(lroundf(uxSpeedLimitMph() * 1.60934f));
-                    g_ux.speedLimitKmh = static_cast<uint8_t>(constrain(((rawK + 2) / 5) * 5, 60, 220));
-                    g_ux.speedUnitKmh  = 1U;
-                } else {
-                    const int rawM = static_cast<int>(lroundf(g_ux.speedLimitKmh / 1.60934f));
-                    g_ui.sidSpeedWarnMph = static_cast<uint8_t>(constrain(((rawM + 2) / 5) * 5, 35, 140));
-                    g_ux.speedUnitKmh    = 0U;
-                }
-                g_ui.sidSpeedWarnMph = uxSpeedLimitMph();
-                g_ui.unitModeIdx     = (g_ux.speedUnitKmh != 0U) ? 0U : 2U;
-                uxCommit();
-                commitSettingsNvsNow();
-                g_ui.rowsNeedCheck = true;
-                markDirtyBody();
-            }
-            break;
-        }
-
-        case SCR_TH_SID_CUSTOM: {
-            CustomSidConfig csid{};
-            customSidGetConfig(csid);
-            if (idx == 0) {
-                csid.labeledFormat = (csid.labeledFormat != 0U) ? 0U : 1U;
-                customSidSetConfig(csid, true);
-                g_ui.rowsNeedCheck = true;
-                markDirtyBody();
-                showToast((csid.labeledFormat != 0U) ? "FORMAT: LABELED" : "FORMAT: COMPACT", 1000UL);
-            } else if (idx >= 1 && idx <= static_cast<int>(CSID_SLOT_COUNT)) {
-                const uint8_t s = static_cast<uint8_t>(idx - 1);
-                csid.slots[s] = static_cast<uint8_t>((csid.slots[s] + 1U) % CSID_TOK_COUNT);
-                customSidSetConfig(csid, true);
-                g_ui.rowsNeedCheck = true;
-                markDirtyBody();
-            } else if (idx == 7) {
-                s_csidTagCursor = static_cast<uint8_t>((s_csidTagCursor + 1U) % CSID_TAG_MAX_LEN);
-                g_ui.rowsNeedCheck = true;
-                markDirtyBody();
-            } else if (idx == 8) {
-                stepCustomSidTagChar(+1);
-                g_ui.rowsNeedCheck = true;
-                markDirtyBody();
-            } else if (idx == 9) {
-                customSidSetDefaults(csid);
-                s_csidTagCursor = 0U;
-                customSidSetConfig(csid, true);
-                g_ui.rowsNeedCheck = true;
-                markDirtyBody();
-                showToast("CUSTOM SID RESET", 1200UL);
-            }
-            break;
-        }
-
+        case SCR_TH_SID:
+        case SCR_TH_SID_CUSTOM:
         case SCR_TH_GAUGE_TEST:
-            if (st.speedKph10 > 0U && idx <= 2) {
-                showToast("STOP VEHICLE FIRST");
-            } else if (idx == 0) {
-                g_ui.gaugeSingleSweep = true;
-                if (!isGaugeTestMode()) (void)toggleGaugeTestMode();
-                showToast("SINGLE SWEEP");
-            } else if (idx == 1) {
-                if (isGaugeTestMode() && !g_ui.gaugeSingleSweep) {
-                    (void)toggleGaugeTestMode();
-                    showToast("DEMO STOPPED");
-                } else {
-                    g_ui.gaugeSingleSweep = false;
-                    if (!isGaugeTestMode()) (void)toggleGaugeTestMode();
-                    showToast("CONTINUOUS DEMO");
-                }
-            } else if (idx == 2) {
-                g_ui.lcdTestStep = 1U;
-                syncTouchModeForCurrentScreen();
-                markDirtyAll();
-            }
             break;
 
         case SCR_TH_AUDIO: {
@@ -9229,17 +8893,19 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                     case SYS_ROW_DONGLE_SETTINGS:
                         pushScreen(SCR_SYS_DONGLE_SETTINGS);
                         break;
+                    case SYS_ROW_FW_VAULT_STATUS:
+                        pushScreen(SCR_SYS_INFO);
+                        break;
                     case SYS_ROW_ERROR_LOG:
                         pushScreen(SCR_SYS_ERROR_LOG);
-                        break;
-                    case SYS_ROW_BUS_MODE:
-                        pushScreen(SCR_SYS_BUS_MODE);
                         break;
                     case SYS_ROW_HW_STATUS:
                         pushScreen(SCR_SYS_HW_STATUS);
                         break;
                     case SYS_ROW_ABOUT:
                         pushScreen(SCR_OPEN_SOURCE_CREDITS);
+                        break;
+                    default:
                         break;
                 }
             }
@@ -9259,8 +8925,40 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                     markDirtyList(SCR_SYS_HANDHELD_SETTINGS);
                     break;
                 }
-                case HSET_ROW_OVERTEMP:
-                    pushScreen(SCR_SYS_OVERTEMP);
+                case HSET_ROW_BT_PAIR:
+                    if (!gunkdongBleClientHandheldBleEnabled()) {
+                        gunkdongBleClientSetHandheldBleEnabled(true);
+                    }
+                    pushScreen(SCR_BLE_DONGLE_PICKER);
+                    break;
+                case HSET_ROW_BRIGHTNESS:
+                    pushScreen(SCR_TH_AUTODIM);
+                    break;
+                case HSET_ROW_ORIENTATION: {
+                    const bool flip = !boardHalGetLandscapeFlip();
+                    boardHalSetLandscapeFlip(flip);
+                    g_ui.rowsNeedCheck = true;
+                    markDirtyAll();
+                    showToast(flip ? "SCREEN FLIP: 180" : "SCREEN FLIP: NORMAL", 1300UL);
+                    break;
+                }
+                case HSET_ROW_THERMAL_SLEEP:
+                    g_ux.otMode = static_cast<uint8_t>((g_ux.otMode + 1U) % 3U);
+                    uxCommit();
+                    g_ui.rowsNeedCheck = true;
+                    markDirtyList(SCR_SYS_HANDHELD_SETTINGS);
+                    showToast(screenHeatModeShortLabel(g_ux.otMode), 1200UL);
+                    break;
+                case HSET_ROW_UNITS:
+                    toggleGlobalTempUnit();
+                    markDirtyList(SCR_SYS_HANDHELD_SETTINGS);
+                    break;
+                case HSET_ROW_MICROSD:
+                    gdSdRefreshStats(false);
+                    pushScreen(SCR_SD_CARD_HUB);
+                    break;
+                case HSET_ROW_FW_VAULT:
+                    pushScreen(SCR_SYS_INFO);
                     break;
                 case HSET_ROW_ERR_TOAST:
                     pushScreen(SCR_SYS_ERR_TOAST);
@@ -9274,7 +8972,7 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
                 case HSET_ROW_SETUP_EMU_ACCESS:
                     pushScreen(SCR_SYS_SETUP_EMU_ACCESS);
                     break;
-                case 6:
+                case HSET_ROW_ABOUT:
                     pushScreen(SCR_OPEN_SOURCE_CREDITS);
                     break;
                 default:
@@ -9453,68 +9151,8 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
         }
 
-        case SCR_SYS_BUS_MODE: {
-            BusModeRowId ids[8]{};
-            const int cnt = buildBusModeRowIds(ids, 8);
-            if (idx >= 0 && idx < cnt) {
-                switch (ids[idx]) {
-                    case BM_ROW_BUS_MODE:
-                        applyDebugMode((g_ui.debugMode == ICM_DBG_ON_PASSIVE) ? ICM_DBG_OFF : ICM_DBG_ON_PASSIVE);
-                        markDirtyList(SCR_SYS_BUS_MODE);
-                        break;
-                    case BM_ROW_FAKE_ICM:
-                        applyDebugMode((g_ui.debugMode == ICM_DBG_ON_FAKE) ? ICM_DBG_OFF : ICM_DBG_ON_FAKE);
-                        markDirtyList(SCR_SYS_BUS_MODE);
-                        break;
-                    case BM_ROW_ICM2_OBUS:
-                        pushScreen(SCR_EXTRA_ICM2_OBUS);
-                        break;
-                    case BM_ROW_ESP_BTN:
-                        g_ux.espBtnPassive = g_ux.espBtnPassive ? 0U : 1U;
-                        g_ui.busTxFlags    = composeBusTxFlagsForMode(g_ui.busTxFlags);
-                        uxCommit();
-                        sendSpecialCfg();
-                        showToast(g_ux.espBtnPassive ? "ESP / TRACTION BTN: ON" : "ESP / TRACTION BTN: OFF", 1300UL);
-                        markDirtyList(SCR_SYS_BUS_MODE);
-                        break;
-                    case BM_ROW_BLINKERS: {
-                        if (!gdCheckVehicleFeatureAllowed(false, false)) break;
-                        g_ux.blinkersMaster = g_ux.blinkersMaster ? 0U : 1U;
-                        if (g_ux.blinkersMaster != 0U) {
-                            constexpr uint8_t kAnyExtra = ICM_SPEC_EXTRA_FRONT_FOG | ICM_SPEC_EXTRA_REAR_FOG |
-                                                          ICM_SPEC_EXTRA_REAR_BRAKE | ICM_SPEC_EXTRA_REAR_REVERSE |
-                                                          ICM_SPEC_CHMSL_3BLINK;
-                            if (g_ux.blinkCount == 0U && (g_ui.specialFlags & kAnyExtra) == 0U) {
-                                g_ux.blinkCount = 3U; // 3-blink comfort ready out of the box when enabled
-                            }
-                        }
-                        g_ui.busTxFlags = composeBusTxFlagsForMode(g_ui.busTxFlags);
-                        uxCommit();
-                        sendSpecialCfg();
-                        showToast(g_ux.blinkersMaster ? "BLINKERS: ON" : "BLINKERS: OFF", 1300UL);
-                        markDirtyList(SCR_SYS_BUS_MODE);
-                        break;
-                    }
-                    case BM_ROW_OPEN_BLINKERS:
-                        pushScreen(SCR_BLINKERS_APP);
-                        break;
-                    case BM_ROW_PUSH_START:
-                        g_ui.specialFlags ^= ICM_SPEC_PUSH_START;
-                        if ((g_ui.specialFlags & ICM_SPEC_PUSH_START) == 0U) {
-                            stopLaunchCrank(nowMs, false);
-                            if (g_ui.dashStartTouchDown || g_ui.dashStartCommitted) stopDashStartCrank();
-                            g_ui.launchOverlayActive = false;
-                            syncTouchModeForCurrentScreen();
-                        }
-                        sendSpecialCfg();
-                        commitSettingsNvsNow();
-                        showToast((g_ui.specialFlags & ICM_SPEC_PUSH_START) ? "PUSH START: ON" : "PUSH START: OFF", 1300UL);
-                        markDirtyList(SCR_SYS_BUS_MODE);
-                        break;
-                }
-            }
+        case SCR_SYS_BUS_MODE:
             break;
-        }
 
         case SCR_SYS_ERR_TOAST:
             if (idx == 0) {
@@ -9535,30 +9173,6 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
             break;
 
         case SCR_SYS_OVERTEMP:
-            if (idx == 0) {
-                g_engAlert.coolantOn = g_engAlert.coolantOn ? 0U : 1U;
-                saveEngineAlertsNvs();
-            } else if (idx == 1 || idx == 5) {
-                stepEngineAlertRow(idx, +1);
-            } else if (idx == 2) {
-                g_engAlert.lowCoolantLvlOn = g_engAlert.lowCoolantLvlOn ? 0U : 1U;
-                saveEngineAlertsNvs();
-            } else if (idx == 3) {
-                g_engAlert.lowOilPressOn = g_engAlert.lowOilPressOn ? 0U : 1U;
-                saveEngineAlertsNvs();
-            } else if (idx == 4) {
-                g_engAlert.atfOn = g_engAlert.atfOn ? 0U : 1U;
-                saveEngineAlertsNvs();
-            } else if (idx == 6) {
-                g_engAlert.alertOutputs = static_cast<uint8_t>((g_engAlert.alertOutputs + 1U) % 3U);
-                saveEngineAlertsNvs();
-            } else if (idx == 7) {
-                g_ux.otMode = static_cast<uint8_t>((g_ux.otMode + 1U) % 3U);
-                uxCommit();
-            } else if (idx == 8) {
-                triggerTestWarningPopup();
-            }
-            markDirtyList(SCR_SYS_OVERTEMP);
             break;
 
         case SCR_SYS_HW_STATUS: {
@@ -9577,114 +9191,15 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
         }
 
         case SCR_SYS_VEHICLE:
-            if      (idx == 0) pushScreen(SCR_SET_SYSTEM);
-            else if (idx == 1) pushScreen(SCR_SET_DATETIME, &st);
-            else if (idx == 2) pushScreen(SCR_SET_SOUND);
-            else if (idx == 3) pushScreen(SCR_SET_CLIMATE);
-            else if (idx == 4) pushScreen(SCR_SET_ALARM);
-            else if (idx == 5) pushScreen(SCR_SET_RAIN);
-            else if (idx == 6) pushScreen(SCR_WIN_CTRL);
-            break;
-
         case SCR_SET_SYSTEM:
-            if      (idx == 0) {
-                g_ui.unitModeIdx = static_cast<uint8_t>((g_ui.unitModeIdx + 1U) % 3U);
-                g_ui.unitSyncHoldUntilMs = nowMs + 500UL;
-                sendCustom310();
-                sendSidAction(SID_ACT_SYNC_PREFS);
-                commitSettingsNvsNow();
-            }
-            else if (idx == 1) {
-                g_ui.lockModeIdx = static_cast<uint8_t>((g_ui.lockModeIdx + 1U) % 2U);
-                g_ui.lockSyncHoldUntilMs = nowMs + 500UL;
-                sendCustom310();
-                commitSettingsNvsNow();
-            }
-            else if (idx == 2) { g_ui.speedScaleIdx = static_cast<uint8_t>((g_ui.speedScaleIdx + 1U) % 3U); commitSettingsNvsNow(); }
-            else if (idx == 3) { g_ui.langIdx = static_cast<uint8_t>((g_ui.langIdx + 1U) % 2U); commitSettingsNvsNow(); }
-            else if (idx == 4) { triggerDashSwitch(DASH_SW_SERVICE_RESET, st); }
-            break;
-
         case SCR_SET_DATETIME:
-            // PIN_BTN_RIGHT (NAV_ENTER) saves directly to DS1339 + triggers 0x670 BCM sync
-            sendRtcSync();
-            commitSettingsNvsNow();
-            break;
-
         case SCR_SET_SOUND:
-            if      (idx == 0) { g_ui.soundSpdVol = static_cast<uint8_t>((g_ui.soundSpdVol + 1U) % 4U); commitSettingsNvsNow(); }
-            else if (idx == 1) { g_ui.soundTaVol  = static_cast<uint8_t>((g_ui.soundTaVol + 1U) % 4U);  commitSettingsNvsNow(); }
-            break;
-
         case SCR_SET_CLIMATE:
-            if      (idx == 0) { g_ui.climateAcMode  = static_cast<uint8_t>((g_ui.climateAcMode + 1U) % 3U); sendCustom310(); commitSettingsNvsNow(); }
-            else if (idx == 1) { g_ui.climateZone    = static_cast<uint8_t>((g_ui.climateZone + 1U) % 2U);   commitSettingsNvsNow(); }
-            else if (idx == 2) { g_ui.climateDefrost = !g_ui.climateDefrost;                                commitSettingsNvsNow(); }
-            else if (idx == 3) { g_ui.climateSeatHt  = static_cast<uint8_t>((g_ui.climateSeatHt + 1U) % 4U); commitSettingsNvsNow(); }
-            break;
-
         case SCR_SET_ALARM:
-            g_ui.alarmMode = static_cast<uint8_t>((g_ui.alarmMode + 1U) % 2U);
-            commitSettingsNvsNow();
-            break;
-
         case SCR_SET_RAIN:
-            g_ui.rainSens = static_cast<uint8_t>((g_ui.rainSens + 1U) % 3U);
-            commitSettingsNvsNow();
-            break;
-
         case SCR_EXTRA_ICM2_OBUS:
-            if (idx == 0) {
-                toggleBusTxFlag(ICM_BUSTX_VIRTUAL_OBUS, "O-BUS EMU");
-            } else if (idx == 1) {
-                toggleBusTxFlag(ICM_BUSTX_MARRIAGE_045, "MARRIAGE TX");
-            } else if (idx == 2) {
-                toggleBusTxFlag(ICM_BUSTX_ICM2_PERIODIC, "ICM2 IBUS TX");
-            } else if (idx == 3) {
-                toggleBusTxFlag(ICM_BUSTX_HV_WAKE_100, "HV WAKE 100");
-            } else if (idx == 4) {
-                toggleBusTxFlag(ICM_BUSTX_T8_CARD7_POLL, "T8 CARD7");
-            } else if (idx == 5) {
-                if (g_ui.debugMode == ICM_DBG_ON_FAKE) {
-                    showToast("FAKE MARRIED (DBG)");
-                } else if ((st.statusBits & ICM_TEL_MARRIED_045) == 0U) {
-                    showToast("UNMARRIED: PAIR VIA 68K");
-                } else if (g_ui.virginArmUntilMs == 0U || static_cast<int32_t>(nowMs - g_ui.virginArmUntilMs) >= 0) {
-                    g_ui.virginArmUntilMs = nowMs + 2500UL;
-                    showToast("TAP AGAIN TO RESET");
-                } else {
-                    g_ui.virginArmUntilMs = 0U;
-                    UiOutboundCmd cmd{};
-                    cmd.type = UI_CMD_MARRIAGE_SYNC;
-                    cmd.data.marSync.action = ICM_MAR_ACT_RESET_SAS;
-                    pushUiCommand(cmd);
-                    showToast("PAIRING RESET");
-                }
-                g_ui.rowsNeedCheck = true;
-            } else if (idx == 6) {
-                pushScreen(SCR_OBUS_INFO);
-            }
+        case SCR_SPECIAL_EXTRA_BLINK:
             break;
-
-        case SCR_SPECIAL_EXTRA_BLINK: {   // SYSTEM > Bus Mode > Blink Extras
-            static const uint8_t kBlinkBits[5] = {
-                ICM_SPEC_EXTRA_FRONT_FOG, ICM_SPEC_EXTRA_REAR_FOG, ICM_SPEC_CHMSL_3BLINK,
-                ICM_SPEC_EXTRA_REAR_BRAKE, ICM_SPEC_EXTRA_REAR_REVERSE
-            };
-            static const char* const kBlinkNames[5] = {
-                "TURN FOG FRONT", "TURN FOG REAR", "HIGH MID 3BLINK", "EXTRA BRAKE", "EXTRA REVERSE"
-            };
-            if (idx >= 0 && idx < 5) {
-                g_ui.specialFlags ^= kBlinkBits[idx];
-                normalizeExtraMaster();
-                sendSpecialCfg();
-                commitSettingsNvsNow();
-                char msg[32];
-                snprintf(msg, sizeof(msg), "%s %s", kBlinkNames[idx], (g_ui.specialFlags & kBlinkBits[idx]) ? "ON" : "OFF");
-                showToast(msg);
-            }
-            break;
-        }
 
         case SCR_FLASHER_SETTINGS:
             if      (idx == 0) g_ux.flEnforcePart = g_ux.flEnforcePart ? 0U : 1U;
@@ -9818,16 +9333,16 @@ void activateSelectedRow(const VehicleStateSnapshot& st) {
 
 const char* screenTitle(ScreenId scr) {
     switch (scr) {
-        case SCR_HOME:                return "MAIN";
+        case SCR_HOME:                return "";
         case SCR_TRIP:                return "TRIP COMPUTER";
-        case SCR_OBUS_INFO:           return "O-BUS STATUS";
+        case SCR_OBUS_INFO:           return "";
         case SCR_VEHICLE:             return "VEHICLE STATUS";
-        case SCR_DASH_CTRL:           return "DASH CONTROLS";
+        case SCR_DASH_CTRL:           return "";
         case SCR_SETTINGS:            return "";
         case SCR_CAT_APPS:            return "APPS";
         case SCR_CAT_GAMES:           return "GAMES";
         case SCR_CAT_THEME:           return "THEME";
-        case SCR_CAT_SYSTEM:          return "SYSTEM";
+        case SCR_CAT_SYSTEM:          return "SETTINGS";
         case SCR_SD_CARD_HUB:         return "SD CARD";
         case SCR_SD_WIFI_CFG:         return "WI-FI CONFIG";
         case SCR_SD_WIFI_KBD:         return "WI-FI INPUT";
@@ -9837,28 +9352,28 @@ const char* screenTitle(ScreenId scr) {
         case SCR_TH_COLORS:           return "COLORS & PALETTE";
         case SCR_TH_TRANSITIONS:      return "TRANSITIONS";
         case SCR_TH_AUTODIM:          return "BRIGHTNESS";
-        case SCR_TH_REVERSE:          return "REVERSE SCREEN";
-        case SCR_TH_SID:              return "SPEED WARNING";
-        case SCR_TH_SID_CUSTOM:       return "SPEED WARNING";
-        case SCR_TH_MAIN_GAUGES:      return "MAIN GAUGES";
-        case SCR_TH_GAUGE_TEST:       return "GAUGE TEST";
+        case SCR_TH_REVERSE:          return "";
+        case SCR_TH_SID:              return "";
+        case SCR_TH_SID_CUSTOM:       return "";
+        case SCR_TH_MAIN_GAUGES:      return "";
+        case SCR_TH_GAUGE_TEST:       return "";
         case SCR_TH_AUDIO:            return "AUDIO & SOUNDS";
-        case SCR_SYS_BUS_MODE:        return "BUS MODE";
+        case SCR_SYS_BUS_MODE:        return "";
         case SCR_SYS_ACC_START:       return "ACC START";
         case SCR_SYS_ERR_TOAST:       return "ERR TOAST ALERTS";
-        case SCR_SYS_OVERTEMP:        return "ENGINE & TEMP ALERTS";
+        case SCR_SYS_OVERTEMP:        return "";
         case SCR_SYS_HW_STATUS:       return "DONGLE & HW STATUS";
-        case SCR_SYS_VEHICLE:         return "VEHICLE SETTINGS";
-        case SCR_SET_SYSTEM:          return "PREFERENCES";
-        case SCR_SET_DATETIME:        return "DATE & TIME";
-        case SCR_SET_SOUND:           return "SOUND & SIGNALS";
-        case SCR_SET_CLIMATE:         return "CLIMATE";
-        case SCR_SET_ALARM:           return "THEFT ALARM";
-        case SCR_SET_RAIN:            return "RAIN SENSOR";
-        case SCR_WIN_CTRL:            return "WINDOWS";
-        case SCR_EXTRA_ICM2_OBUS:     return "ICM2 & O-BUS";
+        case SCR_SYS_VEHICLE:         return "";
+        case SCR_SET_SYSTEM:          return "";
+        case SCR_SET_DATETIME:        return "";
+        case SCR_SET_SOUND:           return "";
+        case SCR_SET_CLIMATE:         return "";
+        case SCR_SET_ALARM:           return "";
+        case SCR_SET_RAIN:            return "";
+        case SCR_WIN_CTRL:            return "";
+        case SCR_EXTRA_ICM2_OBUS:     return "";
         case SCR_EXTRA_THEME:         return "CUSTOM COLOR";
-        case SCR_SPECIAL_EXTRA_BLINK: return "BLINK EXTRAS";
+        case SCR_SPECIAL_EXTRA_BLINK: return "";
         case SCR_BLINKERS_APP:        return "BLINKERS";
         case SCR_QDTC_DTC:           return "FULL CAR FAULT SWEEP";
         case SCR_SPECIAL_LOGGING:     return "CAN LOGGER";
@@ -11851,83 +11366,6 @@ void drawScrollableList(StripCanvas& c, ScreenId scr, const MenuRow* rows, int c
             }
 
             if (scr == SCR_TH_MAIN_GAUGES) {
-                const bool activePress = (g_ui.listPressedRow == i);
-                const int cardY = ry + 2;
-                const int cardH = rowH - 4;
-                int xUp = 0, xDn = 0, xTog = 0;
-                mainGaugesRowGeometry(xUp, xDn, xTog);
-                const int pillY = cardY + (cardH - 30) / 2;
-
-                drawSaabMatteCardBase(c, listX, cardY, listW, cardH, p, activePress);
-
-                if (i == 0) {
-                    const bool masterOn = (g_mainGauges.showGauges != 0U);
-                    const int textX    = listX + (activePress ? 13 : 11);
-                    const int textMaxW = xTog - 10 - textX;
-                    const int cy0      = max(menuTopY, cardY);
-                    const int cy1      = min(menuBotY, cardY + cardH);
-                    if (textMaxW > 16 && cy1 > cy0) {
-                        c.setClipRect(textX, cy0, textMaxW, cy1 - cy0);
-                        c.setTextDatum(ML_DATUM);
-                        c.setTextColor(activePress ? p.bright : p.primary);
-                        c.drawString("Show Main Gauges", textX, midY, &g_font30);
-                        c.setClipRect(listX, menuTopY, listW, visH);
-                    }
-                    uiDrawSaabOnOffSwitch(c, xTog, pillY, 68, 30, masterOn, false, p, &g_font24, 5);
-                } else if (i >= 1 && i <= static_cast<int>(HOME_GAUGE_CARD_COUNT)) {
-                    const uint8_t slot = static_cast<uint8_t>(i - 1);
-                    const uint8_t gid  = g_mainGauges.slotOrder[slot] % HOME_GAUGE_CARD_COUNT;
-                    const bool    isOn = (g_mainGauges.enabledMask & (1U << gid)) != 0U;
-
-                    const int slotX = listX + (activePress ? 13 : 11);
-                    const int slotW = 26;
-                    const int slotH = 26;
-                    const int slotY = cardY + (cardH - slotH) / 2;
-                    char slotNum[8];
-                    snprintf(slotNum, sizeof(slotNum), "%u", static_cast<unsigned>(slot + 1U));
-                    uiDrawIcmPillBadge(c, slotX, slotY, slotW, slotH, slotNum,
-                                       uiRecessedWellCol(p),
-                                       isOn ? p.line : 0x242C34UL,
-                                       isOn ? p.primary : uiSubtleTextCol(p),
-                                       &g_font24, 4);
-
-                    const int textX    = slotX + slotW + 9;
-                    const int textMaxW = xUp - 8 - textX;
-                    const int cy0      = max(menuTopY, cardY);
-                    const int cy1      = min(menuBotY, cardY + cardH);
-                    if (textMaxW > 16 && cy1 > cy0) {
-                        c.setClipRect(textX, cy0, textMaxW, cy1 - cy0);
-                        c.setTextDatum(ML_DATUM);
-                        c.setTextColor(activePress ? p.bright : (isOn ? p.primary : uiSubtleTextCol(p)));
-                        const lgfx::IFont* gf = (c.textWidth(homeGaugeName(gid), &g_font30) <= textMaxW)
-                                                    ? static_cast<const lgfx::IFont*>(&g_font30)
-                                                    : static_cast<const lgfx::IFont*>(&g_font24);
-                        c.drawString(homeGaugeName(gid), textX, midY, gf);
-                        c.setClipRect(listX, menuTopY, listW, visH);
-                    }
-
-                    const bool canUp = (slot > 0U);
-                    const bool canDn = (slot + 1U < HOME_GAUGE_CARD_COUNT);
-                    uiDrawSaabCaretBtn(c, xUp, pillY, 38, 30, -1, 0, canUp, false, false, p, 5);
-                    uiDrawSaabCaretBtn(c, xDn, pillY, 38, 30, +1, 0, canDn, false, false, p, 5);
-                    uiDrawSaabOnOffSwitch(c, xTog, pillY, 68, 30, isOn, false, p, &g_font24, 5);
-                } else {
-                    const int btnW  = 84;
-                    const int btnX  = listX + listW - 8 - btnW;
-                    const int textX = listX + (activePress ? 13 : 11);
-                    const int cy0   = max(menuTopY, cardY);
-                    const int cy1   = min(menuBotY, cardY + cardH);
-                    if ((btnX - 8 - textX) > 16 && cy1 > cy0) {
-                        c.setClipRect(textX, cy0, btnX - 8 - textX, cy1 - cy0);
-                        c.setTextDatum(ML_DATUM);
-                        c.setTextColor(activePress ? p.bright : p.primary);
-                        c.drawString("Reset Default Order", textX, midY, &g_font30);
-                        c.setClipRect(listX, menuTopY, listW, visH);
-                    }
-                    uiDrawIcmActionBtn(c, btnX, pillY, btnW, 30, "RESET", nullptr,
-                                       UI_ACT_STYLE_ACCENT, activePress, p, &g_font24, &fonts::Font0, 5);
-                }
-                c.setClipRect(listX, menuTopY, listW, visH);
                 continue;
             }
 
@@ -16823,18 +16261,14 @@ void syncUiBusMode(const VehicleStateSnapshot& st, uint32_t nowMs, bool overTemp
     const bool     toolExcl = ptOrSafe || st.dtcScanRunning || st.dtcClearRunning ||
                               (g_ui.shellApp != UI_SHELL_NONE) || flasherEngine().isRunning() ||
                               tcmModUiIsScreen(scr) || saabDiagUiIsScreen(scr) ||
-                              cimAdjustUiKeepAwake(scr) || cimAdjustUiIsWizardScreen(scr) ||
+                              cimAdjustUiKeepAwake(scr) ||
                               saabDiagCimIsWriteTransmitting() || ledEnableInProcIsWriteActive() ||
-                              scr == SCR_WIZARD_RUN || scr == SCR_CIM_WIZ_PAGE ||
-                              scr == SCR_QDTC_DTC || scr == SCR_FLASHER_BROWSER ||
+                              (scr == SCR_WIZARD_RUN && wizardSessionIsBusBusy()) ||
+                              scr == SCR_FLASHER_BROWSER ||
                               scr == SCR_FLASHER_DETAIL || scr == SCR_FLASHER_PROGRESS ||
-                              scr == SCR_GUNK_MODULES_V25 || scr == SCR_EXTRA_FACTORY_V25 ||
-                              scr == SCR_EXTRA_FACTORY_MOD || scr == SCR_SDM_AIRBAG_V25 ||
-                              scr == SCR_OFFLINE_GUNKSPS_V25 ||
-                              scr == SCR_CIM_KEY_VIEWER || scr == SCR_CIM_5ISK_PAIR || scr == SCR_CIM_SCL_STATUS ||
-                              scr == SCR_LED_ENABLE || scr == SCR_SYS_CABLE_BENCH ||
-                              scr == SCR_SPECIAL_LOGGING || scr == SCR_CAN_LOGGER_FILTER ||
-                              scr == SCR_SPECIAL_PASSTHROUGH;
+                              scr == SCR_SYS_CABLE_BENCH ||
+                              (scr == SCR_SPECIAL_LOGGING && st.loggingMode != LOG_OFF) ||
+                              (scr == SCR_SPECIAL_PASSTHROUGH && st.ptMode != PT_OFF);
     // Silence-by-default: ZERO passive legacy ICM2 raw streaming or SID/CAN polling timers outside Live Module Diagnostics!
     const uint8_t uiPol = 0U;
     if (!screenSleeping) {
@@ -17959,14 +17393,7 @@ void serviceUxRuntime(const VehicleStateSnapshot& rawSt, uint32_t nowMs) {
         }
     }
 
-    // 4. THEME > SID Speed Warn: Visual + Chime (rising edge, then every 10 s while above)
-    const bool over = (g_ui.shellApp == UI_SHELL_NONE) && (g_ux.sidWarnMode == 2U) &&
-                      (rawSt.speedMph > static_cast<float>(uxSpeedLimitMph()));
-    if (over && (!g_ui.prevOverLimit || (nowMs - g_ui.lastChimeMs) >= 10000UL)) {
-        emitUiAudioTick(true);
-        g_ui.lastChimeMs = nowMs;
-    }
-    g_ui.prevOverLimit = over;
+    g_ui.prevOverLimit = false;
 
     // 5. SYSTEM > Hardware & Bus Status: live ICM_MSG_BUS_DIAG poll while visible
     if (curFrame().screen == SCR_SYS_HW_STATUS && (nowMs - g_ui.lastBusDiagReqMs) >= 1000UL) {
@@ -18166,10 +17593,18 @@ void initIcm2Ui() {
     accAutoLoadNvs();
     (void)resolveActiveHomeGaugeId();
     uxApplyToLegacy();
-    // Cold-boot PASSIVE default: keep periodic ICM2 identity muted while honoring NVS-persisted
-    // passive ESP / Traction button (default ON) and Blinkers master switches immediately at boot!
+    // Force retired head-unit gauges, speed warnings, and vehicle engine alerts OFF regardless of old NVS
+    g_mainGauges.showGauges    = 0U;
+    g_ui.sidSpeedWarnEnabled   = false;
+    g_ux.sidWarnMode           = 0U;
+    g_engAlert.coolantOn       = 0U;
+    g_engAlert.lowCoolantLvlOn = 0U;
+    g_engAlert.lowOilPressOn   = 0U;
+    g_engAlert.atfOn           = 0U;
+    setGaugeTestMode(false);
+    // Cold-boot PASSIVE default: keep periodic ICM2 identity muted
     g_ui.debugMode  = ICM_DBG_ON_PASSIVE;
-    g_ui.busTxFlags = composeBusTxFlagsForMode(0x00U);
+    g_ui.busTxFlags = 0x00U;
     g_ui.sidSpeedWarnMph = uxSpeedLimitMph();
     icmSaveTransitionStyleNvs(g_ux.transStyle);
     icmSaveTransitionAccentNvs(g_ui.pal.primary);
@@ -18227,7 +17662,8 @@ void icm2UiRestoreReturnMenu(uint16_t screenRaw, int16_t scrollPx, int16_t selId
     const ScreenId target = static_cast<ScreenId>(screenRaw);
     const bool isShellOnly =
         (target >= SCR_FLASHER_BROWSER && target <= SCR_FLASHER_SETTINGS) ||
-        (target >= SCR_SAAB_DIAG_HOME  && target <= SCR_TCM_MOD_MAIN);
+        (target >= SCR_SAAB_DIAG_HOME  && target <= SCR_TCM_MOD_MAIN) ||
+        isRetiredHeadUnitScreen(target);
     if (isShellOnly) {
         g_ui.depth    = 1U;
         g_ui.stack[0] = { SCR_SETTINGS, 0, 0.0f };
@@ -18544,8 +17980,213 @@ void icm2UiGetHilMetrics(Icm2UiHilMetrics& out, bool resetWindow) {
     out.avgFrameUs   = (fcnt > 0U) ? static_cast<uint32_t>(fsum / fcnt) : 0U;
 }
 
+static portMUX_TYPE      s_uiHilCmdMux       = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool     s_uiHilCmdPending   = false;
+static volatile bool     s_uiHilCmdDone      = false;
+static volatile bool     s_uiHilCmdOk        = false;
+static char              s_uiHilCmdBuf[32]   = "";
+static char              s_uiHilRepBuf[384]  = "";
+static TaskHandle_t      s_uiRenderTaskHdl   = nullptr;
+
+static bool uiHasForbiddenRetiredLabel(const char* s) {
+    if (!s || !s[0]) return false;
+    static const char* const kBad[] = {
+        "Main Gauges", "Gauge Test", "Speed Warning", "Speed Warn", "Speed Chime",
+        "Dash Control", "Window Control", "Date & Time", "ICM2", "Virtual Head-Unit",
+        "Show Main Gauges", "Engine & Temp Alerts"
+    };
+    for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+        if (strcasestr(s, kBad[i]) != nullptr) return true;
+    }
+    return false;
+}
+
+static void uiServiceHilCommandOnUiTask(const VehicleStateSnapshot& rawSt, uint32_t nowMs) {
+    if (!s_uiHilCmdPending) return;
+    char cmd[32]{};
+    portENTER_CRITICAL(&s_uiHilCmdMux);
+    strncpy(cmd, s_uiHilCmdBuf, sizeof(cmd) - 1U);
+    portEXIT_CRITICAL(&s_uiHilCmdMux);
+
+    char rep[384]{};
+    bool ok = true;
+
+    if (strcasecmp(cmd, "ui_audit") == 0) {
+        while (g_ui.depth > 1U) popScreen();
+        g_ui.stack[0] = { SCR_SETTINGS, 0, 0.0f };
+        g_ui.depth    = 1U;
+
+        // Verify retired screens are hard-blocked by pushScreen()
+        pushScreen(SCR_DASH_CTRL, &rawSt);
+        pushScreen(SCR_WIN_CTRL, &rawSt);
+        pushScreen(SCR_SET_DATETIME, &rawSt);
+        pushScreen(SCR_TH_MAIN_GAUGES, &rawSt);
+        pushScreen(SCR_TH_GAUGE_TEST, &rawSt);
+        pushScreen(SCR_TH_SID, &rawSt);
+        pushScreen(SCR_SYS_BUS_MODE, &rawSt);
+        pushScreen(SCR_SYS_OVERTEMP, &rawSt);
+        const bool retiredBlocked = (g_ui.depth == 1U && curFrame().screen == SCR_SETTINGS);
+
+        int badRows = 0;
+        auto auditScreen = [&](ScreenId s) -> int {
+            pushScreen(s, &rawSt);
+            syncUiBusMode(rawSt, nowMs, false, false, false);
+            const int cnt = buildMenuRows(s, rawSt, s_tempRows, kMaxMenuRows);
+            for (int i = 0; i < cnt; ++i) {
+                if (uiHasForbiddenRetiredLabel(s_tempRows[i].label) ||
+                    uiHasForbiddenRetiredLabel(s_tempRows[i].value)) {
+                    badRows++;
+                }
+            }
+            popScreen();
+            return cnt;
+        };
+
+        const int sysRows   = auditScreen(SCR_CAT_SYSTEM);
+        const int hsetRows  = auditScreen(SCR_SYS_HANDHELD_SETTINGS);
+        const int dsetRows  = auditScreen(SCR_SYS_DONGLE_SETTINGS);
+        const int infoRows  = auditScreen(SCR_SYS_INFO);
+        const int themeRows = auditScreen(SCR_CAT_THEME);
+        const int appsRows  = auditScreen(SCR_CAT_APPS);
+        gunkV245SetActiveExtraSubMod(6); // Gauge Cluster (MIU)
+        const int miuRows   = auditScreen(SCR_EXTRA_FACTORY_MOD);
+        syncUiBusMode(rawSt, nowMs, false, false, false);
+
+        ok = (badRows == 0) && retiredBlocked && (curFrame().screen == SCR_SETTINGS);
+        snprintf(rep, sizeof(rep),
+                 "home_4btn=%d retired_blocked=%d sys_rows=%d hset_rows=%d dset_rows=%d info_rows=%d "
+                 "theme_rows=%d apps_rows=%d miu_rows=%d leftover_bad_rows=%d stream_raw=%d",
+                 (curFrame().screen == SCR_SETTINGS) ? 1 : 0,
+                 retiredBlocked ? 1 : 0,
+                 sysRows, hsetRows, dsetRows, infoRows, themeRows, appsRows, miuRows, badRows,
+                 g_dongle.isStreamRawRequested() ? 1 : 0);
+    } else if (strcasecmp(cmd, "ui_test_guards") == 0) {
+        g_ui.toast[0] = '\0';
+        requestLaunch(UI_ACT_LAUNCH_FLASHER, rawSt);
+        char flToast[48]{};
+        strncpy(flToast, g_ui.toast, sizeof(flToast) - 1U);
+
+        g_ui.toast[0] = '\0';
+        requestLaunch(UI_ACT_LAUNCH_TCM_MOD, rawSt);
+        char tcmToast[48]{};
+        strncpy(tcmToast, g_ui.toast, sizeof(tcmToast) - 1U);
+
+        g_ui.toast[0] = '\0';
+        requestLaunch(UI_ACT_LAUNCH_WIS, rawSt);
+        char wisToast[48]{};
+        strncpy(wisToast, g_ui.toast, sizeof(wisToast) - 1U);
+
+        const bool noRebootArmed = (g_ui.pendingAction == UI_ACT_NONE) && (g_ui.confirmKind == UI_CONFIRM_NONE);
+        ok = noRebootArmed && (flToast[0] != '\0') && (tcmToast[0] != '\0') && (wisToast[0] != '\0');
+        snprintf(rep, sizeof(rep),
+                 "no_reboot=%d fl_toast=\"%s\" tcm_toast=\"%s\" wis_toast=\"%s\"",
+                 noRebootArmed ? 1 : 0, flToast, tcmToast, wisToast);
+    } else if (strcasecmp(cmd, "ui_enter_diag") == 0) {
+        while (g_ui.depth > 1U) popScreen();
+        pushScreen(SCR_CAT_APPS, &rawSt);
+        g_ui.toast[0] = '\0';
+        requestLaunch(UI_ACT_LAUNCH_SAAB_DIAG, rawSt);
+        syncUiBusMode(rawSt, nowMs, false, false, false);
+        ok = (curFrame().screen == SCR_SAAB_DIAG_HOME) && (g_ui.pendingAction == UI_ACT_NONE);
+        snprintf(rep, sizeof(rep), "cur_scr=%u depth=%u in_shell_diag=%d stream_raw=%d live_diag_raw=%d toast=\"%s\"",
+                 static_cast<unsigned>(curFrame().screen),
+                 static_cast<unsigned>(g_ui.depth),
+                 (curFrame().screen == SCR_SAAB_DIAG_HOME) ? 1 : 0,
+                 g_dongle.isStreamRawRequested() ? 1 : 0,
+                 g_dongle.isLiveDiagRawMode() ? 1 : 0,
+                 g_ui.toast);
+    } else if (strcasecmp(cmd, "ui_enter_keys") == 0) {
+        while (g_ui.depth > 1U) popScreen();
+        pushScreen(SCR_CAT_APPS, &rawSt);
+        g_ui.toast[0] = '\0';
+        requestLaunch(UI_ACT_LAUNCH_KEYS, rawSt);
+        syncUiBusMode(rawSt, nowMs, false, false, false);
+        ok = (curFrame().screen == SCR_CIM_ADJUST_HOME) && (g_ui.pendingAction == UI_ACT_NONE);
+        snprintf(rep, sizeof(rep), "cur_scr=%u depth=%u in_shell_keys=%d lock=%d toast=\"%s\"",
+                 static_cast<unsigned>(curFrame().screen),
+                 static_cast<unsigned>(g_ui.depth),
+                 (curFrame().screen == SCR_CIM_ADJUST_HOME) ? 1 : 0,
+                 isHandheldFlashOrUploadLocked(curFrame().screen, rawSt) ? 1 : 0,
+                 g_ui.toast);
+    } else if (strcasecmp(cmd, "ui_back") == 0) {
+        popScreen();
+        syncUiBusMode(rawSt, nowMs, false, false, false);
+        snprintf(rep, sizeof(rep), "cur_scr=%u depth=%u lock=%d stream_raw=%d live_diag_raw=%d diag_active=%d",
+                 static_cast<unsigned>(curFrame().screen),
+                 static_cast<unsigned>(g_ui.depth),
+                 isHandheldFlashOrUploadLocked(curFrame().screen, rawSt) ? 1 : 0,
+                 g_dongle.isStreamRawRequested() ? 1 : 0,
+                 g_dongle.isLiveDiagRawMode() ? 1 : 0,
+                 saabDiagBusSessionActive() ? 1 : 0);
+    } else if (strcasecmp(cmd, "ui_home") == 0) {
+        int guard = 0;
+        while (g_ui.depth > 1U && guard++ < 12) {
+            popScreen();
+        }
+        syncUiBusMode(rawSt, nowMs, false, false, false);
+        ok = (curFrame().screen == SCR_SETTINGS && g_ui.depth == 1U);
+        snprintf(rep, sizeof(rep), "cur_scr=%u depth=%u lock=%d stream_raw=%d live_diag_raw=%d diag_active=%d",
+                 static_cast<unsigned>(curFrame().screen),
+                 static_cast<unsigned>(g_ui.depth),
+                 isHandheldFlashOrUploadLocked(curFrame().screen, rawSt) ? 1 : 0,
+                 g_dongle.isStreamRawRequested() ? 1 : 0,
+                 g_dongle.isLiveDiagRawMode() ? 1 : 0,
+                 saabDiagBusSessionActive() ? 1 : 0);
+    } else {
+        ok = false;
+        snprintf(rep, sizeof(rep), "err=unknown_cmd");
+    }
+
+    portENTER_CRITICAL(&s_uiHilCmdMux);
+    strncpy(s_uiHilRepBuf, rep, sizeof(s_uiHilRepBuf) - 1U);
+    s_uiHilRepBuf[sizeof(s_uiHilRepBuf) - 1U] = '\0';
+    s_uiHilCmdOk      = ok;
+    s_uiHilCmdPending = false;
+    s_uiHilCmdDone    = true;
+    portEXIT_CRITICAL(&s_uiHilCmdMux);
+}
+
+bool icm2UiHilRunCommand(const char* cmd, char* outReport, size_t reportCap) {
+    if (!cmd || !cmd[0]) return false;
+    portENTER_CRITICAL(&s_uiHilCmdMux);
+    strncpy(s_uiHilCmdBuf, cmd, sizeof(s_uiHilCmdBuf) - 1U);
+    s_uiHilCmdBuf[sizeof(s_uiHilCmdBuf) - 1U] = '\0';
+    s_uiHilRepBuf[0]  = '\0';
+    s_uiHilCmdOk      = false;
+    s_uiHilCmdDone    = false;
+    s_uiHilCmdPending = true;
+    portEXIT_CRITICAL(&s_uiHilCmdMux);
+
+    if (s_uiRenderTaskHdl != nullptr) {
+        xTaskNotifyGive(s_uiRenderTaskHdl);
+    }
+    const uint32_t t0 = millis();
+    while ((millis() - t0) < 3500UL) {
+        if (s_uiHilCmdDone) {
+            bool ok = false;
+            portENTER_CRITICAL(&s_uiHilCmdMux);
+            ok = s_uiHilCmdOk;
+            if (outReport && reportCap > 0U) {
+                strncpy(outReport, s_uiHilRepBuf, reportCap - 1U);
+                outReport[reportCap - 1U] = '\0';
+            }
+            portEXIT_CRITICAL(&s_uiHilCmdMux);
+            return ok;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    portENTER_CRITICAL(&s_uiHilCmdMux);
+    s_uiHilCmdPending = false;
+    portEXIT_CRITICAL(&s_uiHilCmdMux);
+    if (outReport && reportCap > 0U) {
+        snprintf(outReport, reportCap, "err=ui_task_timeout");
+    }
+    return false;
+}
+
 void taskUiRender(void* param) {
     (void)param;
+    s_uiRenderTaskHdl          = xTaskGetCurrentTaskHandle();
     int64_t  prevLoopUs        = esp_timer_get_time();
     uint64_t lastRenderStartUs = 0ULL;
     uint64_t prevRenderEndUs   = 0ULL;
@@ -18593,6 +18234,7 @@ void taskUiRender(void* param) {
         gdServiceBleUiEvents();
         uiServiceHudTelemetryAndDirty(nowMs);
         const VehicleStateSnapshot& rawSt = s_uiSnap;
+        uiServiceHilCommandOnUiTask(rawSt, nowMs);
         const bool testMode = isGaugeTestMode();
         if (testMode != prevTestMode) {
             prevTestMode       = testMode;

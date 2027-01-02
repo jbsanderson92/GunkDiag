@@ -157,6 +157,8 @@ SaabDiagPsramAllocator s_psramAlloc;
 
 // ---- Cross-core atomic bus/session state ------------------------------------
 std::atomic<bool>            g_sessionActive{false};
+std::atomic<bool>            g_exitAbortReq{false};
+std::atomic<bool>            g_inExitCleanup{false};
 std::atomic<uint8_t>         g_activeBusMask{0U};     // bit0=PBUS, bit1=IBUS
 std::atomic<bool>            g_wantIbusBroadcastVin{false};
 std::atomic<uint32_t>        g_lastExtIbusRxMs{0U};
@@ -486,6 +488,10 @@ public:
 
     void delayMs(uint32_t ms) override {
         if (ms == 0U) return;
+        if (g_exitAbortReq.load(std::memory_order_acquire) &&
+            !g_inExitCleanup.load(std::memory_order_acquire)) {
+            return;
+        }
         vTaskDelay(pdMS_TO_TICKS(ms));
     }
 
@@ -527,6 +533,10 @@ public:
     }
 
     bool canSendSwcanWakeup(SaabDiag::BusType bus, uint16_t wakeupId) override {
+        if (g_exitAbortReq.load(std::memory_order_acquire) &&
+            !g_inExitCleanup.load(std::memory_order_acquire)) {
+            return false;
+        }
         // Strictly restrict 12V TH8056 HVWU to 33.333 kbps SW-CAN I-Bus (never pulse on P-Bus shards)
         if (bus != SaabDiag::BusType::IBUS_33K3 || wakeupId == 0U) {
             return false;
@@ -564,6 +574,10 @@ public:
     }
 
     bool canSendFrame(SaabDiag::BusType bus, uint16_t canId, const uint8_t data[8], uint8_t dlc = 8) override {
+        if (g_exitAbortReq.load(std::memory_order_acquire) &&
+            !g_inExitCleanup.load(std::memory_order_acquire)) {
+            return false;
+        }
         if (bus != SaabDiag::BusType::PBUS_500K && bus != SaabDiag::BusType::IBUS_33K3) {
             return false;
         }
@@ -580,6 +594,11 @@ public:
                              const uint8_t* txBuf, size_t txLen,
                              uint8_t* outRxBuf, size_t maxRx, size_t& outRxLen,
                              uint32_t timeoutMs) override {
+        if (g_exitAbortReq.load(std::memory_order_acquire) &&
+            !g_inExitCleanup.load(std::memory_order_acquire)) {
+            outRxLen = 0U;
+            return -1;
+        }
         return g_dongle.canIsotpTransceiveHw(bus, reqId, respId, txBuf, txLen,
                                              outRxBuf, maxRx, outRxLen, timeoutMs);
     }
@@ -589,6 +608,10 @@ public:
                          uint8_t           outData[8],
                          uint8_t&          outDlc,
                          uint32_t          timeoutMs) override {
+        if (g_exitAbortReq.load(std::memory_order_acquire) &&
+            !g_inExitCleanup.load(std::memory_order_acquire)) {
+            return false;
+        }
         QueueHandle_t rxQ = nullptr;
         if (bus == SaabDiag::BusType::PBUS_500K) {
             rxQ = g_pbusRxQ.load(std::memory_order_acquire);
@@ -1035,6 +1058,10 @@ void releaseActiveActuatorInWorker(bool restoreModuleKeepAlive = true) {
 
 void closeActiveModuleInWorker(bool closeBusSession) {
     if (!g_ws) return;
+    struct ExitCleanupGuard {
+        ExitCleanupGuard()  { g_inExitCleanup.store(true, std::memory_order_release); }
+        ~ExitCleanupGuard() { g_inExitCleanup.store(false, std::memory_order_release); }
+    } cleanupGuard;
     bool wasLoaded = false;
     bool wasCommOk = false;
     bool hadAct    = false;
@@ -1298,6 +1325,7 @@ uint8_t runFastPresenceSweepInWorker(SaabDiag::VehicleEra era, uint16_t modelYea
     uint8_t  onlineCount = 0U;
 
     for (uint8_t i = 0U; i < g_ws->moduleCount; ++i) {
+        if (g_exitAbortReq.load(std::memory_order_acquire)) break;
         SaabDiagModuleSummary& m = g_ws->modules[i];
         m.presentOnCar = false;
         if ((m.eraMask & eraBit) == 0U) continue;
@@ -1401,6 +1429,10 @@ void handleAutoDetectInWorker() {
     }
     g_wantIbusBroadcastVin.store(false, std::memory_order_release);
 
+    if (g_exitAbortReq.load(std::memory_order_acquire)) {
+        g_wantIbusBroadcastVin.store(false, std::memory_order_release);
+        return;
+    }
     if (era != SaabDiag::VehicleEra::UNKNOWN) {
         char lockedVin[18] = {0};
         sdCopyStr(lockedVin, sizeof(lockedVin), g_ws->vm.detectedVin());
@@ -2444,6 +2476,7 @@ void taskSaabDiagWorker(void* param) {
                     setStatusLocked(false, "SESSION CLOSED");
                     xSemaphoreGive(g_stateMux);
                     g_sessionActive.store(false, std::memory_order_release);
+                    g_exitAbortReq.store(false, std::memory_order_release);
                     break;
                 case SD_CMD_SHUTDOWN_FREE_WS:
                     closeActiveModuleInWorker(true);
@@ -2458,6 +2491,7 @@ void taskSaabDiagWorker(void* param) {
                     }
                     if (g_stateMux) xSemaphoreGive(g_stateMux);
                     g_workerTask = nullptr;
+                    g_exitAbortReq.store(false, std::memory_order_release);
                     vTaskDelete(nullptr);
                     return;
                 case SD_CMD_SEC_READ_MASKS:
@@ -2781,6 +2815,14 @@ void saabDiagServiceUart(IcmRouter& router) {
 // UI Session & Command API
 // =============================================================================
 bool saabDiagEnterSession(const char* hintVin, bool autoScanModules) {
+    // Ensure any prior session shutdown completes cleanly before starting a fresh session
+    if (g_exitAbortReq.load(std::memory_order_acquire) && g_workerTask != nullptr) {
+        const uint32_t settleDl = millis() + 800UL;
+        while (g_workerTask != nullptr && static_cast<int32_t>(settleDl - millis()) > 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    g_exitAbortReq.store(false, std::memory_order_release);
     if (!ensureSaabDiagInitialized()) return false;
     // Pause background ICM67 periodic CAN transmissions cleanly on session entry
     g_sessionActive.store(true, std::memory_order_release);
@@ -2819,8 +2861,13 @@ bool saabDiagEnterSession(const char* hintVin, bool autoScanModules) {
 }
 
 void saabDiagExitSession() {
+    g_exitAbortReq.store(true, std::memory_order_release);
     g_dongle.setLiveDiagRawMode(false);
     if (!g_ws) {
+        (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.closeKline();
+        (void)g_dongle.setDiagLock(false, false);
         g_activeBusMask.store(0U, std::memory_order_release);
         g_sessionActive.store(false, std::memory_order_release);
         return;
@@ -2830,24 +2877,38 @@ void saabDiagExitSession() {
     SaabDiagCmd cmd{};
     cmd.type = SD_CMD_EXIT_SESSION;
     if (!pushSaabDiagCmd(cmd)) {
+        (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.closeKline();
+        (void)g_dongle.setDiagLock(false, false);
         g_activeBusMask.store(0U, std::memory_order_release);
         g_sessionActive.store(false, std::memory_order_release);
         return;
     }
-    // Wait up to 800 ms so active $AE <cpid> 00 actuator release and $20 ReturnToNormalMode
-    // finish transmitting while ICM_HB_FLG_FLASH_SAFE is still asserted on the C6 nodes.
-    const uint32_t waitDl = millis() + 800UL;
+    // Wait up to 2000 ms so active $AE <cpid> 00 actuator release and $20 ReturnToNormalMode
+    // finish transmitting cleanly and g_stateMux / worker busy flags are completely idle.
+    const uint32_t waitDl = millis() + 2000UL;
     while (g_sessionActive.load(std::memory_order_acquire) &&
            static_cast<int32_t>(waitDl - millis()) > 0) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    g_dongle.setLiveDiagRawMode(false);
+    (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.closeKline();
+    (void)g_dongle.setDiagLock(false, false);
     g_activeBusMask.store(0U, std::memory_order_release);
     g_sessionActive.store(false, std::memory_order_release);
 }
 
 void saabDiagExitSessionAndFreePsram() {
+    g_exitAbortReq.store(true, std::memory_order_release);
     g_dongle.setLiveDiagRawMode(false);
     if (!g_ws && !g_workerTask) {
+        (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.closeKline();
+        (void)g_dongle.setDiagLock(false, false);
         g_activeBusMask.store(0U, std::memory_order_release);
         g_sessionActive.store(false, std::memory_order_release);
         return;
@@ -2858,12 +2919,17 @@ void saabDiagExitSessionAndFreePsram() {
         SaabDiagCmd cmd{};
         cmd.type = SD_CMD_SHUTDOWN_FREE_WS;
         if (xQueueSend(q, &cmd, pdMS_TO_TICKS(50)) == pdTRUE) {
-            const uint32_t waitDl = millis() + 900UL;
+            const uint32_t waitDl = millis() + 2500UL;
             while (g_workerTask != nullptr && static_cast<int32_t>(waitDl - millis()) > 0) {
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
         }
     }
+    g_dongle.setLiveDiagRawMode(false);
+    (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+    (void)g_dongle.closeKline();
+    (void)g_dongle.setDiagLock(false, false);
     g_activeBusMask.store(0U, std::memory_order_release);
     g_sessionActive.store(false, std::memory_order_release);
 }

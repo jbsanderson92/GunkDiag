@@ -316,6 +316,10 @@ int                     wizardFilterRecipesForHub(WizardHubId hub,
 bool                    wizardSessionOpen(WizardRecipeId id, const VehicleStateSnapshot& st);
 void                    wizardSessionClose();
 bool                    wizardSessionIsOpen();
+bool                    wizardSessionIsBusBusy();
+void                    wizardNoteMuted28Bus(uint8_t gdBus);
+void                    wizardClearMuted28Bus(uint8_t gdBus);
+void                    wizardRestoreAllMuted28Buses();
 void                    wizardCopyView(WizardSessionView& out);
 uint32_t                wizardComputeUiHash(const VehicleStateSnapshot& st, uint32_t nowMs);
 

@@ -73,5 +73,6 @@ struct Icm2UiHilMetrics {
     uint32_t avgFrameUs;
 };
 void icm2UiGetHilMetrics(Icm2UiHilMetrics& out, bool resetWindow = false);
+bool icm2UiHilRunCommand(const char* cmd, char* outReport, size_t reportCap);
 
 #endif // S3_MASTER_ICM2_UI_H

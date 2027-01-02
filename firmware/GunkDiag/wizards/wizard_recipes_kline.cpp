@@ -136,10 +136,12 @@ void closeKlineEcu(SaabDiag::SaabDiagVM& vm) {
         const uint8_t endKw82[1] = { 0xA0U };
         (void)vm.kw82Transceive(endKw82, 1U, rx, rl, 160U);
         s_activeKlineIsKw82 = false;
+        (void)g_dongle.closeKline();
         return;
     }
     const uint8_t stop82[1] = { 0x82U };
     (void)vm.kwpTransceive(stop82, 1U, rx, rl, 200U);
+    (void)g_dongle.closeKline();
 }
 
 bool klineTransceiveUnified(SaabDiag::SaabDiagVM& vm, const uint8_t* req, size_t reqLen,
@@ -488,6 +490,13 @@ bool wizardExecKlineTransaction(WizardRecipeId id, uint8_t optIdx, bool isRestor
         return true;
     }
     if (!ls.protoReady) return false;
+    const bool isReadOnlyKl =
+        (id == WIZ_RCP_SCAN_KLINE && optIdx != 0U) ||
+        (id == WIZ_RCP_KL_START_KEYS && optIdx >= 1U);
+    if (!isReadOnlyKl && (ls.liveRpm != 0U || ls.liveSpeedKph10 != 0U)) {
+        ops.setBanner("STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+        return false;
+    }
 
     SaabDiag::SaabDiagVM vm(g_dongle);
 
@@ -639,6 +648,10 @@ bool wizardExecKlineSpecialAction(WizardRecipeId id, uint8_t actionCode, uint8_t
     SaabDiag::SaabDiagVM vm(g_dongle);
 
     if (actionCode == 1U) {
+        if (ls.liveRpm != 0U || ls.liveSpeedKph10 != 0U) {
+            ops.setBanner("STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+            return false;
+        }
         if (ls.protoReady) {
             const uint8_t req14[3] = { 0x14U, 0xFFU, 0x00U };
             uint8_t rx[16]{};
@@ -660,6 +673,10 @@ bool wizardExecKlineSpecialAction(WizardRecipeId id, uint8_t actionCode, uint8_t
     }
 
     if (actionCode == 2U) {
+        if (ls.liveRpm != 0U || ls.liveSpeedKph10 != 0U) {
+            ops.setBanner("STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+            return false;
+        }
         if (!ls.protoReady && ioView.benchSimOverride) {
             ioView.keysLearnedCount++;
             ioView.keySlotIndex = static_cast<uint8_t>(ioView.keysLearnedCount + 1U);
@@ -671,7 +688,11 @@ bool wizardExecKlineSpecialAction(WizardRecipeId id, uint8_t actionCode, uint8_t
         if (!ls.protoReady) return false;
         KlineTargetSpec tw = resolveKlineTarget(WIZ_RCP_KL_TWICE, 0U);
         uint8_t nrc = 0U;
-        if (!openKlineEcu(vm, tw, true) || !unlockKline27ViaVault(vm, tw, ops, nrc)) return false;
+        if (!openKlineEcu(vm, tw, true)) return false;
+        if (!unlockKline27ViaVault(vm, tw, ops, nrc)) {
+            closeKlineEcu(vm);
+            return false;
+        }
         const uint8_t learn31[3] = { 0x31U, 0x03U, ioView.keySlotIndex };
         uint8_t rx[16]{};
         size_t rl = 0U;

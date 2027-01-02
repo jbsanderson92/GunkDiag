@@ -883,13 +883,19 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
         ops.setBanner("GunkDong link disconnected");
         return false;
     }
-    if (id == WIZ_RCP_9440_CIM || id == WIZ_RCP_9440_ISM_SCL ||
-        id == WIZ_RCP_9440_T8_ECM || id == WIZ_RCP_9440_START_KEYS) {
-        char xportErr[72] = {};
-        if (!g_dongle.isFlashTransportReady(xportErr, sizeof(xportErr))) {
-            ops.setBanner(xportErr[0] ? xportErr : "CONNECT USB-C OR PAIRED BLE5 (MTU>=247) FOR CIM / IMMO WRITES");
-            return false;
-        }
+    if (!g_dongle.isDongleWritableNow()) {
+        ops.setBanner("CONNECT GUNKDONG USB-C OR PAIRED BLE (CLOSE ELM327 APP)");
+        return false;
+    }
+    // Strict RPM == 0 and Speed == 0 precondition before any write/reset/clear step
+    const bool isReadOnlyOpt =
+        (id == WIZ_RCP_SCAN_9440 && optIdx != 0U) ||
+        (id == WIZ_RCP_CIM_KEY_BACKUP_9440) ||
+        (id == WIZ_RCP_CIM_FULL_SNAP_9440) ||
+        (id == WIZ_RCP_9440_START_KEYS && optIdx >= 2U);
+    if (!isReadOnlyOpt && (ls.liveRpm != 0U || ls.liveSpeedKph10 != 0U)) {
+        ops.setBanner("STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+        return false;
     }
 
     // Special Hub 0: Clear & Re-sweep on Step 4 if user stepped Next from Triage
@@ -922,18 +928,23 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
     }
     vm.setKeepAlive(true, 2000U);
 
-    // Helper lambda to always send $29 before leaving
+    // Helper lambda to always send GMLAN $20 ReturnToNormalMode (ReturnToNormalCommunication) & stop $3E before leaving
     bool used28 = false;
+    const uint8_t targetGdBus = (t.bus == SaabDiag::BusType::PBUS_500K) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
     auto restoreBus29 = [&]() {
         vm.setKeepAlive(false);
+        (void)g_dongle.configureHwIsotp(0U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        (void)g_dongle.configureHwIsotp(1U, 0U, 0U, false, true, 0x00U, false, 2000U);
+        g_dongle.setLiveDiagRawMode(false);
         if (used28) {
-            const uint8_t tp29[8] = { 0xFEU, 0x01U, 0x29U, 0U, 0U, 0U, 0U, 0U };
-            const uint8_t gb = (t.bus == SaabDiag::BusType::PBUS_500K) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
-            (void)g_dongle.sendRawCan(gb, 0x101U, tp29, 8U, false);
-            const uint8_t p29[1] = { 0x29U };
+            const uint8_t tp20[8] = { 0xFEU, 0x01U, 0x20U, 0U, 0U, 0U, 0U, 0U };
+            (void)g_dongle.sendRawCan(targetGdBus, 0x101U, tp20, 8U, false);
+            const uint8_t p20[1] = { 0x20U };
             uint8_t rx[16]{};
             size_t rl = 0U;
-            (void)vm.gmlanTransceive(p29, 1U, rx, rl, 250U, true);
+            (void)vm.gmlanTransceive(p20, 1U, rx, rl, 250U, true);
+            (void)g_dongle.sendRawCan(targetGdBus, 0x101U, tp20, 8U, false);
+            wizardClearMuted28Bus(targetGdBus);
             used28 = false;
         }
     };
@@ -966,7 +977,7 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
             restoreBus29();
             return false;
         }
-        ops.setSubStep(4U, "5. Restored normal bus comms ($29) - Rollback OK", 100U);
+        ops.setSubStep(4U, "5. Restored normal bus comms ($20) - Rollback OK", 100U);
         restoreBus29();
         snprintf(ioView.statusBanner, sizeof(ioView.statusBanner), "Original backup restored to %s.", t.tag);
         return true;
@@ -1090,11 +1101,15 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
     }
 
     // Step 4.3: $28 Silence Peer Bus Traffic for programming/marriage writes
+    if (ops.isAborted()) {
+        restoreBus29();
+        return false;
+    }
     ops.setSubStep(2U, "3. Silencing peer traffic ($28 Functional)...", 52U);
     {
         const uint8_t tp28[8] = { 0xFEU, 0x01U, 0x28U, 0U, 0U, 0U, 0U, 0U };
-        const uint8_t gb = (t.bus == SaabDiag::BusType::PBUS_500K) ? GD_BUS_PBUS_500K : GD_BUS_IBUS_SWCAN;
-        (void)g_dongle.sendRawCan(gb, 0x101U, tp28, 8U, false);
+        (void)g_dongle.sendRawCan(targetGdBus, 0x101U, tp28, 8U, false);
+        wizardNoteMuted28Bus(targetGdBus);
         used28 = true;
         vTaskDelay(pdMS_TO_TICKS(35));
     }
@@ -1264,8 +1279,8 @@ bool wizardExec9440Transaction(WizardRecipeId id, uint8_t optIdx, bool isRestore
         return false;
     }
 
-    // Step 4.5: $29 ReturnToNormalMode
-    ops.setSubStep(4U, "5. Restoring Normal Bus Communication ($29)...", 100U);
+    // Step 4.5: $20 ReturnToNormalMode (ReturnToNormalCommunication)
+    ops.setSubStep(4U, "5. Restoring Normal Bus Communication ($20)...", 100U);
     restoreBus29();
     snprintf(ioView.statusBanner, sizeof(ioView.statusBanner), "%s transaction succeeded.", t.tag);
     return true;
@@ -1326,6 +1341,10 @@ bool wizardExec9440SpecialAction(WizardRecipeId id, uint8_t actionCode, uint8_t 
 
     // Action 1: Clear All DTCs & Re-Sweep
     if (actionCode == 1U) {
+        if (ls.liveRpm != 0U || ls.liveSpeedKph10 != 0U) {
+            ops.setBanner("STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+            return false;
+        }
         if (ls.protoReady) {
             uint8_t rx[32]{};
             uint16_t rl = 0U;
@@ -1341,6 +1360,10 @@ bool wizardExec9440SpecialAction(WizardRecipeId id, uint8_t actionCode, uint8_t 
 
     // Action 2: Key Commissioning Loop (Learn Current Key #N)
     if (actionCode == 2U) {
+        if (ls.liveRpm != 0U || ls.liveSpeedKph10 != 0U) {
+            ops.setBanner("STOP VEHICLE & ENGINE FIRST (RPM=0, SPEED=0 REQUIRED)");
+            return false;
+        }
         if (!ls.protoReady && ioView.benchSimOverride) {
             ioView.keysLearnedCount++;
             ioView.keySlotIndex = static_cast<uint8_t>(ioView.keysLearnedCount + 1U);

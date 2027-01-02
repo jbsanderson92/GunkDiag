@@ -21,6 +21,7 @@
 #include <SPIFFS.h>
 #include "icm2_ui.h"
 #include "isk_vault_store.h"
+#include "saab_diag/SaabDiagVM.h"
 #include "saab_diag/cim_93lc66_codec.h"
 #include "sas_card_helper.h"
 #include "sd_compat.h"
@@ -349,7 +350,6 @@ static constexpr const char* kModMechanicName[7] = {
     "Driver & Passenger Doors",
     "Gauge Cluster (MIU)"
 };
-static constexpr const char* kMiuSpeedWarnNames[3] = {"OFF", "75 mph / 120 km/h", "85 mph / 137 km/h"};
 static constexpr const char* kBulbNames[3] = {"Stock Halogen", "Smart LED ~75mA", "Full LED"};
 static constexpr const char* kUecCornerNames[3] = {"OFF", "Steer + Blinker", "Blinker Only"};
 static constexpr const char* kNightVoltNames[4] = {"12.2 V", "12.6 V", "13.0 V", "13.4 V"};
@@ -3651,10 +3651,18 @@ void parseSdmUudt550Frame(const uint8_t* data, uint8_t dlc) {
 }
 
 void jobSdmAirbagReadOrClear(int doClear) {
+    GunkDongLiveState ls{};
+    g_dongle.getLiveState(ls);
+    const bool hasKlineHw = ls.hasKline7 || ls.hasKline8;
     if (doClear) {
-        char gateErr[64]{};
-        if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_IBUS_SWCAN, 0x250U, 0x650U, true, false, gateErr, sizeof(gateErr))) {
-            toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+        if (!hasKlineHw || ls.pbusActive || ls.ibusActive) {
+            char gateErr[64]{};
+            if (!gunkV245RequireLiveVehicleReadyWorker(GD_BUS_IBUS_SWCAN, 0x250U, 0x650U, true, false, gateErr, sizeof(gateErr))) {
+                toastMsg(gateErr[0] ? gateErr : gunk_vtis::kLiveCarGateBlockMsg);
+                return;
+            }
+        } else if (!g_dongle.isCarConnectedNow()) {
+            toastMsg(gunk_vtis::kLiveCarGateBlockMsg);
             return;
         }
     } else if (!g_dongle.isCarConnectedNow()) {
@@ -3662,15 +3670,14 @@ void jobSdmAirbagReadOrClear(int doClear) {
         return;
     }
     ScopedHandheldExclusiveWriteLock busSilence;
-    GunkDongLiveState ls{};
     g_dongle.getLiveState(ls);
     if (doClear) {
         if (s_v25.sdmCrashB0051) {
             toastMsg("CRASH DATA LATCHED - AIRBAG MODULE MUST BE REPLACED");
             return;
         }
-        if (ls.liveRpm > 0U) {
-            toastMsg("STOP ENGINE BEFORE RESETTING AIRBAG LIGHT");
+        if (ls.liveRpm > 0U || ls.liveSpeedKph10 > 0U) {
+            toastMsg("STOP CAR & ENGINE BEFORE RESETTING AIRBAG LIGHT");
             return;
         }
     }
@@ -3688,6 +3695,90 @@ void jobSdmAirbagReadOrClear(int doClear) {
             activeTx = cand;
             break;
         }
+    }
+    if (activeTx == 0U && hasKlineHw) {
+        // Fallback: OG 9-3 / 900 / 9-5 K-Line Pin 7 / Pin 8 SRS Airbag (0x58 @ KWP2000 or 8192-baud KW82)
+        SaabDiag::SaabDiagVM vm(g_dongle);
+        const uint8_t kPins[2] = {7U, 8U};
+        bool klineOk = false;
+        bool isKw82  = false;
+        uint8_t usedPin = 7U;
+        for (uint8_t pi = 0U; pi < 2U && !klineOk; ++pi) {
+            const uint8_t pin = kPins[pi];
+            if ((pin == 7U && !ls.hasKline7) || (pin == 8U && !ls.hasKline8)) continue;
+            vm.selectKlineChannel("SRS", (pin == 8U) ? SaabDiag::BusType::KLINE_PIN8 : SaabDiag::BusType::KLINE_PIN7, pin, 0x58U, 0xF1U);
+            if (vm.kwpFastInit() || vm.kwpFiveBaudInit(0x58U)) {
+                klineOk = true;
+                isKw82  = false;
+                usedPin = pin;
+            } else if (vm.kw82FiveBaudInit(0x58U, 8192UL)) {
+                klineOk = true;
+                isKw82  = true;
+                usedPin = pin;
+            }
+        }
+        if (klineOk) {
+            s_v25.sdmOnline      = true;
+            s_v25.sdmTxId        = 0x0058U;
+            s_v25.sdmDtcCount    = 0U;
+            s_v25.sdmCrashB0051  = false;
+            s_v25.sdmResetNote[0]= '\0';
+            snprintf(s_v25.sdmSwPn, sizeof(s_v25.sdmSwPn), "K-LINE PIN %u SRS", static_cast<unsigned>(usedPin));
+
+            uint8_t krx[64]{};
+            size_t  krl = 0U;
+            if (doClear) {
+                if (isKw82) {
+                    const uint8_t clrKw82[1] = {0x04U};
+                    (void)vm.kw82Transceive(clrKw82, 1U, krx, krl, 450U);
+                } else {
+                    const uint8_t clrKwp[3] = {0x14U, 0xFFU, 0x00U};
+                    (void)vm.kwpTransceive(clrKwp, 3U, krx, krl, 450U);
+                }
+                vTaskDelay(pdMS_TO_TICKS(250));
+            }
+            krl = 0U;
+            if (isKw82) {
+                const uint8_t rdKw82[1] = {0x03U};
+                if (vm.kw82Transceive(rdKw82, 1U, krx, krl, 500U) && krl >= 3U) {
+                    for (size_t pos = 1U; (pos + 2U) <= krl; pos += 2U) {
+                        const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(krx[pos]) << 8U) | krx[pos + 1U]);
+                        if (raw != 0x0000U) appendUniqueSdmDtc(raw, 0x00U);
+                    }
+                }
+                const uint8_t endKw82[1] = {0xA0U};
+                (void)vm.kw82Transceive(endKw82, 1U, krx, krl, 160U);
+            } else {
+                const uint8_t rdKwp[4] = {0x18U, 0x00U, 0xFFU, 0x00U};
+                if (vm.kwpTransceive(rdKwp, 4U, krx, krl, 500U) && krl >= 2U && krx[0] == 0x58U) {
+                    const uint8_t cnt = krx[1];
+                    for (uint8_t i = 0U; i < cnt && (2U + i * 3U + 2U) < krl; ++i) {
+                        const uint16_t raw = static_cast<uint16_t>((static_cast<uint16_t>(krx[2U + i * 3U]) << 8U) | krx[3U + i * 3U]);
+                        if (raw != 0x0000U) appendUniqueSdmDtc(raw, krx[4U + i * 3U]);
+                    }
+                }
+                const uint8_t stop82[1] = {0x82U};
+                (void)vm.kwpTransceive(stop82, 1U, krx, krl, 180U);
+            }
+            (void)g_dongle.closeKline();
+            s_v25.sdmScanned = true;
+            if (doClear && s_v25.sdmDtcCount == 0U) {
+                setStatusMsg("Airbag Light Reset - K-Line SRS Healthy");
+                toastMsg("AIRBAG LIGHT OFF - SYSTEM HEALTHY");
+            } else if (s_v25.sdmDtcCount == 0U) {
+                setStatusMsg("Airbag Light OFF - K-Line SRS Healthy");
+                toastMsg("AIRBAG LIGHT OFF - SYSTEM HEALTHY");
+            } else {
+                char msg[56];
+                snprintf(msg, sizeof(msg), "Airbag Light ON - %u Active Fault%s",
+                         static_cast<unsigned>(s_v25.sdmDtcCount),
+                         (s_v25.sdmDtcCount == 1U) ? "" : "s");
+                setStatusMsg(msg);
+                toastMsg(msg);
+            }
+            return;
+        }
+        (void)g_dongle.closeKline();
     }
     if (activeTx == 0U) {
         s_v25.sdmScanned = true;
@@ -4035,9 +4126,11 @@ void gunkV245PollAutoReadCarTick(uint32_t nowMs) {
         }
         return;
     }
-    const bool pbusOrIgnAwake = ls.ignKeyOn || ls.pbusOnline || ls.pbusActive;
-    if (!pbusOrIgnAwake) {
-        s_autoTriedThisWake = false;
+    // Parked / sleeping car zero-bus-wake guard: require passive pbus_active == 1 (never VBAT >= 11.0V alone!)
+    if (!ls.pbusActive) {
+        if (!ls.pbusOnline) {
+            s_autoTriedThisWake = false;
+        }
         return;
     }
     if (!s_v25.carProfileLoaded && !s_autoTriedThisWake && !s_v25.busy && !s_v25.flashWriteActive &&
@@ -4629,7 +4722,6 @@ int gunkV245BuildExtraModRows(GunkV245MenuRowOut* outRows, int maxRows) {
         pushRow(outRows, n, maxRows, "Cluster Info HUD (07-11 / BLS)", m.clusterHudOn ? "ON (Wheel CLR/SET)" : "OFF");
         pushRow(outRows, n, maxRows, "Cluster Info HUD Page", kChudPageNames[m.clusterHudPage % 5U]);
         pushRow(outRows, n, maxRows, "Facelift Turbo Boost Gauge", m.turboBoostGauge ? "ON" : "OFF");
-        pushRow(outRows, n, maxRows, "Speed Warning Chime", kMiuSpeedWarnNames[m.speedWarnIdx % 3U]);
         pushRow(outRows, n, maxRows, "Gear Shift Up Indicator", m.shiftLight ? "ON" : "OFF");
         pushRow(outRows, n, maxRows, "Odometer Memory Protection", "LOCKED [SAFE]", false, true);
         pushRow(outRows, n, maxRows, "Save Settings to Gauge Cluster", dirty ? "SAVE*" : "SAVE", true);
@@ -4834,9 +4926,8 @@ bool gunkV245ActivateExtraModRow(int rowIdx, bool& outWantApplyConfirmModal) {
         if (rowIdx == 2)      m.clusterHudOn    = !m.clusterHudOn;
         else if (rowIdx == 3) m.clusterHudPage  = static_cast<uint8_t>((m.clusterHudPage + 1U) % 5U);
         else if (rowIdx == 4) m.turboBoostGauge = !m.turboBoostGauge;
-        else if (rowIdx == 5) m.speedWarnIdx    = static_cast<uint8_t>((m.speedWarnIdx + 1U) % 3U);
-        else if (rowIdx == 6) m.shiftLight      = !m.shiftLight;
-        else if (rowIdx == 8) { outWantApplyConfirmModal = true; return true; }
+        else if (rowIdx == 5) m.shiftLight      = !m.shiftLight;
+        else if (rowIdx == 7) { outWantApplyConfirmModal = true; return true; }
     }
     icm2UiMarkAllDirty();
     return true;
@@ -4910,8 +5001,10 @@ void gunkV245FormatExtraApplyConfirm(char* outSubtitle, size_t subCap,
     } else if (sub == 6) {
         const MiuExtraOpts& m = s_v25.miuStaged;
         snprintf(outSubtitle, subCap, "SAVE SETTINGS TO GAUGE CLUSTER?");
-        snprintf(outQuestion, qCap, "Speed Chime:%s | Shift Light:%s",
-                 kMiuSpeedWarnNames[m.speedWarnIdx % 3U], m.shiftLight ? "ON" : "OFF");
+        snprintf(outQuestion, qCap, "Cluster HUD:%s | Boost:%s | Shift:%s",
+                 m.clusterHudOn ? "ON" : "OFF",
+                 m.turboBoostGauge ? "ON" : "OFF",
+                 m.shiftLight ? "ON" : "OFF");
         snprintf(outDetail, detCap, "Odometer memory remains permanently write-protected");
     } else {
         const BcmExtraOpts& b = s_v25.bcmStaged;

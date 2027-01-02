@@ -81,10 +81,14 @@ bool isBlockedHeadUnitSpoofCanId(uint16_t canId) {
     switch (canId) {
         case 0x045U: // ICM2 infotainment marriage reply
         case 0x135U: // ICM2 audio keepalive
+        case 0x290U: // Steering wheel / SID button spoof
         case 0x310U: // ICM2 SIDC / steering wheel button broadcast
+        case 0x328U: // ICM2 / cluster display spoof
+        case 0x430U: // Legacy ICM2 head-unit broadcast
         case 0x460U: // SID / dimmer forwarding
         case 0x488U: // Trionic 8 immobilizer responder
         case 0x547U: // ICM2 UUDT diagnostic spoof response
+        case 0x621U: // Legacy ICM2 ring / wakeup broadcast
         case 0x627U: // ICM2 VNMF ring keepalive
         case 0x647U: // ICM2 diagnostic spoof response
         case 0x670U: // BCM master clock write
@@ -344,7 +348,8 @@ bool icmInjectIngressPacket(uint8_t srcNode, uint8_t msgType, const void* payloa
 }
 
 void icmSetCard7PollingAllowed(bool allow) {
-    s_card7PollOk = allow;
+    (void)allow;
+    s_card7PollOk = false; // Legacy ICM2 Card-7 background OBD polling permanently disabled
 }
 
 void IcmLinkPort::begin(HardwareSerial* serial, int rxPin, int txPin,
@@ -409,12 +414,9 @@ bool IcmRouter::send(uint8_t dstNode, uint8_t msgType, uint8_t flags,
             break;
     }
 
-    // 2. UI Bus Mode: track whether Card 7 Trionic live polling is permitted
-    if (msgType == ICM_MSG_UI_BUS_MODE && payload && payloadLen >= sizeof(IcmUiBusModePayload)) {
-        IcmUiBusModePayload bm{};
-        memcpy(&bm, payload, sizeof(bm));
-        s_card7PollOk = ((bm.mode_flags & ICM_UIBUS_POLL_T8_CARD7) != 0U) &&
-                        ((bm.mode_flags & ICM_UIBUS_SCREEN_AWAKE) != 0U);
+    // 2. UI Bus Mode: legacy Card-7 Trionic background polling permanently disabled (0 background TX)
+    if (msgType == ICM_MSG_UI_BUS_MODE) {
+        s_card7PollOk = false;
         return true;
     }
 
@@ -572,20 +574,9 @@ void IcmRouter::poll(RxCallback onLocalPacket, void* ctx) {
             (void)icmInjectIngressPacket(ICM_NODE_C6_IBUS_RTC, ICM_MSG_TELEM_FULL, &snap, sizeof(snap));
         }
 
-        // Optional Card-7 Trionic 8 live OBD timing/MAP poll (runs ONLY when Card 7 is active & P-Bus is live)
-        if (s_card7PollOk && st.protoReady && st.pbusActive && (nowMs - s_lastCard7PollMs) >= T8_POLL_INTERVAL_MS) {
-            s_lastCard7PollMs = nowMs;
-            static uint8_t s_c7Toggle = 0U;
-            const uint8_t pid = ((s_c7Toggle++ & 1U) == 0U) ? 0x0EU : 0x0BU;
-            const uint8_t obdReq[8] = { 0x02U, 0x01U, pid, 0U, 0U, 0U, 0U, 0U };
-            (void)g_dongle.sendRawCan(0U, 0x7E0U, obdReq, 8U, false);
-
-            IcmTelemT8LivePayload t8Snap{};
-            portENTER_CRITICAL(&s_telemMux);
-            t8Snap = s_t8Live;
-            portEXIT_CRITICAL(&s_telemMux);
-            (void)icmInjectIngressPacket(ICM_NODE_C6_PBUS_HPD, ICM_MSG_TELEM_T8_LIVE, &t8Snap, sizeof(t8Snap));
-        }
+        // Zero background OBD/CAN TX from icm_link (legacy Card-7 0x7E0 polling permanently removed)
+        (void)s_card7PollOk;
+        (void)s_lastCard7PollMs;
     }
 
     // Drain queued packets to caller

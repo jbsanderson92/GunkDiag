@@ -828,6 +828,9 @@ void saabDiagUiTap(ScreenId scr, int16_t x, int16_t y, const VehicleStateSnapsho
 void saabDiagUiTick(ScreenId scr, uint32_t nowMs, const VehicleStateSnapshot& st) {
     (void)st;
     if (!saabDiagUiIsScreen(scr)) return;
+    if (!g_dongle.isCarConnectedNow() && g_dongle.isLiveDiagRawMode()) {
+        g_dongle.setLiveDiagRawMode(false);
+    }
     sduiSyncCache();
     SaabDiagUiCache* c = s_sdui.cache;
     if (!c) return;
@@ -841,8 +844,9 @@ void saabDiagUiTick(ScreenId scr, uint32_t nowMs, const VehicleStateSnapshot& st
         markDirtyFooter();
     }
 
-    // Continuous background polling of visible Live Data PIDs
+    // Continuous background polling of visible Live Data PIDs (ONLY while connected to the car!)
     if (scr == SCR_SAAB_DIAG_PIDS && !s_sdui.identSubmenuMode && !s_sdui.livePollPaused &&
+        g_dongle.isCarConnectedNow() &&
         c->active.loaded && c->active.pidCount > 0U && !c->status.busy &&
         (nowMs - s_sdui.lastPollMs) >= 450UL) {
         s_sdui.lastPollMs = nowMs;

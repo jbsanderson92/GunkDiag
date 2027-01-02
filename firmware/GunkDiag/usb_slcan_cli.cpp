@@ -903,10 +903,7 @@ void handleLine(const char* s, size_t len, char term) {
         Serial.println("  snoop                   : Toggle live CAN monitor");
         Serial.println("  scan                    : Run QDTC $A9 DTC scan on P-Bus + I-Bus");
         Serial.println("  clear                   : Run QDTC $04 DTC clear (RPM == 0)");
-        Serial.println("  rtc YYYY-MM-DD HH:MM:SS : Set DS1339 RTC & sync BCM (0x670)");
-        Serial.println("  sid [next|clear]        : Show SID-HPD state / step page / CLEAR warning");
         Serial.println("  immo                    : Run 5-vector KEEYSEED.csv cipher self-test");
-        Serial.println("  testmode [on|off]       : Toggle/set local UI Gauge Test Mode (zero CAN/UART TX)");
         Serial.println("  testcrc [n]             : Inject n simulated S3 UART CRC error(s) (default 1)");
         Serial.println("  testerr <text>          : Trigger ERR debug toast & log entry");
         Serial.println("  selftest                : Run full 3-MCU bench integration & watermark suite");
@@ -923,18 +920,6 @@ void handleLine(const char* s, size_t len, char term) {
 #else
         Serial.println("[GUNK68K] Run Gunk68K Card Emulator in Gunk Dongle Suite on Windows.");
 #endif
-    } else if (strcasecmp(s, "testmode") == 0) {
-        const bool on = toggleGaugeTestMode();
-        if (g_taskHandleUi) xTaskNotifyGive(g_taskHandleUi);
-        Serial.printf("[TESTMODE] Gauge Test Mode %s\n", on ? "ON" : "OFF");
-    } else if (strcasecmp(s, "testmode on") == 0) {
-        setGaugeTestMode(true);
-        if (g_taskHandleUi) xTaskNotifyGive(g_taskHandleUi);
-        Serial.println("[TESTMODE] Gauge Test Mode ON");
-    } else if (strcasecmp(s, "testmode off") == 0) {
-        setGaugeTestMode(false);
-        if (g_taskHandleUi) xTaskNotifyGive(g_taskHandleUi);
-        Serial.println("[TESTMODE] Gauge Test Mode OFF");
     } else if (strcasecmp(s, "testerr") == 0 || strncasecmp(s, "testerr ", 8) == 0) {
         const char* msg = (strncasecmp(s, "testerr ", 8) == 0 && s[8] != '\0') ? (s + 8) : "CLI TEST";
         icm2_notify_error(ERR_SRC_DEBUG, 0xDEB0U, msg, true);
@@ -1303,7 +1288,7 @@ void handleLine(const char* s, size_t len, char term) {
                           "max_frame_ms=%.2f avg_frame_ms=%.2f ui_frames=%lu ui_beats=%lu "
                           "touch_i2c_ok=%d touch_i2c_recoveries=%lu touch_i2c_err=%lu "
                           "pbus_active=%d ibus_active=%d pbus_rx=%lu ibus_rx=%lu vbat_mv=%u "
-                          "stream_raw=%d live_diag_raw=%d ble_conn=%d\n",
+                          "stream_raw=%d live_diag_raw=%d ble_conn=%d car_profile_loaded=%d vin=%s\n",
                           uim.homeScreenIs4Btn ? 1 : 0,
                           static_cast<unsigned>(uim.rootScreen),
                           static_cast<unsigned>(uim.curScreen),
@@ -1327,7 +1312,18 @@ void handleLine(const char* s, size_t len, char term) {
                           static_cast<unsigned>(ls.vbatMv),
                           g_dongle.isStreamRawRequested() ? 1 : 0,
                           g_dongle.isLiveDiagRawMode() ? 1 : 0,
-                          ls.bleConnected ? 1 : 0);
+                          ls.bleConnected ? 1 : 0,
+                          gunkV245HasLoadedCarProfile() ? 1 : 0,
+                          gunkV245LoadedCarVin()[0] ? gunkV245LoadedCarVin() : "NONE");
+        } else if (strcasecmp(sub, "ui_audit") == 0 ||
+                   strcasecmp(sub, "ui_test_guards") == 0 ||
+                   strcasecmp(sub, "ui_enter_diag") == 0 ||
+                   strcasecmp(sub, "ui_enter_keys") == 0 ||
+                   strcasecmp(sub, "ui_back") == 0 ||
+                   strcasecmp(sub, "ui_home") == 0) {
+            char rep[384]{};
+            const bool ok = icm2UiHilRunCommand(sub, rep, sizeof(rep));
+            Serial.printf("[HIL_UI_CMD] cmd=%s ok=%d %s\n", sub, ok ? 1 : 0, rep);
         } else if (strncasecmp(sub, "live_diag_raw", 13) == 0) {
             const bool en = (strstr(sub, "on") != nullptr || strstr(sub, "1") != nullptr);
             g_dongle.setLiveDiagRawMode(en);
